@@ -56,6 +56,7 @@
 		runtimeStatus?.menu_action_candidates ?? [],
 		runtimeStatus?.runtime_actions ?? []
 	);
+	export let onReviewMotion: (() => void) | undefined = undefined;
 </script>
 
 <aside class="panel details-panel">
@@ -64,7 +65,7 @@
 	{#if renderer}
 		<RendererRuntimeSummaryGrid {renderer} {runtimeStatus} />
 		<RendererPaneTabs {rendererPaneTab} {animatorItemCount} onSelectTab={onSelectRendererPaneTab} />
-		<RendererPaneContent
+		<RendererPaneContent {onReviewMotion}
 			{renderer}
 			{runtimeStatus}
 			{rendererPaneTab}

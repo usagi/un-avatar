@@ -34,10 +34,11 @@
 	export let onSetDynamicsEnabled: RendererPaneActions["onSetDynamicsEnabled"];
 	export let onAddDynamicsMatchOverride: RendererPaneActions["onAddDynamicsMatchOverride"];
 	export let onAddDynamicsGroupOverride: RendererPaneActions["onAddDynamicsGroupOverride"];
+	export let onReviewMotion: (() => void) | undefined = undefined;
 </script>
 
 {#if rendererPaneTab === "overview"}
-	<RendererOverviewPane {renderer} {runtimeStatus} />
+	<RendererOverviewPane {onReviewMotion} {renderer} {runtimeStatus} />
 {:else if rendererPaneTab === "controls"}
 	{#await import("./RendererControlsPane.svelte") then module}
 		{@const RendererControlsPane = module.default}

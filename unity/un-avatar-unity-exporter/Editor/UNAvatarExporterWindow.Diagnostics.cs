@@ -294,7 +294,7 @@ namespace UNAvatar.UnityExporter
             AppendNamedMemberDiagnostic(lines, type, component, "position", "    ");
             AppendNamedMemberDiagnostic(lines, type, component, "rotation", "    ");
             AppendNamedMemberDiagnostic(lines, type, component, "insideBounds", "    ");
-            AppendNamedMemberDiagnostic(lines, type, component, "bonesAsSphere", "    ");
+            AppendNamedMemberDiagnostic(lines, type, component, "bonesAsSpheres", "    ");
             lines.Add("  raw members:");
             lines.AddRange(IndentLines(BuildReflectionMemberDump(type, component), "    "));
         }

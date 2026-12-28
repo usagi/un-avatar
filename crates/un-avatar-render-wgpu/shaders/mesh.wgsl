@@ -30,6 +30,7 @@ override UNTOON_FEATURE_FUR: f32 = 1.0;
 override UNTOON_FEATURE_GEM: f32 = 1.0;
 override UNTOON_FEATURE_REFRACTION: f32 = 1.0;
 override UNTOON_FEATURE_NORMAL_SECOND: f32 = 1.0;
+override UNTOON_FEATURE_MTOON: f32 = 1.0;
 
 struct Frame {
 	view_proj: mat4x4<f32>,
@@ -47,10 +48,14 @@ struct Frame {
 	sh_c: vec4<f32>,
 	time_params: vec4<f32>,
 	audio_link_params: vec4<f32>,
+	// x: on, y: texel in metres, z: texels across
+	shadow_params: vec4<f32>,
+	shadow_view_proj: mat4x4<f32>,
 }
 
 struct DrawTransform {
 	model: mat4x4<f32>,
+	object: mat4x4<f32>,
 }
 
 struct DrawMaterial {
@@ -58,7 +63,7 @@ struct DrawMaterial {
 	backface_color: vec4<f32>,
 	params: vec4<f32>,
 	shade_color: vec4<f32>,
-	shading_params: vec4<f32>,
+	mtoon_params: vec4<f32>,
 	shadow_params: vec4<f32>,
 	shadow_ext_params: vec4<f32>,
 	shadow_ao_params: vec4<f32>,
@@ -174,6 +179,7 @@ struct DrawMaterial {
 	outline_lit_color: vec4<f32>,
 	outline_lit_params: vec4<f32>,
 	outline_ext_params: vec4<f32>,
+	outline_tex_hsvg: vec4<f32>,
 	alpha_mask_params: vec4<f32>,
 	fur_params: vec4<f32>,
 	fur_vector_params: vec4<f32>,
@@ -187,6 +193,7 @@ struct DrawMaterial {
 	transparency_params: vec4<f32>,
 	material_ext_params: vec4<f32>,
 	light_direction_override: vec4<f32>,
+	fake_shadow_vector: vec4<f32>,
 	emissive_factor: vec4<f32>,
 	uv_anim_params: vec4<f32>,
 	uv_offset_scale: vec4<f32>,
@@ -262,6 +269,7 @@ struct MorphU {
 @group(0) @binding(1) var screen_tex: texture_2d<f32>;
 @group(0) @binding(2) var screen_samp: sampler;
 @group(0) @binding(3) var audio_link_tex: texture_2d<f32>;
+@group(0) @binding(4) var received_shadow_tex: texture_depth_2d;
 @group(1) @binding(0) var<uniform> drawt: DrawTransform;
 @group(1) @binding(1) var tex: texture_2d<f32>;
 @group(1) @binding(2) var base_samp: sampler;
@@ -676,7 +684,22 @@ fn lil_id_mask_vertex_state(v: VsIn, vertex_index: u32) -> vec4<f32> {
 
 @vertex
 fn vs_main(v: VsIn, @builtin(vertex_index) vertex_index: u32) -> VsOut {
-	return skinned_position_normal(v, vertex_index);
+	var o = skinned_position_normal(v, vertex_index);
+	if (drawu.material_ext_params.z > 0.5) {
+		o.clip = o.clip - frame.view_proj * vec4<f32>(lil_fake_shadow_direction() * drawu.fake_shadow_vector.w, 0.0);
+	}
+	return o;
+}
+
+// The FakeShadow shader takes no light direction from the material, and leaves the probe's as it is.
+fn lil_fake_shadow_direction() -> vec3<f32> {
+	let main_light = frame.light_color.rgb * frame.light_color.w;
+	let probe = select(vec3<f32>(0.0), (frame.sh_ar.xyz + frame.sh_ag.xyz + frame.sh_ab.xyz) * 0.333333, unity_sh_available());
+	let light = normalize(frame.light_dir.xyz) * lil_light_direction_luminance(main_light)
+		+ unity_sh_dir_to_untoon_dir(probe + vec3<f32>(0.001, 0.002, 0.001));
+	let vector = unity_sh_dir_to_untoon_dir(drawu.fake_shadow_vector.xyz);
+	let own = safe_normalize_or((drawt.object * vec4<f32>(vector, 0.0)).xyz, vec3<f32>(0.0)) * length(vector);
+	return safe_normalize_or(normalize(light) + own, vec3<f32>(0.0, 1.0, 0.0));
 }
 
 fn unpack_fur_vector_map(texel: vec4<f32>, scale: f32) -> vec3<f32> {
@@ -694,6 +717,28 @@ fn lil_blend_normal_ts(dst_normal: vec3<f32>, src_normal: vec3<f32>) -> vec3<f32
 	return vec3<f32>(dst_normal.xy + src_normal.xy, dst_normal.z * src_normal.z);
 }
 
+// VRM 1.0 packs the outline width in green.
+fn outline_width_mask(texel: vec4<f32>) -> f32 {
+	let flags = bitcast<u32>(drawu.params.w);
+	return select(texel.r, texel.g, (flags & MAT_MTOON) != 0u && (flags & MAT_MTOON_V0) == 0u);
+}
+
+// Moves a vertex sideways by a share of the picture's height. Past a certain distance the outline shrinks with the avatar.
+fn mtoon_screen_outline(clip: vec4<f32>, n: vec3<f32>, width: f32) -> vec4<f32> {
+	let row_x = vec3<f32>(frame.view_proj[0][0], frame.view_proj[1][0], frame.view_proj[2][0]);
+	let row_y = vec3<f32>(frame.view_proj[0][1], frame.view_proj[1][1], frame.view_proj[2][1]);
+	let scale_x = length(row_x);
+	let scale_y = length(row_y);
+	let clip_n = vec2<f32>(dot(row_x, n), dot(row_y, n));
+	let dir = clip_n / max(length(clip_n), 0.000001);
+	let toward = dot(vec3<f32>(frame.view[0][2], frame.view[1][2], frame.view[2][2]), n);
+	let is_v0 = (bitcast<u32>(drawu.params.w) & MAT_MTOON_V0) != 0u;
+	let side = clamp(1.0 - select(toward * toward, abs(toward), is_v0), 0.0, 1.0);
+	let max_distance = select(scale_y, drawu.outline_ext_params.z, drawu.outline_ext_params.z > 0.0);
+	let offset = dir * (2.0 * width * min(clip.w, max_distance) * side);
+	return vec4<f32>(clip.x + offset.x * scale_x / max(scale_y, 0.000001), clip.y + offset.y, clip.zw);
+}
+
 @vertex
 fn vs_outline(v: VsIn, @builtin(vertex_index) vertex_index: u32) -> VsOut {
 	var o = skinned_position_normal(v, vertex_index);
@@ -702,12 +747,24 @@ fn vs_outline(v: VsIn, @builtin(vertex_index) vertex_index: u32) -> VsOut {
 	}
 	let n = normalize(o.wn);
 	let uv = animated_uv(o.uv);
-	let mask = textureSampleLevel(outline_width_tex, outline_width_samp, uv, 0.0).r;
+	let mask = outline_width_mask(textureSampleLevel(outline_width_tex, outline_width_samp, uv, 0.0));
+	if (drawu.outline_params.x >= 1.5) {
+		o.clip = mtoon_screen_outline(o.clip, n, drawu.outline_params.y * mask);
+		return o;
+	}
 	let distance_fix = mix(1.0, clamp(length(frame.camera_pos.xyz - o.wp), 0.0, 1.0), clamp(drawu.outline_ext_params.x, 0.0, 1.0));
-	let width = select(drawu.outline_params.y * 0.03, drawu.outline_params.y, drawu.outline_params.x < 1.5) * mask * distance_fix;
-	let wp = vec4<f32>(o.wp + n * width, 1.0);
-	o.clip = frame.view_proj * wp;
-	o.clip.z = o.clip.z + drawu.outline_ext_params.y * o.clip.w;
+	var width = drawu.outline_params.y * mask * distance_fix;
+	var side = n;
+	if (drawu.outline_ext_params.w > 1.5) {
+		let written = v.color.rgb * 2.0 - 1.0;
+		side = o.wt.xyz * written.x + cross(n, o.wt.xyz) * o.wt.w * written.y + n * written.z;
+		width = width * v.color.a;
+	} else if (drawu.outline_ext_params.w > 0.5) {
+		width = width * v.color.r;
+	}
+	let wp = o.wp + side * width;
+	let away = safe_normalize_or(wp - frame.camera_pos.xyz, vec3<f32>(0.0));
+	o.clip = frame.view_proj * vec4<f32>(wp + away * drawu.outline_ext_params.y, 1.0);
 	return o;
 }
 
@@ -760,6 +817,11 @@ const MAT_CULL_FRONT: u32 = 2048u;
 const MAT_UNTOON_GEM_PROFILE: u32 = 8192u;
 const MAT_UNTOON_REFRACTION_PROFILE: u32 = 16384u;
 const MAT_UNTOON_ADDITIVE_BLEND: u32 = 32768u;
+const MAT_LILTOON_SOURCE: u32 = 65536u;
+const MAT_FUR_CULL_FRONT: u32 = 131072u;
+const MAT_FUR_CULL_BACK: u32 = 262144u;
+const MAT_MTOON: u32 = 524288u;
+const MAT_MTOON_V0: u32 = 1048576u;
 
 /// MASK（Lit/Unlit）: ゲートはテクスチャ α のみ。
 fn mask_discard_lit_unlit(alb: vec3<f32>, a: f32, alpha_kind: f32, cutoff: f32) {
@@ -973,13 +1035,10 @@ fn discard_invisible_transparent_zwrite(a: f32, alpha_kind: f32, transparent_zwr
 	}
 }
 
-fn discard_transparent_zprepass(a: f32, alpha_kind: f32, cutoff: f32, subpass_cutoff: f32, transparent_zwrite: f32) {
-	// lilToon Transparent+ZWrite applies _Cutoff first, then _SubpassCutoff
-	// for the transparent subpass. Keep depth consistent with the color pass.
-	let pre_cutoff = drawu.alpha_ext_params.z;
-	let z_cutoff = max(max(pre_cutoff, subpass_cutoff), 1.0 / 255.0);
-	_ = cutoff;
-	if alpha_kind > 1.5 && transparent_zwrite > 0.5 && a < z_cutoff {
+fn discard_transparent_back_pass(a: f32, alpha_kind: f32) {
+	// lilToon's FORWARD_BACK clips by _PreCutoff alone. _Cutoff belongs to the
+	// main pass and _SubpassCutoff to the shadow caster.
+	if alpha_kind > 1.5 && a < max(drawu.alpha_ext_params.z, 1.0 / 255.0) {
 		discard;
 	}
 }
@@ -1015,12 +1074,22 @@ fn face_normal(n: vec3<f32>, front_facing: bool, flags: u32) -> vec3<f32> {
 	return -n;
 }
 
+// lilToon culls fur shells and cards by _FurCull, not by the base pass's _Cull.
+fn discard_by_fur_cull(front_facing: bool, flags: u32) {
+	if (front_facing && (flags & MAT_FUR_CULL_FRONT) != 0u) || (!front_facing && (flags & MAT_FUR_CULL_BACK) != 0u) {
+		discard;
+	}
+}
+
 fn lil_ortho_normalize(tangent: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
 	let projected = tangent - normal * dot(normal, tangent);
 	let len = length(projected);
 	return select(vec3<f32>(0.0, 1.0, 0.0), projected / len, len > 0.0001);
 }
 
+// lilToon's matcap position. lilToon works in Unity's left-handed world with V growing upward; here the world is
+// right-handed and V grows downward, so the right vector, UV1 and the finished V are turned around. `uv_offset_scale`
+// is written for a downward V, and lilToon's own offset is taken back out of it.
 fn toon_matcap_uv(
 	uv1: vec2<f32>,
 	n: vec3<f32>,
@@ -1038,15 +1107,16 @@ fn toon_matcap_uv(
 	let camera_up = vec3<f32>(frame.view[0][1], frame.view[1][1], frame.view[2][1]);
 	let bitangent_src = select(camera_up, vec3<f32>(0.0, 1.0, 0.0), z_rot_cancel >= 0.5);
 	let bitangent = lil_ortho_normalize(bitangent_src, normal_vd);
-	let tangent = cross(normal_vd, bitangent);
+	let tangent = cross(bitangent, normal_vd);
 	var uv_mat = vec2<f32>(dot(tangent, n), dot(bitangent, n));
 	uv_mat = mix(
 		uv_mat,
-		clamp(uv1, vec2<f32>(0.0), vec2<f32>(1.0)) * 2.0 - vec2<f32>(1.0),
+		clamp(vec2<f32>(uv1.x, 1.0 - uv1.y), vec2<f32>(0.0), vec2<f32>(1.0)) * 2.0 - vec2<f32>(1.0),
 		clamp(blend_uv1, vec2<f32>(0.0), vec2<f32>(1.0)),
 	);
-	uv_mat = uv_mat * uv_offset_scale.zw + uv_offset_scale.xy;
-	return uv_mat * 0.5 + vec2<f32>(0.5, 0.5);
+	let unity_offset = vec2<f32>(uv_offset_scale.x, 1.0 - uv_offset_scale.w - uv_offset_scale.y);
+	uv_mat = uv_mat * uv_offset_scale.zw + unity_offset;
+	return vec2<f32>(uv_mat.x, -uv_mat.y) * 0.5 + vec2<f32>(0.5, 0.5);
 }
 
 fn toon_reflection_uv(n: vec3<f32>, v: vec3<f32>) -> vec2<f32> {
@@ -1061,9 +1131,9 @@ fn clip_to_screen_uv(clip: vec4<f32>) -> vec2<f32> {
 	return vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
 }
 
-fn screen_uv(fragment_position: vec4<f32>) -> vec2<f32> {
-	let dims = max(vec2<f32>(textureDimensions(screen_tex, 0)), vec2<f32>(1.0));
-	return clamp(fragment_position.xy / dims, vec2<f32>(0.0), vec2<f32>(1.0));
+// From the position in the world, because the small preview is drawn with the full-size copy.
+fn screen_uv(world_pos: vec3<f32>) -> vec2<f32> {
+	return clamp(clip_to_screen_uv(frame.view_proj * vec4<f32>(world_pos, 1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
 }
 
 fn screen_normal_offset(world_pos: vec3<f32>, normal: vec3<f32>, base_uv: vec2<f32>) -> vec2<f32> {
@@ -1155,6 +1225,18 @@ fn lil_backface_visibility(backface_mask: f32, front_facing: bool) -> f32 {
 
 fn lil_flip_backface_normal(n: vec3<f32>, front_facing: bool, flip_backface_normal: f32) -> vec3<f32> {
 	return select(n, -n, !front_facing && flip_backface_normal > 0.5);
+}
+
+// lilToon keeps the vertex normal on back faces unless _FlipNormal asks for the flip.
+// Other double-sided materials always light the side being viewed.
+fn toon_face_normal(n: vec3<f32>, front_facing: bool, flags: u32, flip_backface_normal: f32) -> vec3<f32> {
+	let faced = select(face_normal(n, front_facing, flags), n, (flags & MAT_LILTOON_SOURCE) != 0u);
+	return lil_flip_backface_normal(faced, front_facing, flip_backface_normal);
+}
+
+// The normal that lilToon calls origN: never flipped.
+fn toon_origin_normal(n: vec3<f32>, front_facing: bool, flags: u32, flip_backface_normal: f32) -> vec3<f32> {
+	return select(toon_face_normal(n, front_facing, flags, flip_backface_normal), n, (flags & MAT_LILTOON_SOURCE) != 0u);
 }
 
 fn lil_shadow_border_ao_mask(mask: vec3<f32>) -> vec3<f32> {
@@ -1411,8 +1493,7 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 	return select(high, low, c <= vec3<f32>(0.04045));
 }
 
-fn apply_main_hsvg(color: vec3<f32>) -> vec3<f32> {
-	let p = drawu.main_color_adjust_params;
+fn lil_tone_correction(color: vec3<f32>, p: vec4<f32>) -> vec3<f32> {
 	if (abs(p.x) + abs(p.y - 1.0) + abs(p.z - 1.0) + abs(p.w - 1.0) < 0.000001) {
 		return color;
 	}
@@ -1428,7 +1509,7 @@ fn apply_main_color_adjustments(color: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
 	if (main_color_adjust_mask <= 0.000001) {
 		return color;
 	}
-	let adjusted = apply_main_gradation(apply_main_hsvg(color));
+	let adjusted = apply_main_gradation(lil_tone_correction(color, drawu.main_color_adjust_params));
 	return mix(color, adjusted, clamp(main_color_adjust_mask, 0.0, 1.0));
 }
 
@@ -1587,15 +1668,19 @@ fn animated_uv(uv: vec2<f32>) -> vec2<f32> {
 	if (abs(speed.x) + abs(speed.y) + abs(speed.z) < 0.000001) {
 		return base_uv;
 	}
-	let mask = textureSampleLevel(uv_anim_mask_tex, uv_anim_mask_samp, base_uv, 0.0).r;
-	let t = frame.time_params.x;
+	let mask_texel = textureSampleLevel(uv_anim_mask_tex, uv_anim_mask_samp, base_uv, 0.0);
+	let flags = bitcast<u32>(drawu.params.w);
+	let is_mtoon = (flags & MAT_MTOON) != 0u;
+	// VRM 1.0 packs the mask in blue. MToon slows the motion by the mask instead of blending two places.
+	let mask = select(mask_texel.r, mask_texel.b, is_mtoon && (flags & MAT_MTOON_V0) == 0u);
+	let t = frame.time_params.x * select(1.0, mask, is_mtoon);
 	var out_uv = base_uv + speed.xy * t;
 	let angle = speed.z * t;
 	let s = sin(angle);
 	let c = cos(angle);
 	let centered = out_uv - vec2<f32>(0.5, 0.5);
 	out_uv = vec2<f32>(centered.x * c - centered.y * s, centered.x * s + centered.y * c) + vec2<f32>(0.5, 0.5);
-	return mix(base_uv, out_uv, clamp(mask, 0.0, 1.0));
+	return mix(base_uv, out_uv, select(clamp(mask, 0.0, 1.0), 1.0, is_mtoon));
 }
 
 fn main_uv_without_animation(uv: vec2<f32>) -> vec2<f32> {
@@ -1791,8 +1876,8 @@ fn liltoon_custom_matcap_normal(
 	gem_backface_normal: bool,
 	v: vec3<f32>,
 ) -> vec3<f32> {
-	let mapped = face_normal(custom_normal_mapped(n_in, tangent_in, uv, uv_offset_scale, scale, which), front_facing, flags);
-	let flipped = lil_flip_backface_normal(mapped, front_facing, flip_backface_normal);
+	let mapped = custom_normal_mapped(n_in, tangent_in, uv, uv_offset_scale, scale, which);
+	let flipped = toon_face_normal(mapped, front_facing, flags, flip_backface_normal);
 	return select(flipped, normalize(flipped - v * 0.2), gem_backface_normal);
 }
 
@@ -1891,7 +1976,8 @@ fn unity_sh_available() -> bool {
 		dot(abs(frame.sh_br), vec4<f32>(1.0)) +
 		dot(abs(frame.sh_bg), vec4<f32>(1.0)) +
 		dot(abs(frame.sh_bb), vec4<f32>(1.0)) +
-		dot(abs(frame.sh_c), vec4<f32>(1.0));
+		// Unity packs 27 coefficients. SHC.w is padding set to 1 even for an empty probe.
+		dot(abs(frame.sh_c.rgb), vec3<f32>(1.0));
 	return sum > 0.0000001;
 }
 
@@ -1952,6 +2038,94 @@ fn liltoon_environment_reflection(perceptual_roughness: f32) -> vec3<f32> {
 	return lil_correct_light_color(env) * roughness_fade;
 }
 
+// --- MToon ---
+// VRM 0.x follows `VRM/MToon` and VRM 1.0 follows `VRMC_materials_mtoon`, both as UniVRM draws them.
+// UN Avatar's lights may add up to more than 1. Both kinds are then dimmed together, so that the lit side shows the
+// surface's own color and the shaded side keeps its contrast instead of both going white.
+
+fn mtoon_ambient(n: vec3<f32>, equalization: f32) -> vec3<f32> {
+	if (!unity_sh_available()) {
+		return frame.ambient_color.rgb * frame.ambient_color.w;
+	}
+	let up = vec3<f32>(0.0, 1.0, 0.0);
+	let toward = untoon_dir_to_unity_sh_dir(n);
+	let facing = max(unity_sh_l0_l2(toward) + unity_openlit_sh_l1(toward), vec3<f32>(0.0));
+	let above = max(unity_sh_l0_l2(up) + unity_openlit_sh_l1(up), vec3<f32>(0.0));
+	let below = max(unity_sh_l0_l2(-up) + unity_openlit_sh_l1(-up), vec3<f32>(0.0));
+	return mix(facing, (above + below) * 0.5, equalization);
+}
+
+fn mtoon_attenuate_light_color(light: vec3<f32>) -> vec3<f32> {
+	return mix(light, vec3<f32>(max(light.r, max(light.g, light.b))), drawu.mtoon_params.w);
+}
+
+// 1 on the lit side and 0 on the shaded side.
+fn mtoon_shade_rate(ndl: f32, uv: vec2<f32>, is_v0: bool) -> f32 {
+	let texel = textureSample(shading_shift_tex, shading_shift_samp, uv).r;
+	let graded = (ndl * 0.5 + 0.5) * (1.0 - drawu.mtoon_params.z * (1.0 - texel)) * 2.0 - 1.0;
+	let value = select(ndl + texel * drawu.mtoon_params.z, graded, is_v0) + 1.0 - 2.0 * drawu.shadow_params.z;
+	// A boundary narrower than a pixel is widened to one, so that it does not crawl.
+	let width = max(2.0 * drawu.shadow_params.w, max(fwidth(value), 0.00001));
+	return clamp(value / width + 0.5, 0.0, 1.0);
+}
+
+// 0.x turns a normal that looks away from the viewer, whichever side of the surface is drawn. Judging by the side alone
+// lights up the inside of clothes with the rim.
+fn mtoon_v0_normal(n: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
+	return select(-n, n, dot(v, n) >= 0.0);
+}
+
+fn mtoon_matcap_uv(n: vec3<f32>, v: vec3<f32>, is_v0: bool) -> vec2<f32> {
+	let camera_up = vec3<f32>(frame.view[0][1], frame.view[1][1], frame.view[2][1]);
+	let up_hint = select(vec3<f32>(0.0, 1.0, 0.0), camera_up, is_v0);
+	let right = safe_normalize_or(cross(up_hint, v), vec3<f32>(1.0, 0.0, 0.0));
+	let up = cross(v, right);
+	return vec2<f32>(dot(right, n), -dot(up, n)) * 0.5 + 0.5;
+}
+
+fn mtoon_color(base: vec3<f32>, uv: vec2<f32>, n: vec3<f32>, v: vec3<f32>, is_outline: bool) -> vec3<f32> {
+	let flags = bitcast<u32>(drawu.params.w);
+	let is_v0 = (flags & MAT_MTOON_V0) != 0u;
+	let l = normalize(frame.light_dir.xyz);
+	let sun = mtoon_attenuate_light_color(frame.light_color.rgb * frame.light_color.w);
+	let around = mtoon_attenuate_light_color(mtoon_ambient(n, drawu.mtoon_params.y));
+	let total = sun + around;
+	let exposure = 1.0 / max(1.0, max(total.r, max(total.g, total.b)));
+	let direct = sun * exposure;
+	let ambient = around * exposure;
+	let rate = mtoon_shade_rate(dot(n, l), uv, is_v0);
+	let shade_texel = textureSample(shade_tex, shade_samp, uv).rgb * drawu.shade_color.rgb;
+	let shade = select(shade_texel, base, (flags & DBG_DISABLE_SHADE_COLOR) != 0u);
+	var color = min(mix(shade, base, rate) * direct + base * ambient, base);
+	// 0.x keeps rims, matcaps and emission off the outline.
+	if (is_outline && is_v0) {
+		return color;
+	}
+	let rim_ambient = select(mtoon_ambient(n, 0.0) * exposure, ambient, is_v0);
+	let rim_light = mix(vec3<f32>(1.0), min(direct + rim_ambient, vec3<f32>(1.0)), clamp(drawu.rim_control.z, 0.0, 1.0));
+	let rim_texel = textureSample(rim_tex, rim_samp, uv).rgb;
+	var rim = vec3<f32>(0.0);
+	if ((flags & DBG_DISABLE_RIM) == 0u && drawu.rim_params.w > 0.0) {
+		let edge = clamp(1.0 - dot(n, v) + drawu.mtoon_params.x, 0.0, 1.0);
+		rim = pow(edge, max(drawu.rim_params.z, 0.00001)) * drawu.rim_color.rgb;
+	}
+	var matcap = vec3<f32>(0.0);
+	let matcap_texel = textureSample(matcap_tex, matcap_samp, mtoon_matcap_uv(n, v, is_v0)).rgb;
+	if ((flags & DBG_DISABLE_MATCAP) == 0u && drawu.matcap_params.x > 0.0) {
+		matcap = matcap_texel * drawu.matcap_factor.rgb;
+	}
+	if (is_v0) {
+		color = color + rim * rim_light * rim_texel + matcap;
+	} else {
+		color = color + (rim + matcap) * rim_light * rim_texel;
+	}
+	let emission_texel = textureSample(emissive_tex, emissive_samp, uv).rgb;
+	if ((flags & DBG_DISABLE_EMISSIVE) == 0u && drawu.emission_params.x > 0.0) {
+		color = color + emission_texel * drawu.emission_color.rgb;
+	}
+	return color;
+}
+
 @fragment
 fn fs_lit(i: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
 	let dbg = bitcast<u32>(drawu.params.w);
@@ -1997,22 +2171,29 @@ fn fs_unlit(i: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
 	return vec4<f32>(base, out_a);
 }
 
-fn toon_fragment(i: VsOut, front_facing: bool, use_transparent_prepass: bool, fur_layer: f32, fur_alpha_in: f32, fur_card_side: f32, fur_cutout_pre: bool, fur_uv0: vec2<f32>) -> vec4<f32> {
+fn toon_fragment(i: VsOut, raster_front_facing: bool, use_transparent_prepass: bool, fur_layer: f32, fur_alpha_in: f32, fur_card_side: f32, fur_cutout_pre: bool, fur_uv0: vec2<f32>) -> vec4<f32> {
 	let dbg = bitcast<u32>(drawu.params.w);
 	let is_untoon_gem_profile = (dbg & MAT_UNTOON_GEM_PROFILE) != 0u && UNTOON_FEATURE_GEM > 0.5;
 	let is_untoon_refraction_profile = (dbg & MAT_UNTOON_REFRACTION_PROFILE) != 0u && UNTOON_FEATURE_REFRACTION > 0.5;
 	let is_untoon_additive_blend = (dbg & MAT_UNTOON_ADDITIVE_BLEND) != 0u;
 	if use_transparent_prepass {
-		discard_by_liltoon_cull_factor(front_facing, drawu.alpha_ext_params.w);
+		discard_by_liltoon_cull_factor(raster_front_facing, drawu.alpha_ext_params.w);
+	} else if fur_layer > 0.0 {
+		discard_by_fur_cull(raster_front_facing, dbg);
 	} else {
-		discard_by_cull_mode(front_facing, dbg);
+		discard_by_cull_mode(raster_front_facing, dbg);
 	}
+	// lilToon's fur pass has no facing input: both sides are shaded as the front.
+	let front_facing = raster_front_facing || fur_layer > 0.0;
+	// The gem pass flips back faces whatever _FlipNormal says.
+	let flip_backface_normal = select(drawu.material_ext_params.x, 1.0, is_untoon_gem_profile && (dbg & MAT_LILTOON_SOURCE) != 0u);
 	if UNTOON_FEATURE_UDIM_DISCARD > 0.5 && lil_udim_discard(i) {
 		discard;
 	}
 	let v = normalize(frame.camera_pos.xyz - i.wp);
-	let geometry_n_faced_pre = face_normal(normalize(i.wn), front_facing, dbg);
-	let uv = lil_apply_parallax(animated_uv(i.uv), geometry_n_faced_pre, i.wt, v, UNTOON_FEATURE_PARALLAX > 0.5);
+	let geometry_n_faced_pre = toon_face_normal(normalize(i.wn), front_facing, dbg, flip_backface_normal);
+	let parallax_n = toon_origin_normal(normalize(i.wn), front_facing, dbg, flip_backface_normal);
+	let uv = lil_apply_parallax(animated_uv(i.uv), parallax_n, i.wt, v, UNTOON_FEATURE_PARALLAX > 0.5);
 	let layer_uv_mat = toon_matcap_uv(
 		i.uv1,
 		geometry_n_faced_pre,
@@ -2060,11 +2241,11 @@ fn toon_fragment(i: VsOut, front_facing: bool, use_transparent_prepass: bool, fu
 	} else {
 		mask_discard_toon(main_col.rgb, a, alpha_kind, cutoff);
 	}
-	if (!is_fur_pass) {
+	if (!is_fur_pass && !use_transparent_prepass) {
 		liltoon_blend_discard(a, alpha_kind, cutoff, !is_untoon_gem_profile);
 	}
 	if use_transparent_prepass {
-		discard_transparent_zprepass(a, alpha_kind, cutoff, drawu.alpha_ext_params.x, drawu.outline_params.w);
+		discard_transparent_back_pass(a, alpha_kind);
 	}
 	discard_invisible_transparent_zwrite(a, alpha_kind, drawu.outline_params.w);
 	var out_a = fragment_out_alpha(alpha_kind, a, drawu.base_color.a) * fur_alpha;
@@ -2093,15 +2274,20 @@ fn toon_fragment(i: VsOut, front_facing: bool, use_transparent_prepass: bool, fu
 		return vec4<f32>(premultiply_when_blending(max(base, vec3<f32>(0.0, 0.0, 0.0)), out_a, alpha_kind, !compute_fur && !fur_cutout_pre && !is_untoon_additive_blend), out_a);
 	}
 	let normal_scale = select(drawu.shade_color.w, 0.0, (dbg & DBG_DISABLE_NORMAL_MAP) != 0u || is_fur_pass);
-	let geometry_n_faced = face_normal(normalize(i.wn), front_facing, dbg);
-	let n_faced = face_normal(normal_mapped(i.wn, i.wt, uv, i.uv1, i.uv2, i.uv3, normal_scale), front_facing, dbg);
+	let geometry_n_faced = toon_origin_normal(normalize(i.wn), front_facing, dbg, flip_backface_normal);
+	let n_faced = toon_face_normal(normal_mapped(i.wn, i.wt, uv, i.uv1, i.uv2, i.uv3, normal_scale), front_facing, dbg, flip_backface_normal);
+	if (UNTOON_FEATURE_MTOON > 0.5 && (dbg & MAT_MTOON) != 0u && !is_fur_pass) {
+		var mtoon_n = n_faced;
+		if ((dbg & MAT_MTOON_V0) != 0u) {
+			mtoon_n = mtoon_v0_normal(normal_mapped(i.wn, i.wt, uv, i.uv1, i.uv2, i.uv3, normal_scale), v);
+		}
+		return vec4<f32>(premultiply_when_blending(mtoon_color(base, uv, mtoon_n, v, false), out_a, alpha_kind, !is_untoon_additive_blend), out_a);
+	}
 	let base_l = normalize(frame.light_dir.xyz);
 	let l = liltoon_light_direction(base_l);
 	let gem_backface_normal = is_untoon_gem_profile && !front_facing;
-	let lil_geometry_n_faced = lil_flip_backface_normal(geometry_n_faced, front_facing, drawu.material_ext_params.x);
-	let lil_n_faced = lil_flip_backface_normal(n_faced, front_facing, drawu.material_ext_params.x);
-	let geometry_n = select(lil_geometry_n_faced, normalize(lil_geometry_n_faced - v * 0.2), gem_backface_normal);
-	let n = select(lil_n_faced, normalize(lil_n_faced - v * 0.2), gem_backface_normal);
+	let geometry_n = select(geometry_n_faced, normalize(geometry_n_faced - v * 0.2), gem_backface_normal && (dbg & MAT_LILTOON_SOURCE) == 0u);
+	let n = select(n_faced, normalize(n_faced - v * 0.2), gem_backface_normal);
 	let lil_light_color = liltoon_light_color(l);
 	let effect_light_color = lil_light_color;
 	let shadow_n = normalize(mix(geometry_n, n, clamp(drawu.shadow_ext_params.w, 0.0, 1.0)));
@@ -2114,6 +2300,8 @@ fn toon_fragment(i: VsOut, front_facing: bool, use_transparent_prepass: bool, fu
 	let lil_indirect_light_color = liltoon_indirect_light_color(l);
 
 	let backface_shadow = select(1.0 - clamp(drawu.material_ext_params.y, 0.0, 1.0), 1.0, front_facing);
+	let light_attenuation = received_light(i.wp, normalize(i.wn));
+	let calculated_shadow = clamp(light_attenuation + distance(l, base_l), 0.0, 1.0);
 	var shading: f32;
 	var lil_shadowmix = 1.0;
 	if (UNTOON_FEATURE_SHADOW_LAYERS > 0.5 && drawu.shadow_params.x > 0.5) {
@@ -2124,8 +2312,8 @@ fn toon_fragment(i: VsOut, front_facing: bool, use_transparent_prepass: bool, fu
 		let shadow_mask_type = drawu.shadow_ao_params.y;
 		var primary_value = dot(shadow_n, l) * 0.5 + 0.5;
 		if shadow_mask_type >= 1.5 {
-			let face_right = normalize_or((drawt.model * vec4<f32>(1.0, 0.0, 0.0, 0.0)).xyz, vec3<f32>(1.0, 0.0, 0.0));
-			var face_forward = (drawt.model * vec4<f32>(0.0, 0.0, 1.0, 0.0)).xyz;
+			let face_right = normalize_or((drawt.object * vec4<f32>(1.0, 0.0, 0.0, 0.0)).xyz, vec3<f32>(1.0, 0.0, 0.0));
+			var face_forward = (drawt.object * vec4<f32>(0.0, 0.0, 1.0, 0.0)).xyz;
 			face_forward.y = face_forward.y * drawu.shadow_ao_params.w;
 			face_forward = normalize_or(face_forward, vec3<f32>(0.0, 0.0, 1.0));
 			var face_light = l;
@@ -2135,6 +2323,7 @@ fn toon_fragment(i: VsOut, front_facing: bool, use_transparent_prepass: bool, fu
 			let sdf_value = clamp(dot(face_light, face_forward) * 0.5 + sdf * 0.5 + 0.25, 0.0, 1.0);
 			primary_value = mix(sdf_value, primary_value, shadow_strength_mask.b);
 		}
+		primary_value = primary_value * mix(1.0, calculated_shadow, drawu.material_ext_params.w);
 		let lil_shadow_value = lil_shadow_apply_pre_ao(primary_value, shadow_border_mask.r, shadow_post_ao);
 		let shadow_aa_scale = select(max(drawu.alpha_ext_params.y, 0.0), 0.0, shadow_mask_type >= 1.5);
 		let lil_shadow_raw = lil_tooning_no_saturate_scale(
@@ -2148,12 +2337,12 @@ fn toon_fragment(i: VsOut, front_facing: bool, use_transparent_prepass: bool, fu
 		var lil_shadow = raw_lil_shadow;
 		var primary_strength_mask = shadow_strength_mask.r;
 		if shadow_mask_type >= 0.5 && shadow_mask_type < 1.5 {
-			let flat_normal = normalize_or((drawt.model * vec4<f32>(0.0, 0.25, 1.0, 0.0)).xyz, vec3<f32>(0.0, 0.25, 1.0));
+			let flat_normal = normalize_or((drawt.object * vec4<f32>(0.0, 0.25, 1.0, 0.0)).xyz, vec3<f32>(0.0, 0.25, 1.0));
 			let flat_shadow = clamp(
 				(dot(flat_normal, l) + drawu.shadow_ao_params.z) / max(drawu.shadow_ao_params.w, 0.000001),
 				0.0,
 				1.0,
-			);
+			) * mix(1.0, calculated_shadow, drawu.material_ext_params.w);
 			lil_shadow = mix(flat_shadow, lil_shadow, shadow_strength_mask.r);
 			primary_strength_mask = 1.0;
 		} else if shadow_mask_type >= 1.5 {
@@ -2182,8 +2371,8 @@ fn toon_fragment(i: VsOut, front_facing: bool, use_transparent_prepass: bool, fu
 		var shadow2_source = dot(shadow2_n, l) * 0.5 + 0.5;
 		var shadow3_source = dot(shadow3_n, l) * 0.5 + 0.5;
 		if shadow_mask_type >= 1.5 {
-			let face_right = normalize_or((drawt.model * vec4<f32>(1.0, 0.0, 0.0, 0.0)).xyz, vec3<f32>(1.0, 0.0, 0.0));
-			var face_forward = (drawt.model * vec4<f32>(0.0, 0.0, 1.0, 0.0)).xyz;
+			let face_right = normalize_or((drawt.object * vec4<f32>(1.0, 0.0, 0.0, 0.0)).xyz, vec3<f32>(1.0, 0.0, 0.0));
+			var face_forward = (drawt.object * vec4<f32>(0.0, 0.0, 1.0, 0.0)).xyz;
 			face_forward.y = face_forward.y * drawu.shadow_ao_params.w;
 			face_forward = normalize_or(face_forward, vec3<f32>(0.0, 0.0, 1.0));
 			var face_light = l;
@@ -2195,6 +2384,9 @@ fn toon_fragment(i: VsOut, front_facing: bool, use_transparent_prepass: bool, fu
 			shadow2_source = mix(sdf_value, shadow2_source, shadow_strength_mask.b);
 			shadow3_source = mix(sdf_value, shadow3_source, shadow_strength_mask.b);
 		}
+		primary_source = primary_source * mix(1.0, calculated_shadow, drawu.material_ext_params.w);
+		shadow2_source = shadow2_source * mix(1.0, calculated_shadow, drawu.shadow2_params.w);
+		shadow3_source = shadow3_source * mix(1.0, calculated_shadow, drawu.shadow3_params.w);
 		let shadow_aa_scale = select(max(drawu.alpha_ext_params.y, 0.0), 0.0, shadow_mask_type >= 1.5);
 		let shadow2_value = lil_shadow_apply_pre_ao(shadow2_source, shadow_border_mask.g, shadow_post_ao);
 		let shadow2_color_texel = textureSample(shadow2_color_tex, shade_samp, uv);
@@ -2207,12 +2399,12 @@ fn toon_fragment(i: VsOut, front_facing: bool, use_transparent_prepass: bool, fu
 		);
 		var shadow2 = clamp(lil_shadow_apply_post_ao(shadow2_raw, shadow_border_mask.g, shadow_post_ao), 0.0, 1.0) * backface_shadow;
 		if shadow_mask_type >= 0.5 && shadow_mask_type < 1.5 {
-			let flat_normal = normalize_or((drawt.model * vec4<f32>(0.0, 0.25, 1.0, 0.0)).xyz, vec3<f32>(0.0, 0.25, 1.0));
+			let flat_normal = normalize_or((drawt.object * vec4<f32>(0.0, 0.25, 1.0, 0.0)).xyz, vec3<f32>(0.0, 0.25, 1.0));
 			let flat_shadow = clamp(
 				(dot(flat_normal, l) + drawu.shadow_ao_params.z) / max(drawu.shadow_ao_params.w, 0.000001),
 				0.0,
 				1.0,
-			);
+			) * mix(1.0, calculated_shadow, drawu.material_ext_params.w);
 			shadow2 = mix(flat_shadow, shadow2, shadow_strength_mask.r);
 		}
 		let shadow2_strength = clamp((1.0 - shadow2) * drawu.shadow2_color.a, 0.0, 1.0);
@@ -2228,12 +2420,12 @@ fn toon_fragment(i: VsOut, front_facing: bool, use_transparent_prepass: bool, fu
 		);
 		var shadow3 = clamp(lil_shadow_apply_post_ao(shadow3_raw, shadow_border_mask.b, shadow_post_ao), 0.0, 1.0) * backface_shadow;
 		if shadow_mask_type >= 0.5 && shadow_mask_type < 1.5 {
-			let flat_normal = normalize_or((drawt.model * vec4<f32>(0.0, 0.25, 1.0, 0.0)).xyz, vec3<f32>(0.0, 0.25, 1.0));
+			let flat_normal = normalize_or((drawt.object * vec4<f32>(0.0, 0.25, 1.0, 0.0)).xyz, vec3<f32>(0.0, 0.25, 1.0));
 			let flat_shadow = clamp(
 				(dot(flat_normal, l) + drawu.shadow_ao_params.z) / max(drawu.shadow_ao_params.w, 0.000001),
 				0.0,
 				1.0,
-			);
+			) * mix(1.0, calculated_shadow, drawu.material_ext_params.w);
 			shadow3 = mix(flat_shadow, shadow3, shadow_strength_mask.r);
 		}
 		let shadow3_strength = clamp((1.0 - shadow3) * drawu.shadow3_color.a, 0.0, 1.0);
@@ -2255,12 +2447,12 @@ fn toon_fragment(i: VsOut, front_facing: bool, use_transparent_prepass: bool, fu
 		);
 		var border_mix = clamp(lil_shadow_apply_post_ao(border_mix_raw, shadow_border_mask.r, shadow_post_ao), 0.0, 1.0) * backface_shadow;
 		if shadow_mask_type >= 0.5 && shadow_mask_type < 1.5 {
-			let flat_normal = normalize_or((drawt.model * vec4<f32>(0.0, 0.25, 1.0, 0.0)).xyz, vec3<f32>(0.0, 0.25, 1.0));
+			let flat_normal = normalize_or((drawt.object * vec4<f32>(0.0, 0.25, 1.0, 0.0)).xyz, vec3<f32>(0.0, 0.25, 1.0));
 			let flat_shadow = clamp(
 				(dot(flat_normal, l) + drawu.shadow_ao_params.z) / max(drawu.shadow_ao_params.w, 0.000001),
 				0.0,
 				1.0,
-			);
+			) * mix(1.0, calculated_shadow, drawu.material_ext_params.w);
 			border_mix = mix(flat_shadow, border_mix, shadow_strength_mask.r);
 		}
 		indirect_col = mix(indirect_col, direct_col, border_mix * drawu.shadow_border_color.rgb);
@@ -2389,7 +2581,7 @@ fn toon_fragment(i: VsOut, front_facing: bool, use_transparent_prepass: bool, fu
 			let specular_term = smith_joint_ggx * ggx * nl_spec;
 			specular_reflect = specular_term * fresnel_term(specular_color, lh);
 		}
-		specular_reflect = specular_reflect * lil_shadowmix;
+		specular_reflect = specular_reflect * lil_shadowmix * light_attenuation;
 		specular = specular_reflect * effect_light_color;
 		specular_blend = specular_reflect;
 		let reflection_lighting = mix(
@@ -2497,15 +2689,15 @@ fn toon_fragment(i: VsOut, front_facing: bool, use_transparent_prepass: bool, fu
 	}
 	if (UNTOON_FEATURE_BACKLIGHT > 0.5 && !is_untoon_gem_profile && drawu.backlight_params.x > 0.5) {
 		let backlight_n = mix(geometry_n, n, clamp(drawu.backlight_params.z, 0.0, 1.0));
-		let backlight_factor = pow(clamp(-dot(normalize(l + v), l) * 0.5 + 0.5, 0.0, 1.0), max(drawu.backlight_params.w, 0.00001));
-		let backlight_ln_dir = normalize(-v * clamp(drawu.backlight_ext_params.z, 0.0, 1.0) + l);
-		let backlight_receive_shadow = mix(1.0, shading, clamp(drawu.backlight_shadow_params.x, 0.0, 1.0));
-		let backlight_ln_raw = (dot(backlight_ln_dir, backlight_n) * 0.5 + 0.5) * backlight_receive_shadow;
+		// lilToon's fd.hl uses the camera direction (headV) in a mono view.
+		let backlight_factor = pow(clamp(-dot(v, l) * 0.5 + 0.5, 0.0, 1.0), max(drawu.backlight_params.w, 0.00001));
+		let backlight_ln_dir = safe_normalize_or(l - v * clamp(drawu.backlight_ext_params.z, 0.0, 1.0), vec3<f32>(0.0));
+		let backlight_ln_raw = dot(backlight_ln_dir, backlight_n) * 0.5 + 0.5;
 		let backlight_ln = lil_tooning_scale(
 			backlight_ln_raw,
 			clamp(drawu.backlight_ext_params.x, 0.0, 1.0),
 			clamp(drawu.backlight_ext_params.y, 0.0, 1.0)
-		);
+		) * select(1.0, calculated_shadow, drawu.backlight_shadow_params.x > 0.5);
 		let backlight_backface = lil_backface_visibility(drawu.backlight_ext_params.w, front_facing);
 		let backlight_color_uv = uv * drawu.backlight_color_uv_offset_scale.zw + drawu.backlight_color_uv_offset_scale.xy;
 		let backlight_color_sample = textureSample(backlight_color_tex, base_samp, backlight_color_uv);
@@ -2521,7 +2713,7 @@ fn toon_fragment(i: VsOut, front_facing: bool, use_transparent_prepass: bool, fu
 		let refraction_strength = drawu.gem_params.x;
 		if (abs(refraction_strength) > 0.00001) {
 			let refraction_fresnel = pow(clamp(1.0 - max(dot(n, v), 0.0), 0.0, 1.0), max(drawu.reflection_ext_params.z, 0.0001));
-			let base_screen_uv = screen_uv(i.clip);
+			let base_screen_uv = screen_uv(i.wp);
 			let screen_offset = liltoon_refraction_offset(n) * refraction_strength * refraction_fresnel;
 			var refract_color = textureSample(screen_tex, screen_samp, clamp(base_screen_uv + screen_offset, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
 			refract_color = refract_color * drawu.gem_particle_color.rgb;
@@ -2545,7 +2737,7 @@ fn toon_fragment(i: VsOut, front_facing: bool, use_transparent_prepass: bool, fu
 		if (is_untoon_gem_profile) {
 			let refraction_strength = drawu.gem_params.x;
 			let refraction_fresnel = pow(clamp(1.0 - abs(dot(n, v)), 0.0, 1.0), max(drawu.reflection_ext_params.z, 0.0001));
-			let base_screen_uv = screen_uv(i.clip);
+			let base_screen_uv = screen_uv(i.wp);
 			let screen_offset = liltoon_refraction_offset(n) * refraction_fresnel;
 			let chroma = clamp(drawu.gem_params.y, 0.0, 1.0);
 			let refract_r = textureSample(screen_tex, screen_samp, clamp(base_screen_uv + screen_offset * refraction_strength, vec2<f32>(0.0), vec2<f32>(1.0))).r;
@@ -2568,7 +2760,7 @@ fn toon_fragment(i: VsOut, front_facing: bool, use_transparent_prepass: bool, fu
 			if (UNTOON_FEATURE_MATCAP > 0.5 && drawu.matcap_params.x > 0.0) {
 				var matcap_base_n = mix(geometry_n, n, clamp(drawu.matcap_ext_params.x, 0.0, 1.0));
 				if (UNTOON_FEATURE_MATCAP_CUSTOM_NORMAL > 0.5 && drawu.matcap_bump_params.x > 0.5) {
-					matcap_base_n = liltoon_custom_matcap_normal(i.wn, i.wt, uv, drawu.matcap_bump_uv_offset_scale, drawu.matcap_bump_params.y, 0.0, front_facing, dbg, drawu.material_ext_params.x, gem_backface_normal, v);
+					matcap_base_n = liltoon_custom_matcap_normal(i.wn, i.wt, uv, drawu.matcap_bump_uv_offset_scale, drawu.matcap_bump_params.y, 0.0, front_facing, dbg, flip_backface_normal, gem_backface_normal, v);
 				}
 				let matcap_anisotropy = clamp(drawu.anisotropy_params.w * anisotropy_basis.enabled, 0.0, 1.0);
 				let matcap_n = normalize(select(matcap_base_n, mix(matcap_base_n, anisotropy_n, matcap_anisotropy), matcap_anisotropy > 0.0));
@@ -2588,7 +2780,7 @@ fn toon_fragment(i: VsOut, front_facing: bool, use_transparent_prepass: bool, fu
 			if (UNTOON_FEATURE_MATCAP_SECOND > 0.5 && drawu.matcap2_params.x > 0.0) {
 				var matcap2_base_n = mix(geometry_n, n, clamp(drawu.matcap2_ext_params.x, 0.0, 1.0));
 				if (UNTOON_FEATURE_MATCAP_CUSTOM_NORMAL > 0.5 && drawu.matcap2_bump_params.x > 0.5) {
-					matcap2_base_n = liltoon_custom_matcap_normal(i.wn, i.wt, uv, drawu.matcap2_bump_uv_offset_scale, drawu.matcap2_bump_params.y, 1.0, front_facing, dbg, drawu.material_ext_params.x, gem_backface_normal, v);
+					matcap2_base_n = liltoon_custom_matcap_normal(i.wn, i.wt, uv, drawu.matcap2_bump_uv_offset_scale, drawu.matcap2_bump_params.y, 1.0, front_facing, dbg, flip_backface_normal, gem_backface_normal, v);
 				}
 				let matcap2_anisotropy = clamp(drawu.anisotropy_ext_params.x * anisotropy_basis.enabled, 0.0, 1.0);
 				let matcap2_n = select(matcap2_base_n, normalize(mix(matcap2_base_n, anisotropy_n, matcap2_anisotropy)), matcap2_anisotropy > 0.0);
@@ -2613,7 +2805,7 @@ fn toon_fragment(i: VsOut, front_facing: bool, use_transparent_prepass: bool, fu
 		if (!disable_matcap && UNTOON_FEATURE_MATCAP > 0.5) {
 			var matcap_base_n = mix(geometry_n, n, clamp(drawu.matcap_ext_params.x, 0.0, 1.0));
 			if (UNTOON_FEATURE_MATCAP_CUSTOM_NORMAL > 0.5 && drawu.matcap_bump_params.x > 0.5) {
-				matcap_base_n = liltoon_custom_matcap_normal(i.wn, i.wt, uv, drawu.matcap_bump_uv_offset_scale, drawu.matcap_bump_params.y, 0.0, front_facing, dbg, drawu.material_ext_params.x, gem_backface_normal, v);
+				matcap_base_n = liltoon_custom_matcap_normal(i.wn, i.wt, uv, drawu.matcap_bump_uv_offset_scale, drawu.matcap_bump_params.y, 0.0, front_facing, dbg, flip_backface_normal, gem_backface_normal, v);
 			}
 			let matcap_anisotropy = clamp(drawu.anisotropy_params.w * anisotropy_basis.enabled, 0.0, 1.0);
 			let matcap_n = normalize(select(matcap_base_n, mix(matcap_base_n, anisotropy_n, matcap_anisotropy), matcap_anisotropy > 0.0));
@@ -2636,7 +2828,7 @@ fn toon_fragment(i: VsOut, front_facing: bool, use_transparent_prepass: bool, fu
 			if (UNTOON_FEATURE_MATCAP_SECOND > 0.5 && drawu.matcap2_params.x > 0.0) {
 				var matcap2_base_n = mix(geometry_n, n, clamp(drawu.matcap2_ext_params.x, 0.0, 1.0));
 				if (UNTOON_FEATURE_MATCAP_CUSTOM_NORMAL > 0.5 && drawu.matcap2_bump_params.x > 0.5) {
-					matcap2_base_n = liltoon_custom_matcap_normal(i.wn, i.wt, uv, drawu.matcap2_bump_uv_offset_scale, drawu.matcap2_bump_params.y, 1.0, front_facing, dbg, drawu.material_ext_params.x, gem_backface_normal, v);
+					matcap2_base_n = liltoon_custom_matcap_normal(i.wn, i.wt, uv, drawu.matcap2_bump_uv_offset_scale, drawu.matcap2_bump_params.y, 1.0, front_facing, dbg, flip_backface_normal, gem_backface_normal, v);
 				}
 				let matcap2_anisotropy = clamp(drawu.anisotropy_ext_params.x * anisotropy_basis.enabled, 0.0, 1.0);
 				let matcap2_n = select(matcap2_base_n, normalize(mix(matcap2_base_n, anisotropy_n, matcap2_anisotropy)), matcap2_anisotropy > 0.0);
@@ -2737,8 +2929,53 @@ fn toon_fragment(i: VsOut, front_facing: bool, use_transparent_prepass: bool, fu
 	);
 }
 
+// How much of the main light reaches a point: 1 in the open, 0 behind another part of the avatar.
+fn received_light(wp: vec3<f32>, n: vec3<f32>) -> f32 {
+	if (frame.shadow_params.x < 0.5 || drawu.backlight_shadow_params.y < 0.5) {
+		return 1.0;
+	}
+	let l = normalize(frame.light_dir.xyz);
+	let texel = frame.shadow_params.y;
+	let side = select(-n, n, dot(n, l) >= 0.0);
+	let seen = frame.shadow_view_proj * vec4<f32>(wp + (side + l) * texel * 1.5, 1.0);
+	let size = frame.shadow_params.z;
+	let place = (seen.xy * vec2<f32>(0.5, -0.5) + 0.5) * size - 0.5;
+	if (any(place < vec2<f32>(1.0)) || any(place > vec2<f32>(size - 3.0)) || seen.z > 1.0) {
+		return 1.0;
+	}
+	// The mean over 3 x 3 texels around the point.
+	let corner = vec2<i32>(floor(place));
+	let part = fract(place);
+	let wx = vec4<f32>(1.0 - part.x, 1.0, 1.0, part.x);
+	let wy = vec4<f32>(1.0 - part.y, 1.0, 1.0, part.y);
+	var lit = 0.0;
+	for (var y = 0; y < 4; y = y + 1) {
+		for (var x = 0; x < 4; x = x + 1) {
+			let nearest = textureLoad(received_shadow_tex, corner + vec2<i32>(x - 1, y - 1), 0);
+			lit = lit + select(0.0, wx[x] * wy[y], seen.z <= nearest);
+		}
+	}
+	return lit / 9.0;
+}
+
+@fragment
+fn fs_shadow_caster(i: VsOut, @builtin(front_facing) front_facing: bool) {
+	discard_by_cull_mode(front_facing, bitcast<u32>(drawu.params.w));
+	let alpha_kind = drawu.params.y;
+	let uv = animated_uv(i.uv);
+	let a = apply_lil_alpha_mask(textureSample(tex, base_samp, uv).a * drawu.base_color.a, uv) * i.id_mask.x;
+	// lilToon thins the shadow of see-through parts with a dither; half is where it turns solid.
+	if (i.id_mask.x <= 0.0 || (alpha_kind > 0.5 && a < max(drawu.params.z, select(0.0, 0.5, alpha_kind > 1.5)))) {
+		discard;
+	}
+}
+
 @fragment
 fn fs_toon(i: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+	if (drawu.material_ext_params.z > 0.5) {
+		discard_by_cull_mode(front_facing, bitcast<u32>(drawu.params.w));
+		return textureSample(tex, base_samp, animated_uv(i.uv)) * drawu.base_color;
+	}
 	return toon_fragment(i, front_facing, false, 0.0, 1.0, 0.0, false, i.uv);
 }
 
@@ -2789,23 +3026,40 @@ fn fs_outline(i: VsOut) -> @location(0) vec4<f32> {
 	}
 	let uv = animated_uv(i.uv);
 	let samp_tex = textureSample(tex, base_samp, uv);
-	let a = apply_lil_alpha_mask(samp_tex.a * drawu.base_color.a, uv);
-	mask_discard_toon(samp_tex.rgb, a, drawu.params.y, drawu.params.z);
-	let mask = textureSample(outline_width_tex, outline_width_samp, uv).r;
+	let mask = outline_width_mask(textureSample(outline_width_tex, outline_width_samp, uv));
 	if (mask <= 0.001) {
 		discard;
 	}
 	let outline_sample = textureSample(outline_tex, base_samp, uv);
 	let n = normalize(i.wn);
-	let l = normalize(frame.light_dir.xyz);
-	let lighting_scalar = clamp(0.35 + 0.65 * max(dot(n, l), 0.0), 0.0, 1.0);
-	let outline_base = drawu.outline_color.rgb * outline_sample.rgb;
-	let lit_base = outline_base * mix(vec3<f32>(1.0, 1.0, 1.0), vec3<f32>(lighting_scalar, lighting_scalar, lighting_scalar), clamp(drawu.outline_params.z, 0.0, 1.0));
-	let outline_ndotl = dot(n, l) * 0.5 + 0.5;
-	let lit_factor = clamp(outline_ndotl * drawu.outline_lit_params.x + drawu.outline_lit_params.y, 0.0, 1.0) * clamp(drawu.outline_lit_color.a, 0.0, 1.0);
-	let lit_color = mix(drawu.outline_lit_color.rgb, samp_tex.rgb * drawu.outline_lit_color.rgb, clamp(drawu.outline_lit_params.z, 0.0, 1.0));
-	let color = mix(lit_base, lit_color, lit_factor);
-	return vec4<f32>(color, clamp(drawu.outline_color.a * outline_sample.a, 0.0, 1.0));
+	if (UNTOON_FEATURE_MTOON > 0.5 && (dbg & MAT_MTOON) != 0u) {
+		mask_discard_toon(samp_tex.rgb, apply_lil_alpha_mask(samp_tex.a * drawu.base_color.a, uv), drawu.params.y, drawu.params.z);
+		// 0.x lights the outline as the surface it surrounds, 1.0 as the far side that is really drawn.
+		let v = normalize(frame.camera_pos.xyz - i.wp);
+		let outline_n = select(-n, -mtoon_v0_normal(n, v), (dbg & MAT_MTOON_V0) != 0u);
+		let surface = mtoon_color(samp_tex.rgb * drawu.base_color.rgb, uv, outline_n, v, true);
+		let mtoon_outline = drawu.outline_color.rgb * mix(vec3<f32>(1.0), surface, clamp(drawu.outline_params.z, 0.0, 1.0));
+		return vec4<f32>(mtoon_outline, clamp(drawu.outline_color.a * outline_sample.a, 0.0, 1.0));
+	}
+	let alpha_kind = drawu.params.y;
+	var a = 1.0;
+	if (alpha_kind > 0.5) {
+		a = apply_lil_alpha_mask(outline_sample.a * drawu.outline_color.a, uv);
+		if (a < drawu.params.z) {
+			discard;
+		}
+	}
+	let l = liltoon_light_direction(normalize(frame.light_dir.xyz));
+	let col = lil_tone_correction(outline_sample.rgb, drawu.outline_tex_hsvg);
+	let seen_n = safe_normalize_or(vec3<f32>((frame.view * vec4<f32>(n, 0.0)).xy, 0.0), vec3<f32>(0.0));
+	let seen_l = safe_normalize_or(vec3<f32>((frame.view * vec4<f32>(l, 0.0)).xy, 0.0), vec3<f32>(0.0));
+	let ndotl = dot(seen_n, seen_l) * 0.5 + 0.5;
+	let lit_factor = clamp(ndotl * drawu.outline_lit_params.x + drawu.outline_lit_params.y, 0.0, 1.0) * clamp(drawu.outline_lit_color.a, 0.0, 1.0)
+		* select(1.0, received_light(i.wp, n), drawu.outline_lit_params.w > 0.5);
+	let lit_color = mix(drawu.outline_lit_color.rgb, col * drawu.outline_lit_color.rgb, clamp(drawu.outline_lit_params.z, 0.0, 1.0));
+	let painted = mix(col * drawu.outline_color.rgb, lit_color, lit_factor);
+	let color = mix(painted, painted * liltoon_light_color(l), clamp(drawu.outline_params.z, 0.0, 1.0));
+	return vec4<f32>(select(color, color * a, alpha_kind > 1.5), a);
 }
 
 @fragment

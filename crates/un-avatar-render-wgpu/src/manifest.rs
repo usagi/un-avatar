@@ -8,7 +8,7 @@ use crate::{
 	mesh_pass::{AvatarOutlineKind, AvatarOutlinePolicy},
 	options::{
 		AnimatorActionBindingOptions, AnimatorActionTransitionOptions, AudioLinkSource, AvatarWindowOptions, BloomOptions, BloomQuality,
-		ColorGradingLook, ContactShadowOptions, DirectionalLightOptions, EnvironmentColorOptions, EnvironmentLightOptions,
+		ColorGradingLook, ContactShadowOptions, DirectionalLightOptions, EnvironmentColorOptions, EnvironmentLightOptions, OutfitModel,
 		PrimaryMotionSource, SsaoOptions, UnmotionZenohSubscriptionOptions, WardrobeBindingKind, WardrobeBindingOptions,
 	},
 };
@@ -33,6 +33,9 @@ pub(crate) struct RendererManifest {
 	pub vmc_address: Option<SocketAddr>,
 	pub vmc_port: Option<u16>,
 	pub motion: Option<MotionManifest>,
+	pub arm_pose: un_avatar_core::ArmPose,
+	pub input_devices: un_avatar_core::InputDevices,
+	pub lip_sync: Option<crate::microphone::Config>,
 	pub audio_link: Option<AudioLinkManifest>,
 	pub physics: Option<PhysicsManifest>,
 	pub aa: Option<AaMode>,
@@ -75,6 +78,18 @@ pub(crate) struct WardrobeManifest {
 	pub shortcuts: Option<Vec<WardrobeShortcutManifest>>,
 	pub bindings: Option<Vec<WardrobeBindingManifest>>,
 	pub transition: Option<WardrobeTransitionManifest>,
+	/// 衣装 ID ごとの、小物の付け外し。
+	pub props: Option<std::collections::BTreeMap<String, std::collections::BTreeMap<String, f32>>>,
+	/// 衣装ごとに書き出した、同じ人のモデル。
+	pub models: Vec<OutfitModelManifest>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
+pub(crate) struct OutfitModelManifest {
+	pub id: String,
+	pub name: String,
+	pub path: std::path::PathBuf,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -128,12 +143,13 @@ fn wardrobe_bindings_from_manifest(wardrobe: WardrobeManifest) -> Vec<WardrobeBi
 		{
 			"keyboard" => WardrobeBindingKind::Keyboard,
 			"midi_note" | "midinote" | "midi note" => WardrobeBindingKind::MidiNote,
+			"sign" => WardrobeBindingKind::Sign,
 			_ => continue,
 		};
 		let binding_text = binding.binding.unwrap_or_default().trim().to_string();
 		let channel = binding.channel.filter(|channel| (1..=16).contains(channel));
 		let note = binding.note.filter(|note| *note <= 127);
-		if kind == WardrobeBindingKind::Keyboard && binding_text.is_empty() {
+		if kind != WardrobeBindingKind::MidiNote && binding_text.is_empty() {
 			continue;
 		}
 		if kind == WardrobeBindingKind::MidiNote && (channel.is_none() || note.is_none()) {
@@ -403,6 +419,13 @@ pub(crate) struct MotionManifest {
 	/// VMC `Root.translation` を scene root へ加算するか。既定 `false`。詳細は
 	/// [`AvatarWindowOptions::apply_vmc_root_translation`] のドキュメントを参照。
 	pub apply_vmc_root_translation: Option<bool>,
+	/// 動きが届かない間、待ち姿になるか。既定 `true`。
+	pub idle: Option<bool>,
+	/// ポーズやダンスのファイル。
+	#[serde(default)]
+	pub clips: Vec<crate::ClipFile>,
+	/// 手の合図で表情を変えるか。既定 `false`。
+	pub hand_signs: Option<bool>,
 	/// 旧 manifest 互換の primary source 選択。現在の姿勢適用は key 単位の後着優先。
 	pub primary_source: Option<PrimaryMotionSource>,
 }
@@ -614,6 +637,7 @@ impl RendererManifest {
 		if let Some(title) = self.title {
 			opts.title = title;
 		}
+		opts.input_devices = self.input_devices;
 		if let Some(decorations) = self.decorations {
 			opts.decorations = decorations;
 		}
@@ -632,6 +656,21 @@ impl RendererManifest {
 		if let Some(mut wardrobe) = self.wardrobe {
 			if let Some(transition) = wardrobe.transition.take() {
 				transition.apply_to(opts);
+			}
+			opts.wardrobe_props = wardrobe.props.take().unwrap_or_default();
+			opts.outfit_models = std::mem::take(&mut wardrobe.models)
+				.into_iter()
+				.map(|model| OutfitModel {
+					id: model.id.trim().to_string(),
+					name: model.name,
+					path: model.path,
+				})
+				.filter(|model| !model.id.is_empty() && model.id != crate::OUTFIT_BASE && !model.path.as_os_str().is_empty())
+				.collect();
+			// `.unavatar` は、衣装を自分の中に持つ。
+			let whole = opts.gltf_path.as_deref().and_then(Path::extension);
+			if whole.is_some_and(|ext| ["unavatar", "unaa"].iter().any(|known| ext.eq_ignore_ascii_case(known))) {
+				opts.outfit_models.clear();
 			}
 			opts.wardrobe_bindings = wardrobe_bindings_from_manifest(wardrobe);
 		}
@@ -813,12 +852,13 @@ fn animator_binding_from_manifest(binding: AnimatorBindingManifest) -> Option<An
 	{
 		"keyboard" => WardrobeBindingKind::Keyboard,
 		"midi_note" | "midinote" | "midi note" => WardrobeBindingKind::MidiNote,
+		"sign" => WardrobeBindingKind::Sign,
 		_ => return None,
 	};
 	let binding_text = binding.binding.unwrap_or_default().trim().to_string();
 	let channel = binding.channel.filter(|channel| (1..=16).contains(channel));
 	let note = binding.note.filter(|note| *note <= 127);
-	if kind == WardrobeBindingKind::Keyboard && binding_text.is_empty() {
+	if kind != WardrobeBindingKind::MidiNote && binding_text.is_empty() {
 		return None;
 	}
 	if kind == WardrobeBindingKind::MidiNote && (channel.is_none() || note.is_none()) {
@@ -1273,6 +1313,13 @@ impl MotionManifest {
 		if let Some(v) = self.apply_vmc_root_translation {
 			opts.apply_vmc_root_translation = v;
 		}
+		opts.motion_clips = self.clips;
+		if let Some(v) = self.idle {
+			opts.idle = v;
+		}
+		if let Some(v) = self.hand_signs {
+			opts.hand_signs = v;
+		}
 		if let Some(primary) = self.primary_source {
 			opts.primary_motion_source = primary;
 		}
@@ -1562,6 +1609,26 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn outfit_files_are_read_for_a_vrm_and_ignored_for_an_unavatar() {
+		let read = |main: &str| {
+			let text = format!(
+				"avatar_path = '{main}'\n[[wardrobe.models]]\nid = 'vrm:b'\nname = 'B'\npath = 'b.vrm'\n\
+				 [[wardrobe.models]]\nid = 'base'\npath = 'c.vrm'\n[[wardrobe.models]]\nid = 'vrm:d'\n"
+			);
+			let mut opts = crate::AvatarWindowOptions::default();
+			toml::from_str::<super::RendererManifest>(&text).unwrap().apply_to(&mut opts);
+			opts.outfit_models
+		};
+		let expected = crate::options::OutfitModel {
+			id: "vrm:b".into(),
+			name: "B".into(),
+			path: "b.vrm".into(),
+		};
+		assert_eq!(read("a.vrm"), [expected]);
+		assert!(read("a.unavatar").is_empty());
+	}
+
+	#[test]
 	fn unmotion_manifest_applies_multiple_subscriptions() {
 		let manifest: RendererManifest = toml::from_str(
 			r#"
@@ -1581,11 +1648,11 @@ subscriptions = [
 		assert_eq!(opts.unmotion_zenoh.subscriptions.len(), 2);
 		assert_eq!(opts.unmotion_zenoh.subscriptions[0].id, "un-motion/frame");
 		assert_eq!(
-			opts.unmotion_zenoh.subscriptions[0].connect_endpoint().as_deref(),
-			Some("tcp/192.0.2.10:47447")
+			opts.unmotion_zenoh.subscriptions[0].address().as_deref(),
+			Some("192.0.2.10:47447")
 		);
 		assert_eq!(opts.unmotion_zenoh.subscriptions[1].id, "face/main");
-		assert_eq!(opts.unmotion_zenoh.subscriptions[1].connect_endpoint(), None);
+		assert_eq!(opts.unmotion_zenoh.subscriptions[1].address(), None);
 	}
 
 	#[test]
@@ -1802,28 +1869,19 @@ matches = ["ears", "耳", "ミミ"]
 
 [[physics.dynamics.solver.overrides]]
 category = "ears"
-solver = "xpbd"
-damping_half_life_ms = 90
-rest_response = 0.12
-shape_preservation = 0.08
+rest_response_scale = 0.12
 bounce_scale = 0.45
 stretch_range_scale = 1.5
-stretch_motion = 0.8
-motion_coupling = 0.35
-xpbd_compliance = 0.02
-constraint_iterations = 6
+motion_coupling_scale = 0.35
 
 [[physics.dynamics.solver.match_overrides]]
 name = "soft cloth panels"
 source_id_contains = ["cloth", "skirt"]
 source_id_regex = ["(?i)(ribbon|tie)"]
-solver = "verlet"
-rest_response = 0.06
-shape_preservation = 0.025
+rest_response_scale = 0.06
 bounce_scale = 0.7
 stretch_range_scale = 0.6
-stretch_motion = 0.4
-motion_coupling = 0.28
+motion_coupling_scale = 0.28
 drag_scale = 0.6
 
 [[physics.dynamics.solver.collider_augment_overrides]]
@@ -1833,13 +1891,10 @@ collider_path_contains = ["chest collider"]
 
 [[physics.dynamics.solver.group_overrides]]
 source_id = "physbone:Armature/Hips/Spine/Chest/Neck/Head/Bone"
-solver = "verlet"
-rest_response = 0.04
-shape_preservation = 0.03
+rest_response_scale = 0.04
 bounce_scale = 0.8
 stretch_range_scale = 1.2
-stretch_motion = 1.0
-motion_coupling = 0.25
+motion_coupling_scale = 0.25
 drag_scale = 1.4
 "#,
 		)
@@ -1991,32 +2046,17 @@ drag_scale = 1.4
 		assert_eq!(opts.dynamics_physics.categories[1].id, "ears");
 		assert_eq!(opts.dynamics_physics.categories[1].matches, vec!["ears", "耳", "ミミ"]);
 		assert_eq!(opts.dynamics_physics.overrides[0].category, "ears");
-		assert_eq!(
-			opts.dynamics_physics.overrides[0].params.solver,
-			Some(un_avatar_skeleton::DynamicsSolver::Xpbd)
-		);
-		assert_eq!(opts.dynamics_physics.overrides[0].params.damping_half_life_ms, Some(90.0));
-		assert_eq!(opts.dynamics_physics.overrides[0].params.rest_response, Some(0.12));
-		assert_eq!(opts.dynamics_physics.overrides[0].params.shape_preservation, Some(0.08));
+		assert_eq!(opts.dynamics_physics.overrides[0].params.rest_response_scale, Some(0.12));
 		assert_eq!(opts.dynamics_physics.overrides[0].params.bounce_scale, Some(0.45));
 		assert_eq!(opts.dynamics_physics.overrides[0].params.stretch_range_scale, Some(1.5));
-		assert_eq!(opts.dynamics_physics.overrides[0].params.stretch_motion, Some(0.8));
-		assert_eq!(opts.dynamics_physics.overrides[0].params.motion_coupling, Some(0.35));
-		assert_eq!(opts.dynamics_physics.overrides[0].params.xpbd_compliance, Some(0.02));
-		assert_eq!(opts.dynamics_physics.overrides[0].params.constraint_iterations, Some(6));
+		assert_eq!(opts.dynamics_physics.overrides[0].params.motion_coupling_scale, Some(0.35));
 		assert_eq!(opts.dynamics_physics.match_overrides[0].name, "soft cloth panels");
 		assert_eq!(opts.dynamics_physics.match_overrides[0].source_id_contains, vec!["cloth", "skirt"]);
 		assert_eq!(opts.dynamics_physics.match_overrides[0].source_id_regex, vec!["(?i)(ribbon|tie)"]);
-		assert_eq!(
-			opts.dynamics_physics.match_overrides[0].params.solver,
-			Some(un_avatar_skeleton::DynamicsSolver::Verlet)
-		);
-		assert_eq!(opts.dynamics_physics.match_overrides[0].params.rest_response, Some(0.06));
-		assert_eq!(opts.dynamics_physics.match_overrides[0].params.shape_preservation, Some(0.025));
+		assert_eq!(opts.dynamics_physics.match_overrides[0].params.rest_response_scale, Some(0.06));
 		assert_eq!(opts.dynamics_physics.match_overrides[0].params.bounce_scale, Some(0.7));
 		assert_eq!(opts.dynamics_physics.match_overrides[0].params.stretch_range_scale, Some(0.6));
-		assert_eq!(opts.dynamics_physics.match_overrides[0].params.stretch_motion, Some(0.4));
-		assert_eq!(opts.dynamics_physics.match_overrides[0].params.motion_coupling, Some(0.28));
+		assert_eq!(opts.dynamics_physics.match_overrides[0].params.motion_coupling_scale, Some(0.28));
 		assert_eq!(opts.dynamics_physics.match_overrides[0].params.drag_scale, Some(0.6));
 		assert_eq!(opts.dynamics_physics.collider_augment_overrides[0].name, "cloth chest colliders");
 		assert_eq!(
@@ -2031,16 +2071,10 @@ drag_scale = 1.4
 			opts.dynamics_physics.group_overrides[0].source_id,
 			"physbone:Armature/Hips/Spine/Chest/Neck/Head/Bone"
 		);
-		assert_eq!(
-			opts.dynamics_physics.group_overrides[0].params.solver,
-			Some(un_avatar_skeleton::DynamicsSolver::Verlet)
-		);
-		assert_eq!(opts.dynamics_physics.group_overrides[0].params.rest_response, Some(0.04));
-		assert_eq!(opts.dynamics_physics.group_overrides[0].params.shape_preservation, Some(0.03));
+		assert_eq!(opts.dynamics_physics.group_overrides[0].params.rest_response_scale, Some(0.04));
 		assert_eq!(opts.dynamics_physics.group_overrides[0].params.bounce_scale, Some(0.8));
 		assert_eq!(opts.dynamics_physics.group_overrides[0].params.stretch_range_scale, Some(1.2));
-		assert_eq!(opts.dynamics_physics.group_overrides[0].params.stretch_motion, Some(1.0));
-		assert_eq!(opts.dynamics_physics.group_overrides[0].params.motion_coupling, Some(0.25));
+		assert_eq!(opts.dynamics_physics.group_overrides[0].params.motion_coupling_scale, Some(0.25));
 		assert_eq!(opts.dynamics_physics.group_overrides[0].params.drag_scale, Some(1.4));
 	}
 
@@ -2054,8 +2088,7 @@ substeps = 3
 
 [[physics.spring_bone.overrides]]
 category = "hair"
-solver = "xpbd"
-xpbd_compliance = 0.03
+bounce_scale = 0.4
 "#,
 		)
 		.unwrap();
@@ -2064,10 +2097,7 @@ xpbd_compliance = 0.03
 		assert_eq!(opts.dynamics_physics.simulation_hz, 120.0);
 		assert_eq!(opts.dynamics_physics.substeps, 3);
 		assert_eq!(opts.dynamics_physics.overrides[0].category, "hair");
-		assert_eq!(
-			opts.dynamics_physics.overrides[0].params.solver,
-			Some(un_avatar_skeleton::DynamicsSolver::Xpbd)
-		);
+		assert_eq!(opts.dynamics_physics.overrides[0].params.bounce_scale, Some(0.4));
 	}
 
 	#[test]

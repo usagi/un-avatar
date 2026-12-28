@@ -15,6 +15,8 @@ enum Path {
 	Bone(HumanoidBone),
 	Head,
 	Expression(String),
+	Speech,
+	Microphone,
 	Gaze(u8),
 	Blink(u8),
 	Wrist(bool),
@@ -40,6 +42,7 @@ struct Bucket {
 pub(super) struct Playback {
 	buckets: Vec<Bucket>,
 	owners: Vec<(Path, MotionFrameBucketKey)>,
+	lean: super::lean::Lean,
 }
 
 fn empty_like(frame: &UNMotionFrame) -> UNMotionFrame {
@@ -47,11 +50,27 @@ fn empty_like(frame: &UNMotionFrame) -> UNMotionFrame {
 	result.header = frame.header.clone();
 	result.metadata = frame.metadata.clone();
 	result.sources = frame.sources.clone();
+	result.subject = frame.subject.clone();
+	result.sender_id = frame.sender_id.clone();
+	result.parts = frame.parts;
 	result
+}
+
+fn mouth_path(frame: &UNMotionFrame) -> Option<Path> {
+	match frame.mouth.as_ref()?.origin {
+		MouthOrigin::Voice => Some(Path::Microphone),
+		MouthOrigin::Speech => Some(Path::Speech),
+		MouthOrigin::Unknown => None,
+	}
 }
 
 fn fragments(frame: &UNMotionFrame) -> Vec<(Path, UNMotionFrame)> {
 	let mut result = Vec::new();
+	if let Some(path) = mouth_path(frame) {
+		let mut f = empty_like(frame);
+		f.mouth = frame.mouth.clone();
+		result.push((path, f));
+	}
 	if let Some(body) = &frame.body {
 		if let Some(pose) = &body.humanoid {
 			if let Some(root) = &pose.root {
@@ -67,11 +86,23 @@ fn fragments(frame: &UNMotionFrame) -> Vec<(Path, UNMotionFrame)> {
 				result.push((Path::Root, f));
 			}
 			for bone in &pose.bones {
+				// Fragments merge across timestamps. Record UNM fallback provenance
+				// on the sample before another channel supplies the frame metadata.
+				use HumanoidBone::*;
+				let mut sample = bone.clone();
+				let side = match sample.bone {
+					LeftUpperArm | LeftLowerArm | LeftHand => Some(0),
+					RightUpperArm | RightLowerArm | RightHand => Some(1),
+					_ => None,
+				};
+				if sample.state != SampleState::Missing && side.is_some_and(|i| super::arm_pose::synthetic(&frame.metadata.notes, i)) {
+					sample.state = SampleState::Held;
+				}
 				let mut f = empty_like(frame);
 				f.body = Some(BodyMotion {
 					humanoid: Some(HumanoidPose {
 						root: None,
-						bones: vec![bone.clone()],
+						bones: vec![sample],
 					}),
 					tracking_state: body.tracking_state,
 					confidence: body.confidence,
@@ -180,6 +211,8 @@ fn lost(frame: &UNMotionFrame, path: &Path) -> bool {
 	match path {
 		Path::Root | Path::Bone(_) => frame.body.as_ref().is_some_and(|v| v.tracking_state == TrackingState::Lost),
 		Path::Head | Path::Expression(_) => frame.face.as_ref().is_some_and(|v| v.tracking_state == TrackingState::Lost),
+		// The voice goes on when the camera loses the face.
+		Path::Speech | Path::Microphone => false,
 		Path::Gaze(_) | Path::Blink(_) => frame.eyes.as_ref().is_some_and(|v| v.tracking_state == TrackingState::Lost),
 		Path::Wrist(right) | Path::Finger(right, _) => if *right { &frame.right_hand } else { &frame.left_hand }
 			.as_ref()
@@ -201,6 +234,7 @@ fn missing(frame: &UNMotionFrame) -> bool {
 
 // Preserve discontinuities/events once, separately from interpolated channels.
 pub(super) fn retain_immediate(frame: &mut UNMotionFrame) -> bool {
+	frame.mouth = None;
 	if let Some(body) = &mut frame.body {
 		if body.tracking_state == TrackingState::Lost {
 			body.humanoid = None;
@@ -257,7 +291,14 @@ pub(super) fn retain_immediate(frame: &mut UNMotionFrame) -> bool {
 impl Playback {
 	pub(super) fn push(&mut self, frame: &UNMotionFrame, time: u64) {
 		self.prune(time);
-		if frame.body.is_none() && frame.face.is_none() && frame.eyes.is_none() && frame.left_hand.is_none() && frame.right_hand.is_none() {
+		self.lean.hear(frame, time);
+		if frame.body.is_none()
+			&& frame.face.is_none()
+			&& frame.eyes.is_none()
+			&& frame.left_hand.is_none()
+			&& frame.right_hand.is_none()
+			&& frame.mouth.is_none()
+		{
 			return;
 		}
 		let key = MotionFrameBucketKey::from_frame(frame);
@@ -367,8 +408,13 @@ impl Playback {
 			let mut times: Vec<_> = intervals.iter().copied().collect();
 			times.sort_unstable();
 			let dt = times.get(times.len() / 2).copied().unwrap_or(DEFAULT_DT);
-			let delay = dt.saturating_add(dt / 2).max(DEFAULT_DT);
+			// まばらに送る物を、何秒も遅らせない。
+			let delay = dt.saturating_add(dt / 2).max(DEFAULT_DT).min(300_000_000);
 			let target = now.saturating_sub(delay).max(bucket.last_target);
+			// A single full lip contact is a peak, not a linear ramp. Quantize
+			// only that pose to the nearest display tick (at most one 30 Hz
+			// sample away). Keep the original timeline for every other channel.
+			let step = target.saturating_sub(bucket.last_target).min(66_666_668);
 			bucket.last_target = target;
 			let mut combined = None;
 			for c in &mut bucket.channels {
@@ -377,6 +423,19 @@ impl Playback {
 				}
 				let Some((_, last)) = c.samples.back() else {
 					continue;
+				};
+				let target = if matches!(c.path, Path::Speech | Path::Microphone) {
+					c.samples
+						.iter()
+						.rev()
+						.find(|(t, f)| {
+							*t <= target.saturating_add(step / 2)
+								&& t.saturating_add(step.div_ceil(2)) > target
+								&& f.mouth.as_ref().is_some_and(|m| m.closed == 1.)
+						})
+						.map_or(target, |(t, _)| *t)
+				} else {
+					target
 				};
 				let mut value = last.clone();
 				if let Some((_, first)) = c.samples.front().filter(|(t, _)| target < *t) {
@@ -396,6 +455,11 @@ impl Playback {
 					continue;
 				}
 				c.last_emitted = Some(value.clone());
+				// A frame holds one mouth, and one sender may have both kinds.
+				if value.mouth.is_some() {
+					out.push(value);
+					continue;
+				}
 				let frame = combined.get_or_insert_with(|| {
 					let mut f = empty_like(&value);
 					f.sources.clear();
@@ -407,6 +471,7 @@ impl Playback {
 				out.push(frame);
 			}
 		}
+		self.lean.apply(now, out);
 	}
 }
 
@@ -418,6 +483,11 @@ fn interpolate(a: &UNMotionFrame, b: &UNMotionFrame, t: f32) -> UNMotionFrame {
 		return b.clone();
 	}
 	let mut result = b.clone();
+	if let (Some(a), Some(b)) = (&a.mouth, &mut result.mouth) {
+		for (a, b) in a.vowels.iter().zip(&mut b.vowels).chain([(&a.closed, &mut b.closed)]) {
+			*b = a + (*b - a) * t;
+		}
+	}
 	if let (Some(a), Some(b)) = (&a.body, &mut result.body) {
 		if let (Some(a), Some(b)) = (&a.humanoid, &mut b.humanoid) {
 			if let (Some(a), Some(b)) = (&a.root, &mut b.root) {
@@ -528,8 +598,12 @@ fn merge(out: &mut UNMotionFrame, mut f: UNMotionFrame) {
 			out.face = Some(f);
 		}
 	}
-	for (h, old) in [(f.left_hand, &mut out.left_hand), (f.right_hand, &mut out.right_hand)] {
+	for (h, old, part, state) in [
+		(f.left_hand, &mut out.left_hand, f.parts.left_hand, &mut out.parts.left_hand),
+		(f.right_hand, &mut out.right_hand, f.parts.right_hand, &mut out.parts.right_hand),
+	] {
 		if let Some(h) = h {
+			*state = part;
 			if let Some(old) = old {
 				if h.wrist.is_some() {
 					old.wrist = h.wrist;
@@ -541,6 +615,7 @@ fn merge(out: &mut UNMotionFrame, mut f: UNMotionFrame) {
 		}
 	}
 	if let Some(mut e) = f.eyes {
+		out.parts.eyes = f.parts.eyes;
 		for g in [&mut e.left_gaze, &mut e.right_gaze, &mut e.combined_gaze].into_iter().flatten() {
 			remap(&mut g.source_index);
 		}
@@ -578,6 +653,36 @@ mod tests {
 			angular_velocity: None,
 		}
 	}
+	#[test]
+	fn the_state_of_each_hand_comes_from_that_hand() {
+		let hand = || {
+			Some(HandMotion {
+				wrist: Some(transform(0.)),
+				fingers: vec![],
+				tracking_state: TrackingState::Recovering,
+				confidence: 1.,
+			})
+		};
+		let (mut old, mut new) = (UNMotionFrame::new(1), UNMotionFrame::new(2));
+		(old.left_hand, new.right_hand) = (hand(), hand());
+		(old.parts.left_hand.state, old.parts.right_hand.state) = (Some(SampleState::Held), Some(SampleState::Valid));
+		(new.parts.left_hand.state, new.parts.right_hand.state) = (Some(SampleState::Valid), Some(SampleState::Fallback));
+		merge(&mut old, new);
+		let states = [old.parts.left_hand.state, old.parts.right_hand.state];
+		assert_eq!(states, [Some(SampleState::Held), Some(SampleState::Fallback)]);
+	}
+
+	#[test]
+	fn arm_provenance_survives_fragmentation() {
+		let mut f = frame(1, 0.);
+		f.metadata.notes.push("mediapipe.stability left_arm=rest_pose_hands_missing".into());
+		let (_, arm) = fragments(&f)
+			.into_iter()
+			.find(|(p, _)| *p == Path::Bone(HumanoidBone::LeftUpperArm))
+			.unwrap();
+		assert_eq!(arm.body.unwrap().humanoid.unwrap().bones[0].state, SampleState::Held);
+	}
+
 	fn frame(sequence: u64, x: f32) -> UNMotionFrame {
 		let mut f = UNMotionFrame::new(sequence);
 		f.header.expected_dt_ns = Some(33_333_334);
@@ -628,6 +733,31 @@ mod tests {
 			blink_right: None,
 		});
 		f
+	}
+	fn mouth(sender: &str, origin: MouthOrigin, open: f32) -> UNMotionFrame {
+		let mut f = UNMotionFrame::new(0);
+		f.sender_id = Some(sender.into());
+		f.mouth = Some(MouthMotion {
+			origin,
+			vowels: [open, 0., 0., 0., 0.],
+			..Default::default()
+		});
+		f
+	}
+	#[test]
+	fn a_voice_outlives_a_lost_face_without_reviving_it() {
+		let mut p = Playback::default();
+		p.push(&frame(0, 1.), 0);
+		let mut lost = frame(1, 1.);
+		lost.body = None;
+		lost.eyes = None;
+		lost.left_hand = None;
+		lost.face.as_mut().unwrap().tracking_state = TrackingState::Lost;
+		lost.mouth = mouth("", MouthOrigin::Voice, 0.5).mouth;
+		p.push(&lost, 20_000_000);
+		let out = read(&mut p, 100_000_000);
+		assert!(out.iter().all(|f| f.face.is_none()));
+		assert_eq!(out.iter().filter(|f| f.mouth.is_some()).count(), 1);
 	}
 	fn read(p: &mut Playback, now: u64) -> Vec<UNMotionFrame> {
 		let mut out = vec![];

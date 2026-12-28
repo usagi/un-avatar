@@ -9,10 +9,14 @@ mod gpu;
 mod liltoon_features;
 mod manifest;
 mod mesh_pass;
+mod microphone;
 mod model_loader;
 mod options;
 mod pipeline_cache;
 mod post_process;
+mod preview;
+mod stage;
+mod received_shadow;
 #[cfg(windows)]
 mod renderer_tray;
 mod scene_transform;
@@ -43,6 +47,7 @@ use std::{
 
 pub use debug_log::WindowDebugOptions;
 pub use gpu::FrameTimings;
+pub use gpu::clips::ClipFile;
 use gpu::{DocumentAttachOptions, GpuState, PreparedDocumentScene, WardrobeAssetUploadPlan, wardrobe_asset_upload_plan_is_default};
 pub use mesh_pass::{AvatarOutlineKind, AvatarOutlineOptions, AvatarOutlinePolicy, SceneMeshLoadOpts};
 pub use options::{
@@ -52,14 +57,15 @@ pub use options::{
 	TextureCompressionPreference, TextureMipmapFilter, TextureResolutionLimit, WardrobeBindingKind, WardrobeBindingOptions,
 };
 use un_avatar_skeleton::{BoneColliderConfig, DynamicsPhysicsConfig};
+use unuit::controls::{self, Button, Controls, Input, Look, View};
 #[cfg(windows)]
 use winit::platform::windows::WindowAttributesExtWindows;
 use winit::{
 	application::ApplicationHandler,
 	dpi::{PhysicalPosition, PhysicalSize},
-	event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
-	event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
-	keyboard::{Key, ModifiersState},
+	event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent},
+	event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents, EventLoop, EventLoopProxy},
+	keyboard::{Key, ModifiersState, PhysicalKey},
 	window::{CursorIcon, Icon, ResizeDirection, Window, WindowLevel},
 };
 /// イベントループまたは初期化エラー。
@@ -107,6 +113,8 @@ const TARGET_FPS_ENV: &str = "UN_AVATAR_TARGET_FPS";
 const DEFAULT_FRAME_POLL_MARGIN: Duration = Duration::from_micros(500);
 const FRAME_POLL_MARGIN_ENV: &str = "UN_AVATAR_FRAME_POLL_MARGIN_US";
 const FRAME_PACING_RESYNC_AFTER_LATE: Duration = Duration::from_millis(1);
+/// 拍手のように短い合図でも、表情が見えるだけの長さ。
+const SIGN_FACE_LEAST: Duration = Duration::from_millis(1500);
 const WARDROBE_TRANSITION_EXIT_MS: u32 = 700;
 const WARDROBE_TRANSITION_MIN_BILLBOARD_VISIBLE_MS: u32 = 700;
 const WARDROBE_TRANSITION_ENTER_MS: u32 = 700;
@@ -121,6 +129,8 @@ const RENDERER_CONTROL_CAPABILITIES: &[&str] = &[
 	"set_spout_output",
 	"set_window",
 	"screenshot",
+	"set_preview",
+	"set_camera_shot",
 	"set_wardrobe",
 	"activate_action",
 	"set_parameter",
@@ -137,10 +147,22 @@ const RENDERER_CONTROL_CAPABILITIES: &[&str] = &[
 	"set_camera_fov",
 	"set_camera_state",
 	"camera_effect",
+	"reload_arm_pose",
+	"set_input_devices",
+	"try_input_devices",
+	"reload_lip_sync",
 	"set_apply_vmc_root_translation",
+	"set_hand_signs",
+	"set_idle",
+	"set_motion_clips",
+	"play_motion",
 	"set_primary_motion_source",
 	"set_motion_receivers",
 	"set_dynamics",
+	"shake_dynamics",
+	"reset_pose",
+	"set_prop",
+	"set_dial",
 	"set_avatar_outline",
 	"set_lighting",
 	"set_environment_color",
@@ -512,8 +534,28 @@ enum WardrobeTransitionPhase {
 	Enter,
 }
 
+/// ファイルごと着替える時の、最初に選んだモデルの衣装 ID。
+pub(crate) const OUTFIT_BASE: &str = "base";
+
+/// 両手の合図を続ける間だけの表情。
+struct SignFace {
+	sign: &'static str,
+	face: Option<String>,
+	/// 合図の前に選んでいた表情。
+	before: Option<String>,
+	since: Instant,
+}
+
+/// 裏で読み込んでいる、次に着る衣装。終わるまでは、いまの衣装で動き続ける。
+struct OutfitLoad {
+	turn: u64,
+	set_id: String,
+}
+
 struct WardrobeTransitionState {
 	set_id: String,
+	/// ファイルごと着替える時の、読み込みの済んだ衣装。
+	outfit: Option<Box<PreparedDocumentScene>>,
 	result: CommandResultSlot,
 	saved_camera: gpu::CameraStateSnapshot,
 	billboard_center: [f32; 3],
@@ -574,6 +616,8 @@ struct WardrobeProfileBindingControl {
 enum RendererControlEvent {
 	Shutdown,
 	ResetCamera,
+	ShakeDynamics,
+	ResetPose,
 	SetCameraOrbit {
 		longitude: Option<f32>,
 		latitude: Option<f32>,
@@ -604,6 +648,13 @@ enum RendererControlEvent {
 		width: Option<u32>,
 		height: Option<u32>,
 	},
+	SetPreview {
+		request: preview::PreviewRequest,
+	},
+	SetCameraShot {
+		shot: preview::CameraShot,
+		result: CommandResultSlot,
+	},
 	Screenshot {
 		path: std::path::PathBuf,
 		result: CommandResultSlot,
@@ -628,6 +679,16 @@ enum RendererControlEvent {
 	},
 	SetParameter {
 		name: String,
+		value: f32,
+		result: CommandResultSlot,
+	},
+	SetProp {
+		id: String,
+		on: bool,
+		result: CommandResultSlot,
+	},
+	SetDial {
+		id: String,
 		value: f32,
 		result: CommandResultSlot,
 	},
@@ -713,6 +774,20 @@ enum RendererControlEvent {
 	SetApplyVmcRootTranslation {
 		enabled: bool,
 	},
+	ReloadArmPose { pose: Option<un_avatar_core::ArmPose> },
+	/// 本物の入力に合わせて、手元に出す仮の機器。
+	SetInputDevices { devices: un_avatar_core::InputDevices },
+	/// 本物の入力には触らず、使っている様子をしばらく見せる。
+	TryInputDevices,
+	ReloadLipSync,
+	/// 手の合図で、アバターの表情を変えるか。
+	SetHandSigns { enabled: bool },
+	/// 動きが届かない間の待ち姿。
+	SetIdle { enabled: bool },
+	/// ポーズやダンスのファイルの一覧。
+	SetMotionClips { clips: Vec<ClipFile> },
+	/// ポーズや短い動きを始める。いまの物をもう一度か、`None` なら止める。
+	PlayMotion { id: Option<String>, result: CommandResultSlot },
 	/// 旧 IPC 互換の primary motion source 更新。現在の姿勢適用は key 単位の後着優先。
 	SetPrimaryMotionSource {
 		source: crate::options::PrimaryMotionSource,
@@ -805,6 +880,10 @@ enum RendererControlEvent {
 	StartupFailed {
 		message: String,
 	},
+	OutfitLoaded {
+		turn: u64,
+		result: Result<Box<PreparedDocumentScene>, String>,
+	},
 }
 
 #[derive(Debug, Deserialize)]
@@ -812,6 +891,8 @@ enum RendererControlEvent {
 enum RendererControlCommand {
 	Shutdown,
 	ResetCamera,
+	ShakeDynamics,
+	ResetPose,
 	SetCameraOrbit {
 		longitude: Option<f32>,
 		latitude: Option<f32>,
@@ -842,6 +923,16 @@ enum RendererControlCommand {
 	Screenshot {
 		path: String,
 	},
+	/// いまの姿を `{bus_key}/preview` へ送る。数秒で切れるので、見ている間は頼み直す。
+	SetPreview {
+		max_width: u32,
+		max_height: u32,
+		interval_ms: u32,
+	},
+	/// 映す範囲を、顔・胸から上・全身に合わせる。
+	SetCameraShot {
+		shot: preview::CameraShot,
+	},
 	SetWardrobe {
 		set_id: String,
 	},
@@ -860,6 +951,14 @@ enum RendererControlCommand {
 		parameter_name: Option<String>,
 		#[serde(default, alias = "parameterValue")]
 		parameter_value: Option<f32>,
+	},
+	SetProp {
+		id: String,
+		on: bool,
+	},
+	SetDial {
+		id: String,
+		value: f32,
 	},
 	SetParameter {
 		#[serde(alias = "parameterName")]
@@ -945,6 +1044,23 @@ enum RendererControlCommand {
 	/// VMC `Root.translation` を scene root へ加算するかの切替。
 	SetApplyVmcRootTranslation {
 		enabled: bool,
+	},
+	ReloadArmPose { pose: Option<un_avatar_core::ArmPose> },
+	/// 本物の入力に合わせて、手元に出す仮の機器。
+	SetInputDevices { devices: un_avatar_core::InputDevices },
+	/// 本物の入力には触らず、使っている様子をしばらく見せる。
+	TryInputDevices,
+	ReloadLipSync,
+	/// 手の合図で、アバターの表情を変えるか。
+	SetHandSigns { enabled: bool },
+	/// 動きが届かない間の待ち姿。
+	SetIdle { enabled: bool },
+	/// ポーズやダンスのファイルの一覧。
+	SetMotionClips { clips: Vec<ClipFile> },
+	/// ポーズや短い動きを始める。いまの物をもう一度か、`None` なら止める。
+	PlayMotion {
+		#[serde(default)]
+		id: Option<String>,
 	},
 	/// 旧 IPC 互換の primary motion source 更新。現在の姿勢適用は key 単位の後着優先。
 	SetPrimaryMotionSource {
@@ -1081,6 +1197,8 @@ impl RendererControlCommand {
 		match self {
 			Self::Shutdown => RendererControlEvent::Shutdown,
 			Self::ResetCamera => RendererControlEvent::ResetCamera,
+			Self::ShakeDynamics => RendererControlEvent::ShakeDynamics,
+			Self::ResetPose => RendererControlEvent::ResetPose,
 			Self::SetCameraOrbit {
 				longitude,
 				latitude,
@@ -1124,9 +1242,15 @@ impl RendererControlCommand {
 				width,
 				height,
 			},
+			Self::SetPreview { max_width, max_height, interval_ms } => RendererControlEvent::SetPreview {
+				request: preview::PreviewRequest::new(max_width, max_height, interval_ms),
+			},
+			Self::SetCameraShot { .. } => unreachable!("SetCameraShot は runtime_control_response で個別に処理する"),
 			Self::Screenshot { .. } => unreachable!("Screenshot は runtime_control_response で個別に処理する"),
 			Self::SetWardrobe { .. } => unreachable!("SetWardrobe は runtime_control_response で個別に処理する"),
 			Self::ActivateAction { .. } => unreachable!("ActivateAction は runtime_control_response で個別に処理する"),
+			Self::SetProp { .. } => unreachable!("SetProp は runtime_control_response で個別に処理する"),
+			Self::SetDial { .. } => unreachable!("SetDial は runtime_control_response で個別に処理する"),
 			Self::SetParameter { .. } => unreachable!("SetParameter は runtime_control_response で個別に処理する"),
 			Self::SetTargetFps { .. } => unreachable!("SetTargetFps は runtime_control_response で個別に処理する"),
 			Self::SetDynamicsEnabled { .. } => unreachable!("SetDynamicsEnabled は runtime_control_response で個別に処理する"),
@@ -1160,6 +1284,14 @@ impl RendererControlCommand {
 			},
 			Self::CameraEffect { request } => RendererControlEvent::CameraEffect { request },
 			Self::SetWindowPosition { x, y } => RendererControlEvent::SetWindowPosition { x, y },
+			Self::ReloadArmPose { pose } => RendererControlEvent::ReloadArmPose { pose },
+			Self::SetInputDevices { devices } => RendererControlEvent::SetInputDevices { devices },
+			Self::TryInputDevices => RendererControlEvent::TryInputDevices,
+			Self::ReloadLipSync => RendererControlEvent::ReloadLipSync,
+			Self::SetHandSigns { enabled } => RendererControlEvent::SetHandSigns { enabled },
+			Self::SetIdle { enabled } => RendererControlEvent::SetIdle { enabled },
+			Self::SetMotionClips { clips } => RendererControlEvent::SetMotionClips { clips },
+			Self::PlayMotion { .. } => unreachable!("PlayMotion は runtime_control_response で個別に処理する"),
 			Self::SetApplyVmcRootTranslation { enabled } => RendererControlEvent::SetApplyVmcRootTranslation { enabled },
 			Self::SetPrimaryMotionSource { source } => RendererControlEvent::SetPrimaryMotionSource { source },
 			Self::SetMotionReceivers {
@@ -1609,6 +1741,7 @@ fn normalize_animator_transition_curve_runtime(value: &str) -> Option<String> {
 fn normalize_input_binding_kind_runtime(value: &str) -> WardrobeBindingKind {
 	match value.trim().to_ascii_lowercase().replace('-', "_").as_str() {
 		"midi_note" | "midi" | "note" => WardrobeBindingKind::MidiNote,
+		"sign" => WardrobeBindingKind::Sign,
 		_ => WardrobeBindingKind::Keyboard,
 	}
 }
@@ -1619,7 +1752,7 @@ fn wardrobe_bindings_from_runtime_controls(bindings: Vec<WardrobeProfileBindingC
 		let set_id = binding.set_id.trim().to_string();
 		let kind = normalize_input_binding_kind_runtime(&binding.kind);
 		match kind {
-			WardrobeBindingKind::Keyboard => {
+			WardrobeBindingKind::Keyboard | WardrobeBindingKind::Sign => {
 				let binding_text = binding.binding.as_deref().map(str::trim).unwrap_or("");
 				if binding_text.is_empty() {
 					continue;
@@ -1666,7 +1799,7 @@ fn animator_bindings_from_runtime_controls(bindings: Vec<AnimatorProfileBindingC
 		}
 		let kind = normalize_input_binding_kind_runtime(&binding.kind);
 		match kind {
-			WardrobeBindingKind::Keyboard => {
+			WardrobeBindingKind::Keyboard | WardrobeBindingKind::Sign => {
 				let binding_text = binding.binding.as_deref().map(str::trim).unwrap_or("");
 				if binding_text.is_empty() {
 					continue;
@@ -1918,8 +2051,8 @@ fn contact_shadow_from_control(
 	}
 }
 
-/// ダブルクリック判定の最大間隔（Windows のシステムデフォルト 500ms より少し短めの 350ms に設定）。
-const DOUBLE_CLICK_THRESHOLD: Duration = Duration::from_millis(350);
+/// カメラの操作は、UN アプリの標準のまま。左ボタンは窓の移動に使うので、`VIEWER` ではない。
+const CONTROLS: Controls = controls::STANDARD;
 
 #[derive(Clone, Debug)]
 enum StartupPhase {
@@ -2035,6 +2168,9 @@ struct AvatarApp {
 	event_proxy: EventLoopProxy<RendererControlEvent>,
 	window: Option<Arc<Window>>,
 	gpu: Option<GpuState>,
+	stage: stage::Stage,
+	preview_lease: Option<preview::PreviewLease>,
+	preview_publisher: Option<preview::PreviewPublisher>,
 	preview_window_enabled: bool,
 	startup_progress: Option<StartupProgressState>,
 	startup_pending_document: bool,
@@ -2050,19 +2186,18 @@ struct AvatarApp {
 	frame_trace: Option<FrameTraceState>,
 	resolver_cache_key_generation: Arc<AtomicU64>,
 	memory_stats_refresh_pending: Arc<AtomicBool>,
+	/// 窓が後ろにある間も、キーボードとマウスを読んでいるか。
+	listens_devices: bool,
 	window_focused: bool,
 	window_activation_seq: u64,
 	title_refresh: u32,
 	frame_bench: Option<FrameBenchState>,
 	pending_surface_size: Option<(u32, u32)>,
 	last_resize_at: Option<Instant>,
-	right_dragging: bool,
-	middle_dragging: bool,
+	/// カメラを動かすドラッグと、2度押し。
+	look: controls::Pointer,
+	look_clock: Instant,
 	last_cursor_pos: Option<PhysicalPosition<f64>>,
-	/// マウス右ボタン直前 press 時刻（ダブルクリック判定で回転 reset 用）。
-	last_right_press: Option<Instant>,
-	/// マウス中ボタン直前 press 時刻（ダブルクリック判定で全体 reset 用）。
-	last_middle_press: Option<Instant>,
 	/// IPC からのカメラロック。true の間はマウスドラッグ / ホイールでカメラ操作不可。
 	camera_locked: bool,
 	current_modifiers: ModifiersState,
@@ -2072,6 +2207,10 @@ struct AvatarApp {
 	camera_effect_queue: VecDeque<CameraEffectRequest>,
 	active_camera_effect: Option<ActiveCameraEffect>,
 	wardrobe_transition: Option<WardrobeTransitionState>,
+	outfit_load: Option<OutfitLoad>,
+	/// 着替えの途中に頼まれた、次の衣装。最後の1つだけを覚える。
+	next_outfit: Option<String>,
+	outfit_turn: u64,
 	#[cfg(windows)]
 	renderer_tray: Option<renderer_tray::RendererTray>,
 	#[cfg(windows)]
@@ -2079,6 +2218,10 @@ struct AvatarApp {
 	#[cfg(windows)]
 	wardrobe_hotkeys: Option<WardrobeHotkeyRuntime>,
 	wardrobe_midi: Option<WardrobeMidiRuntime>,
+	/// The expression worn over the tracked face, chosen by the window, a key or MIDI.
+	chosen_face: Option<String>,
+	/// 両手の合図で出している表情。
+	sign_face: Option<SignFace>,
 	active_profile_animator_actions: Vec<String>,
 	active_animator_transitions: Vec<ActiveAnimatorTransition>,
 }
@@ -2592,11 +2735,14 @@ impl AvatarApp {
 		let preview_window_enabled = !(opts.spout.enabled && opts.start_minimized);
 		let frame_rate_limit = FrameRateLimit::new(opts.target_fps, frame_poll_margin_from_env());
 		Self {
+			stage: stage::Stage::new(opts.title.clone()),
 			opts,
 			title_base,
 			event_proxy,
 			window: None,
 			gpu: None,
+			preview_lease: None,
+			preview_publisher: None,
 			preview_window_enabled,
 			startup_progress: None,
 			startup_pending_document: false,
@@ -2612,17 +2758,16 @@ impl AvatarApp {
 			frame_trace: FrameTraceState::from_env(),
 			resolver_cache_key_generation: Arc::new(AtomicU64::new(0)),
 			memory_stats_refresh_pending: Arc::new(AtomicBool::new(false)),
+			listens_devices: false,
 			window_focused: false,
 			window_activation_seq: 0,
 			title_refresh: 0,
 			frame_bench,
 			pending_surface_size: None,
 			last_resize_at: None,
-			right_dragging: false,
-			middle_dragging: false,
+			look: controls::Pointer::default(),
+			look_clock: Instant::now(),
 			last_cursor_pos: None,
-			last_right_press: None,
-			last_middle_press: None,
 			camera_locked,
 			current_modifiers: ModifiersState::default(),
 			close_hotkey,
@@ -2631,6 +2776,9 @@ impl AvatarApp {
 			camera_effect_queue: VecDeque::new(),
 			active_camera_effect: None,
 			wardrobe_transition: None,
+			outfit_load: None,
+			next_outfit: None,
+			outfit_turn: 0,
 			#[cfg(windows)]
 			renderer_tray: None,
 			#[cfg(windows)]
@@ -2638,6 +2786,8 @@ impl AvatarApp {
 			#[cfg(windows)]
 			wardrobe_hotkeys: None,
 			wardrobe_midi: None,
+			chosen_face: None,
+			sign_face: None,
 			active_profile_animator_actions: Vec::new(),
 			active_animator_transitions: Vec::new(),
 		}
@@ -2705,6 +2855,64 @@ impl AvatarApp {
 
 	fn effective_preview_frame_target_ms(&self) -> f32 {
 		self.effective_preview_frame_interval().as_secs_f32() * 1000.0
+	}
+
+	/// 管理画面が見ている間だけ、いまの姿を送る。描いた1枚は、後のフレームで受け取る。
+	fn step_preview(&mut self, shows_avatar: bool) {
+		// 衣装替えの間は、カメラが舞台の袖へ動く。途中の姿は送らず、戻ってから送り直す。
+		let dressing = self.wardrobe_transition.is_some();
+		let now = Instant::now();
+		let expired = self.preview_lease.is_some_and(|l| l.expired(now));
+		if expired {
+			self.preview_lease = None;
+		}
+		let request = self.stage.request(now);
+		let Some(gpu) = self.gpu.as_mut() else { return };
+		if self.stage.pending.is_none() && self.preview_lease.is_none() && request.is_none() {
+			if expired {
+				gpu.drop_preview();
+			}
+			return;
+		}
+		let image = gpu.take_preview();
+		if gpu.preview_pending() {
+			return;
+		}
+		if let Some(rev) = self.stage.pending.take() {
+			if let Some(image) = image && !dressing && shows_avatar && request == Some(rev) {
+				self.stage.finish(rev, image);
+			}
+			if self.preview_lease.is_none() {
+				gpu.drop_preview();
+			}
+			return;
+		}
+		if let Some(image) = image && self.preview_lease.is_some() {
+			if self.preview_publisher.is_none()
+				&& let Some(base) = &self.opts.runtime_bus_key
+			{
+				match preview::PreviewPublisher::start(format!("{base}/preview"), || renderer_runtime_session("preview")) {
+					Ok(publisher) => self.preview_publisher = Some(publisher),
+					Err(error) => eprintln!("un-avatar-renderer: start preview publisher: {error}"),
+				}
+			}
+			if let Some(publisher) = &self.preview_publisher
+				&& !dressing
+			{
+				publisher.send(image);
+			}
+		}
+		if !shows_avatar || dressing {
+			return;
+		}
+		if let Some(rev) = request {
+			gpu.begin_preview((160, 160));
+			if gpu.preview_pending() {
+				self.stage.pending = Some(rev);
+			}
+		} else if let Some(lease) = &mut self.preview_lease && lease.take_turn(now) {
+			gpu.begin_preview((lease.request.max_width, lease.request.max_height));
+		}
 	}
 
 	fn set_target_fps(&mut self, target_fps: f32) {
@@ -3007,7 +3215,106 @@ impl AvatarApp {
 		}
 	}
 
+	/// Wear one expression over the tracked face, or go back to following the motion.
+	fn choose_face(&mut self, name: Option<String>) -> Result<(), String> {
+		let gpu = self.gpu.as_mut().ok_or_else(|| "renderer is not initialized".to_string())?;
+		gpu.clear_expression_overrides();
+		let made = gpu.choose_made_face(name.as_deref());
+		let name = name.map(|name| gpu.own_face_name(name));
+		if let Some(name) = name.as_ref().filter(|_| !made) {
+			gpu.set_expression_override(name, 1.0);
+		}
+		self.set_chosen_face(name);
+		self.request_redraw();
+		Ok(())
+	}
+
+	fn set_chosen_face(&mut self, name: Option<String>) {
+		if let Some(status) = &self.runtime_status
+			&& let Ok(mut status) = status.lock()
+		{
+			status.chosen_face.clone_from(&name);
+		}
+		self.chosen_face = name;
+	}
+
+	/// 届いた両手の合図に、割り当てた物を出す。
+	fn follow_motion_signs(&mut self) {
+		let Some(gpu) = self.gpu.as_ref() else { return };
+		let (made, held) = (gpu.take_motion_signs(), gpu.held_motion_signs());
+		let bound = |name: &str| {
+			let by = |kind: &WardrobeBindingKind, binding: &str| *kind == WardrobeBindingKind::Sign && binding == name;
+			self.opts.wardrobe_bindings.iter().any(|b| by(&b.kind, &b.binding)) || self.opts.animator_bindings.iter().any(|b| by(&b.kind, &b.binding))
+		};
+		let resting = held.iter().any(|name| bound(name));
+		if let Some(gpu) = self.gpu.as_mut() {
+			gpu.rest_hand_signs(resting);
+		}
+		for name in made {
+			let outfits: Vec<_> = self.opts.wardrobe_bindings.iter().filter(|b| b.kind == WardrobeBindingKind::Sign && b.binding == name).map(|b| b.set_id.clone()).collect();
+			let actions: Vec<_> = self.opts.animator_bindings.iter().filter(|b| b.kind == WardrobeBindingKind::Sign && b.binding == name).map(|b| b.action_id.clone()).collect();
+			for set_id in outfits {
+				self.start_wardrobe_transition(set_id, Arc::new(Mutex::new(None)));
+			}
+			for action in actions {
+				let outcome = match action.strip_prefix("face:") {
+					Some(face) => self.show_sign_face(name, face),
+					None => self.activate_profile_animator_action(&action),
+				};
+				if let Err(error) = outcome {
+					eprintln!("un-avatar-renderer: sign `{name}` failed: {error}");
+				}
+			}
+		}
+		let ended = self.sign_face.as_ref().is_some_and(|s| !held.contains(&s.sign) && s.since.elapsed() >= SIGN_FACE_LEAST);
+		if ended && let Some(shown) = self.sign_face.take() {
+			// 途中で人が選び直した顔は、そのまま残す。
+			if self.chosen_face == shown.face
+				&& let Err(error) = self.choose_face(shown.before)
+			{
+				eprintln!("un-avatar-renderer: {error}");
+			}
+		}
+	}
+
+	/// 合図を続ける間だけ、表情を出す。
+	fn show_sign_face(&mut self, sign: &'static str, face: &str) -> Result<(), String> {
+		let before = match self.sign_face.take() {
+			Some(shown) if shown.face == self.chosen_face => shown.before,
+			_ => self.chosen_face.clone(),
+		};
+		self.choose_face(Some(face.to_string()))?;
+		self.sign_face = Some(SignFace { sign, face: self.chosen_face.clone(), before, since: Instant::now() });
+		Ok(())
+	}
+
+	fn play_motion(&mut self, id: Option<&str>) -> Result<(), String> {
+		self.gpu.as_mut().ok_or("renderer is not initialized")?.play_motion(id)?;
+		self.request_redraw();
+		Ok(())
+	}
+
 	fn activate_profile_animator_action(&mut self, action_id: &str) -> Result<(), String> {
+		if let Some(id) = action_id.strip_prefix("motion:") {
+			return self.play_motion(Some(id));
+		}
+		if action_id == "devices:pause" {
+			let paused = self.gpu.as_mut().ok_or("renderer is not initialized")?.devices.pause();
+			eprintln!("un-avatar-renderer: input devices {}", if paused { "paused" } else { "resumed" });
+			return Ok(());
+		}
+		if let Some(name) = action_id.strip_prefix("burst:") {
+			let (_, kind) = gpu::bursts::BURSTS.into_iter().find(|(n, _)| *n == name).ok_or_else(|| format!("unknown burst `{name}`"))?;
+			self.gpu.as_mut().ok_or("renderer is not initialized")?.burst(kind);
+			self.request_redraw();
+			return Ok(());
+		}
+		// The same key again lets the face follow the motion.
+		if let Some(name) = action_id.strip_prefix("face:") {
+			let name = self.gpu.as_ref().map_or(name.to_string(), |gpu| gpu.own_face_name(name.to_string()));
+			let next = (!name.is_empty() && self.chosen_face.as_deref() != Some(name.as_str())).then_some(name);
+			return self.choose_face(next);
+		}
 		let mode = self
 			.opts
 			.animator_action_modes
@@ -3095,7 +3402,147 @@ impl AvatarApp {
 		Ok(())
 	}
 
+	/// 衣装のファイル。最初に選んだモデルも、衣装の1つとして数える。
+	fn outfit_model_path(&self, set_id: &str) -> Option<PathBuf> {
+		if set_id == OUTFIT_BASE {
+			return self.opts.gltf_path.clone();
+		}
+		self.opts.outfit_models.iter().find(|model| model.id == set_id).map(|model| model.path.clone())
+	}
+
+	/// 起動時に着る衣装。覚えた衣装が一覧から消えていれば、最初のモデル。
+	fn first_outfit_model(&self) -> String {
+		let kept = model_loader::normalize_wardrobe_set_id(self.opts.wardrobe_set.as_deref());
+		kept.filter(|id| self.outfit_model_path(id).is_some()).unwrap_or(OUTFIT_BASE).to_string()
+	}
+
+	/// 次の衣装を裏で読み込む。頼みは受けた時点で返し、着替えは読み込みが済んでから始める。
+	fn load_outfit_model(&mut self, set_id: &str) -> Result<(), String> {
+		let set_id = model_loader::normalize_wardrobe_set_id(Some(set_id)).unwrap_or(OUTFIT_BASE);
+		let path = self.outfit_model_path(set_id).ok_or_else(|| format!("outfit `{set_id}` not found"))?;
+		let gpu = self.gpu.as_ref().ok_or("renderer is not initialized")?;
+		if self.startup_pending_document {
+			return Err("the avatar is still loading".to_string());
+		}
+		// 読み込みの途中で別の衣装を選んだら、後の方を着る。いまの衣装なら、着替えをやめる。
+		// 2着を同時に読むとメモリーが足りなくなりうるので、次は今の1着が済んでから読む。
+		if let Some(load) = &self.outfit_load {
+			self.next_outfit = (load.set_id != set_id).then(|| set_id.to_string());
+			return Ok(());
+		}
+		self.outfit_turn += 1;
+		if gpu.active_wardrobe_set().as_deref() == Some(set_id) {
+			return Ok(());
+		}
+		let context = gpu.scene_build_context();
+		let options = self.document_attach_options();
+		let (turn, proxy) = (self.outfit_turn, self.event_proxy.clone());
+		let action_ids = self.opts.animator_action_ids.clone();
+		let action_values = self.opts.animator_action_values.clone();
+		let (contacts, defer_images) = (self.opts.contact_parameter_emission, self.opts.processed_texture_cache);
+		thread::Builder::new()
+			.name("un-avatar-outfit-load".to_string())
+			.spawn(move || {
+				let started = Instant::now();
+				let load = || {
+					let document = model_loader::load_document(&path, None, &action_ids, &action_values, contacts, defer_images)?;
+					context.prepare_document_scene(document, &options, |_| {}).map(Box::new)
+				};
+				let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load))
+					.unwrap_or_else(|_| Err("outfit load panicked".to_string()))
+					.map_err(|e| format!("{}: {e}", path.display()));
+				eprintln!("un-avatar-renderer: outfit loaded in {:.0} ms", started.elapsed().as_secs_f64() * 1000.0);
+				let _ = proxy.send_event(RendererControlEvent::OutfitLoaded { turn, result });
+			})
+			.map_err(|e| format!("spawn outfit loader failed: {e}"))?;
+		self.outfit_load = Some(OutfitLoad {
+			turn,
+			set_id: set_id.to_string(),
+		});
+		Ok(())
+	}
+
+	fn outfit_model_loaded(&mut self, turn: u64, result: Result<Box<PreparedDocumentScene>, String>) {
+		if self.outfit_load.as_ref().is_none_or(|load| load.turn != turn) {
+			return;
+		}
+		let Some(load) = self.outfit_load.take() else {
+			return;
+		};
+		if let Some(next) = self.next_outfit.take() {
+			// もう要らない1着。手放すのに時間がかかるので、裏で済ませる。
+			let _ = thread::Builder::new().name("un-avatar-outfit-drop".to_string()).spawn(move || drop(result));
+			return self.start_wardrobe_transition(next, Arc::new(Mutex::new(None)));
+		}
+		match result {
+			Ok(scene) => self.begin_wardrobe_transition(load.set_id, Some(scene), Arc::new(Mutex::new(None))),
+			Err(error) => self.outfit_model_failed(&error),
+		}
+	}
+
+	/// いまの衣装のまま続け、窓には着替えられなかったことを知らせる。
+	fn outfit_model_failed(&self, error: &str) {
+		eprintln!("un-avatar-renderer: outfit change failed: {error}");
+		if let Some(mut status) = self.runtime_status.as_ref().and_then(|status| status.lock().ok()) {
+			status.outfit_failures += 1;
+		}
+	}
+
+	fn swap_outfit_model(&mut self, set_id: &str, scene: PreparedDocumentScene) -> Result<(), String> {
+		let options = self.document_attach_options();
+		let gpu = self.gpu.as_mut().ok_or("renderer is not initialized")?;
+		gpu.swap_document(scene, options)?;
+		gpu.wear_outfit_model(set_id, &self.opts.outfit_models);
+		// 入れたままの操作は、前の体と一緒に消える。
+		self.active_profile_animator_actions.clear();
+		let activations = gpu.evaluate_runtime_parameter_actions()?;
+		let (textures, parameters) = (gpu.texture_summary(), gpu.runtime_parameter_values());
+		if let Some(face) = self.chosen_face.take() {
+			self.choose_face(Some(face))?;
+		}
+		self.update_runtime_texture_summary(textures);
+		self.update_runtime_parameters(parameters);
+		// 表情や揺れる部位の一覧も、次のフレームで新しい体の物にする。
+		self.runtime_status_frame_seq.set(0);
+		for activation in &activations {
+			self.apply_runtime_activation_status(activation);
+		}
+		self.update_runtime_action_metadata();
+		#[cfg(windows)]
+		{
+			self.last_renderer_tray_refresh_at = None;
+			self.refresh_renderer_tray();
+		}
+		Ok(())
+	}
+
 	fn start_wardrobe_transition(&mut self, set_id: String, result: CommandResultSlot) {
+		if let Some(running) = &self.wardrobe_transition {
+			self.next_outfit = (running.set_id != set_id).then_some(set_id);
+			if let Ok(mut guard) = result.lock() {
+				*guard = Some(Ok(()));
+			}
+			return;
+		}
+		if !self.opts.outfit_models.is_empty() {
+			let outcome = self.load_outfit_model(&set_id);
+			if let Ok(mut guard) = result.lock() {
+				*guard = Some(outcome);
+			}
+			return;
+		}
+		self.begin_wardrobe_transition(set_id, None, result);
+	}
+
+	fn end_wardrobe_transition(&mut self) {
+		self.stage.invalidate();
+		self.wardrobe_transition = None;
+		if let Some(set_id) = self.next_outfit.take() {
+			self.start_wardrobe_transition(set_id, Arc::new(Mutex::new(None)));
+		}
+	}
+
+	fn begin_wardrobe_transition(&mut self, set_id: String, outfit: Option<Box<PreparedDocumentScene>>, result: CommandResultSlot) {
 		if self.wardrobe_transition.is_some() {
 			if let Ok(mut guard) = result.lock() {
 				*guard = Some(Err("wardrobe transition already running".to_string()));
@@ -3123,6 +3570,7 @@ impl AvatarApp {
 		let now = Instant::now();
 		self.wardrobe_transition = Some(WardrobeTransitionState {
 			set_id,
+			outfit,
 			result,
 			saved_camera,
 			billboard_center,
@@ -3160,7 +3608,7 @@ impl AvatarApp {
 				if now.saturating_duration_since(transition.phase_started_at)
 					>= Duration::from_millis(u64::from(WARDROBE_TRANSITION_ENTER_MS)) =>
 			{
-				self.wardrobe_transition = None;
+				self.end_wardrobe_transition();
 				self.request_redraw();
 			}
 			WardrobeTransitionPhase::BillboardHold if wardrobe_billboard_min_visible_elapsed(transition.billboard_started_at, now) => {
@@ -3246,9 +3694,17 @@ impl AvatarApp {
 			transition.phase = WardrobeTransitionPhase::Applying;
 			transition.phase_started_at = Instant::now();
 		}
-		let outcome = match self.gpu.as_mut() {
-			Some(gpu) => gpu.apply_wardrobe_set(&set_id),
-			None => Err("renderer is not initialized".to_string()),
+		let outfit = self.wardrobe_transition.as_mut().and_then(|transition| transition.outfit.take());
+		let outcome = match (outfit, self.gpu.as_mut()) {
+			(Some(scene), _) => {
+				let outcome = self.swap_outfit_model(&set_id, *scene);
+				if let Err(error) = &outcome {
+					self.outfit_model_failed(error);
+				}
+				outcome
+			}
+			(None, Some(gpu)) => gpu.apply_wardrobe_set(&set_id),
+			(None, None) => Err("renderer is not initialized".to_string()),
 		};
 		if let Err(error) = outcome {
 			self.finish_wardrobe_apply_after_render(WardrobeApplyFrameResult {
@@ -3302,6 +3758,7 @@ impl AvatarApp {
 		}
 		if success {
 			self.update_runtime_wardrobe_set(result.active_set_id);
+			self.update_runtime_props();
 			self.update_runtime_asset_groups(result.active_asset_groups);
 			self.update_runtime_wardrobe_asset_upload(result.asset_upload_plan);
 			self.update_runtime_resolver_cache_key_deferred();
@@ -3313,7 +3770,7 @@ impl AvatarApp {
 				transition.phase_started_at = Instant::now();
 			}
 		} else {
-			self.wardrobe_transition = None;
+			self.end_wardrobe_transition();
 		}
 		self.request_redraw();
 	}
@@ -3753,14 +4210,21 @@ impl AvatarApp {
 		}
 	}
 
-	fn update_runtime_frame(&self, timings: &FrameTimings, pacing: FramePacingSnapshot) {
+	fn update_runtime_frame(&mut self, timings: &FrameTimings, pacing: FramePacingSnapshot) {
 		let Some(status) = &self.runtime_status else {
 			return;
 		};
 		let status_arc = Arc::clone(status);
 		if let Ok(mut status) = status.try_lock() {
-			let gpu = self.gpu.as_ref();
 			let runtime_status_frame_seq = self.runtime_status_frame_seq.get().wrapping_add(1);
+			let refresh_runtime_metadata =
+				runtime_status_frame_seq == 1 || runtime_status_frame_seq.is_multiple_of(RUNTIME_STATUS_METADATA_REFRESH_FRAMES);
+			let refresh_dynamics = refresh_runtime_metadata
+				&& self
+					.gpu
+					.as_mut()
+					.is_none_or(|gpu| gpu.refresh_dynamics_status(runtime_status_frame_seq == 1));
+			let gpu = self.gpu.as_ref();
 			self.runtime_status_frame_seq.set(runtime_status_frame_seq);
 			status.uptime_secs = self.started_at.elapsed().as_secs();
 			status.fps = Some(self.fps_smooth);
@@ -3812,8 +4276,6 @@ impl AvatarApp {
 				status.dynamics_collision_projection_top_collider_path = top_collider_path.as_ref().map(|entry| entry.key.clone());
 				status.dynamics_collision_projection_top_collider_count = top_collider_path.map(|entry| entry.count);
 			}
-			let refresh_runtime_metadata =
-				runtime_status_frame_seq == 1 || runtime_status_frame_seq.is_multiple_of(RUNTIME_STATUS_METADATA_REFRESH_FRAMES);
 			if status.ram_mb.is_none() || runtime_status_frame_seq.is_multiple_of(RUNTIME_STATUS_MEMORY_REFRESH_FRAMES) {
 				spawn_runtime_memory_refresh(Arc::clone(&status_arc), Arc::clone(&self.memory_stats_refresh_pending));
 			}
@@ -3823,12 +4285,24 @@ impl AvatarApp {
 				status.unmotion_zenoh_key = unmotion_ids;
 			}
 			status.unmotion_zenoh_received_frames = gpu.map_or(0, |g| g.unmotion_zenoh_received_frames());
+			status.motion_arrived_frames = gpu.map_or(0, |g| g.motion_arrived_frames());
 			status.motion_applied_frames = gpu.map_or(0, |g| g.motion_applied_frames());
+			status.lip_sync_status = gpu.and_then(|g| g.lip_sync_status());
+			status.hand_signs = gpu.map(|g| g.hand_signs()).unwrap_or_default();
+			status.playing_motion = gpu.and_then(|g| g.playing_motion()).map(String::from);
+			status.failed_motions = gpu.map(|g| g.failed_motions()).unwrap_or_default();
+			status.motion_signs_arriving = gpu.is_some_and(|g| g.motion_signs_arriving());
+			status.motion_sources = gpu.map(|g| g.motion_sources()).unwrap_or_default();
+			#[cfg(windows)]
+			{
+				status.hotkeys_taken = self.wardrobe_hotkeys.as_ref().map(|keys| keys.taken.clone()).unwrap_or_default();
+			}
 			if refresh_runtime_metadata {
 				let presets = gpu.map(|g| g.expression_presets()).unwrap_or(&[]);
 				if status.expression_presets.as_slice() != presets {
 					status.expression_presets = presets.to_vec();
 				}
+				status.made_faces = gpu.map(|g| g.made_faces().map(String::from).collect()).unwrap_or_default();
 				let clamp = gpu.and_then(|g| g.eye_look_at_clamp_deg());
 				status.look_at_enabled = clamp.is_some();
 				status.look_at_clamp_deg = clamp;
@@ -3903,24 +4377,26 @@ impl AvatarApp {
 				status.scene_parent_constraint_count = scene_constraints.parent;
 				status.scene_parent_constraint_source_count = scene_constraints.parent_sources;
 				status.scene_parent_constraint_multi_source_count = scene_constraints.parent_multi_source;
-				status.dynamics_groups = gpu.map(|g| g.dynamics_groups()).unwrap_or_default();
-				status.dynamics_stretch_limit_group_count = status
-					.dynamics_groups
-					.iter()
-					.filter(|group| runtime_dynamics_group_has_length_limit(group))
-					.count() as u32;
-				status.dynamics_response_categories = gpu.map(|g| g.dynamics_response_categories()).unwrap_or_default();
-				status.dynamics_response_groups = gpu.map(|g| g.dynamics_response_groups()).unwrap_or_default();
-				status.dynamics_rotation_translation_writeback_group_count =
-					runtime_dynamics_rotation_translation_writeback_group_count(&status) as u32;
-				status.dynamics_translation_writeback_candidate_count =
-					runtime_dynamics_rotation_translation_writeback_candidate_count(&status) as u32;
-				status.dynamics_translation_writeback_target_count =
-					runtime_dynamics_rotation_translation_writeback_target_count(&status) as u32;
-				status.dynamics_stretch_translation_writeback_group_count =
-					runtime_dynamics_stretch_translation_writeback_group_count(&status) as u32;
-				status.dynamics_stretch_translation_writeback_target_group_count =
-					runtime_dynamics_stretch_translation_writeback_target_group_count(&status) as u32;
+				if refresh_dynamics {
+					status.dynamics_groups = gpu.map(|g| g.dynamics_groups()).unwrap_or_default();
+					status.dynamics_stretch_limit_group_count = status
+						.dynamics_groups
+						.iter()
+						.filter(|group| runtime_dynamics_group_has_length_limit(group))
+						.count() as u32;
+					status.dynamics_response_categories = gpu.map(|g| g.dynamics_response_categories()).unwrap_or_default();
+					status.dynamics_response_groups = gpu.map(|g| g.dynamics_response_groups()).unwrap_or_default();
+					status.dynamics_rotation_translation_writeback_group_count =
+						runtime_dynamics_rotation_translation_writeback_group_count(&status) as u32;
+					status.dynamics_translation_writeback_candidate_count =
+						runtime_dynamics_rotation_translation_writeback_candidate_count(&status) as u32;
+					status.dynamics_translation_writeback_target_count =
+						runtime_dynamics_rotation_translation_writeback_target_count(&status) as u32;
+					status.dynamics_stretch_translation_writeback_group_count =
+						runtime_dynamics_stretch_translation_writeback_group_count(&status) as u32;
+					status.dynamics_stretch_translation_writeback_target_group_count =
+						runtime_dynamics_stretch_translation_writeback_target_group_count(&status) as u32;
+				}
 				status.dynamics_interaction_hooks = gpu.map(|g| g.dynamics_interaction_hooks()).unwrap_or_default();
 				status.dynamics_colliders = gpu.map(|g| g.dynamics_colliders()).unwrap_or_default();
 				status.dynamics_constraint_refs = gpu.map(|g| g.dynamics_constraint_refs()).unwrap_or_default();
@@ -4037,7 +4513,33 @@ impl AvatarApp {
 		}
 	}
 
+	fn update_runtime_props(&self) {
+		let (Some(status), Some(gpu)) = (&self.runtime_status, &self.gpu) else {
+			return;
+		};
+		let (props, choices) = (gpu.props(), gpu.prop_choices());
+		if let Ok(mut status) = status.lock() {
+			status.props = props;
+			status.prop_choices = choices;
+		}
+	}
+
+	/// A dial moves many times a second, so only its own value is refreshed.
+	fn update_runtime_dial(&self, id: &str, value: f32) {
+		let (Some(status), Some(gpu)) = (&self.runtime_status, &self.gpu) else {
+			return;
+		};
+		let choices = gpu.prop_choices();
+		if let Ok(mut status) = status.lock() {
+			status.prop_choices = choices;
+			if let Some(dial) = status.props.dials.iter_mut().find(|d| d.id == id) {
+				dial.value = value.clamp(0.0, 1.0);
+			}
+		}
+	}
+
 	fn update_runtime_wardrobe_set(&self, set_id: Option<String>) {
+		self.stage.invalidate();
 		let Some(status) = &self.runtime_status else {
 			return;
 		};
@@ -4287,10 +4789,15 @@ impl AvatarApp {
 		if self.startup_pending_document {
 			return;
 		}
-		let Some(path) = self.opts.gltf_path.clone() else {
+		let Some(mut path) = self.opts.gltf_path.clone() else {
 			return;
 		};
-		let wardrobe_set = self.opts.wardrobe_set.clone();
+		let mut wardrobe_set = self.opts.wardrobe_set.clone();
+		if !self.opts.outfit_models.is_empty() {
+			path = self.outfit_model_path(&self.first_outfit_model()).unwrap_or(path);
+			wardrobe_set = None;
+		}
+		let wardrobe_props = self.opts.wardrobe_props.clone();
 		let enabled_animator_action_ids = self.opts.animator_action_ids.clone();
 		let animator_action_values = self.opts.animator_action_values.clone();
 		let contact_parameter_emission = self.opts.contact_parameter_emission;
@@ -4347,7 +4854,7 @@ impl AvatarApp {
 					defer_initial_image_decode,
 				)
 			} {
-				Ok(document) => document,
+				Ok(document) => model_loader::wear_props(document, &wardrobe_props),
 				Err(e) => {
 					heartbeat_done.store(true, Ordering::Release);
 					let _ = proxy.send_event(RendererControlEvent::StartupFailed {
@@ -4483,6 +4990,22 @@ impl AvatarApp {
 			})
 			.map(|_| ())
 			.map_err(|e| format!("spawn GPU scene builder failed: {e}"))
+	}
+
+	/// マウスの1手をカメラに伝える。
+	fn look_around(&mut self, look: Look) {
+		self.clear_camera_transitions();
+		let scale = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
+		let Some(gpu) = self.gpu.as_mut() else { return };
+		match look {
+			Look::Orbit { dx, dy } => gpu.orbit_camera_pixels(dx.into(), dy.into()),
+			Look::Pan { dx, dy } => gpu.pan_camera_pixels(f64::from(dx) * scale, f64::from(dy) * scale),
+			Look::Reset(View::ResetOrbit) => gpu.reset_camera_rotation(),
+			Look::Reset(View::ResetPan) => gpu.reset_camera_pan(),
+			Look::Reset(_) => gpu.reset_camera(),
+			_ => return,
+		}
+		self.request_redraw();
 	}
 
 	fn clear_camera_transitions(&mut self) {
@@ -4643,7 +5166,15 @@ impl AvatarApp {
 		let Some(win) = self.window.as_ref().cloned() else {
 			return false;
 		};
+		if self.gpu.as_ref().is_some_and(gpu::GpuState::is_lost) {
+			// この GPU の接続はもう戻らない。止まった絵を出し続けず、窓に呼び直してもらう。
+			eprintln!("un-avatar-renderer: ERROR the graphics device was lost");
+			return true;
+		}
 		if self.apply_pending_reconfigure(now, win.as_ref()) {
+			// 最小化の間はずっとここへ来るので、休まずに回さない。
+			let size = win.inner_size();
+			self.next_frame_at = now + Duration::from_millis(if size.width == 0 || size.height == 0 { 100 } else { 16 });
 			win.request_redraw();
 			return false;
 		}
@@ -4680,6 +5211,7 @@ impl AvatarApp {
 		.unwrap_or(gpu::RenderedFrameRole::RuntimeAvatar);
 		let frame_role_label = rendered_frame_role_label(&frame_role);
 		let evaluate_runtime_actions = should_evaluate_runtime_actions_for_frame(&frame_role);
+		let shows_avatar = matches!(frame_role, gpu::RenderedFrameRole::RuntimeAvatar);
 		let wardrobe_apply_after_render_set_id = self.wardrobe_apply_after_render_set_id();
 		let wardrobe_transition_applying = self
 			.wardrobe_transition
@@ -4754,6 +5286,7 @@ impl AvatarApp {
 			wardrobe_apply_after_render_set_id,
 			wardrobe_transition_progress_plan,
 		) = render_work;
+		self.step_preview(shows_avatar);
 		timings.cpu_total_ms = now.elapsed().as_secs_f32() * 1000.0;
 		if let Some(set_id) = wardrobe_apply_after_render_set_id {
 			self.start_wardrobe_apply_after_render(set_id);
@@ -4762,6 +5295,7 @@ impl AvatarApp {
 			self.update_runtime_wardrobe_asset_upload(plan.clone());
 		}
 		self.finish_wardrobe_apply_after_gpu_ready();
+		self.follow_motion_signs();
 		if !parameter_updates.is_empty() {
 			self.update_runtime_parameters(parameter_updates);
 		}
@@ -5049,6 +5583,12 @@ impl ApplicationHandler<RendererControlEvent> for AvatarApp {
 						init.diagonal_fov_deg,
 					);
 				}
+				gpu.reload_arm_pose(self.opts.manifest_path.as_deref());
+				gpu.reload_lip_sync(self.opts.manifest_path.as_deref());
+				gpu.set_input_devices(self.opts.input_devices);
+				gpu.set_hand_signs(self.opts.hand_signs);
+				gpu.set_idle(self.opts.idle);
+				gpu.set_motion_clips(self.opts.motion_clips.clone());
 				self.gpu = Some(gpu);
 			}
 			Err(e) => {
@@ -5072,13 +5612,41 @@ impl ApplicationHandler<RendererControlEvent> for AvatarApp {
 		win.request_redraw();
 	}
 
+	fn device_event(&mut self, _: &ActiveEventLoop, _: winit::event::DeviceId, event: DeviceEvent) {
+		let Some(devices) = self.gpu.as_mut().map(|gpu| &mut gpu.devices).filter(|d| d.listens()) else { return };
+		match event {
+			DeviceEvent::Key(key) => {
+				if let PhysicalKey::Code(code) = key.physical_key {
+					devices.key(code, key.state == ElementState::Pressed);
+				}
+			}
+			DeviceEvent::MouseMotion { delta } => devices.mouse_moved(delta),
+			DeviceEvent::Button { button, state } => devices.mouse_button(button, state == ElementState::Pressed),
+			DeviceEvent::MouseWheel { delta: MouseScrollDelta::LineDelta(_, turns) } => devices.wheel(turns),
+			_ => {}
+		}
+	}
+
 	fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+		// 窓が後ろにある間も本物の入力を読むのは、手元の機器を出している時だけ。
+		let listens = self.gpu.as_ref().is_some_and(|gpu| gpu.devices.listens());
+		if listens != self.listens_devices {
+			self.listens_devices = listens;
+			event_loop.listen_device_events(if listens { DeviceEvents::Always } else { DeviceEvents::WhenFocused });
+		}
 		self.hide_minimized_spout_preview();
 		if self.opts.spout.enabled && !self.preview_window_output_enabled() {
-			event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16)));
-			if self.render_frame() {
-				event_loop.exit();
+			let now = Instant::now();
+			if now >= self.next_frame_at {
+				if self.render_frame() {
+					event_loop.exit();
+				}
+				// 窓が無い時の1コマは、窓のコマの予定を進めない。
+				if self.next_frame_at <= now {
+					self.next_frame_at = now.max(self.next_frame_at + self.frame_rate_limit.frame_interval);
+				}
 			}
+			event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame_at));
 		} else if let Some(window) = &self.window {
 			let now = Instant::now();
 			if now >= self.next_frame_at {
@@ -5114,6 +5682,8 @@ impl ApplicationHandler<RendererControlEvent> for AvatarApp {
 				self.window_focused = focused;
 				if focused {
 					self.window_activation_seq = self.window_activation_seq.saturating_add(1);
+				} else {
+					self.look.cancel();
 				}
 				self.update_runtime_focus_status();
 			}
@@ -5145,53 +5715,24 @@ impl ApplicationHandler<RendererControlEvent> for AvatarApp {
 						}
 					}
 				}
-				if button == MouseButton::Right {
-					self.right_dragging = !self.camera_locked && state == ElementState::Pressed;
-					if state == ElementState::Pressed && !self.camera_locked {
-						// ダブルクリック判定: 300ms 以内に 2 回 press → 回転 reset
-						let now = Instant::now();
-						let is_double = self
-							.last_right_press
-							.is_some_and(|prev| now.duration_since(prev) <= DOUBLE_CLICK_THRESHOLD);
-						self.last_right_press = Some(now);
-						if is_double {
-							self.clear_camera_transitions();
-							if let Some(gpu) = self.gpu.as_mut() {
-								gpu.reset_camera_rotation();
-								self.request_redraw();
-							}
-							// dbl 後の単発 press は次の double 判定で誤動作しないようリセット
-							self.last_right_press = None;
-							self.right_dragging = false;
-						}
-					}
-					if !self.right_dragging && state == ElementState::Released {
-						self.last_cursor_pos = None;
-					}
-				}
-				if button == MouseButton::Middle {
-					self.middle_dragging = !self.camera_locked && state == ElementState::Pressed;
-					if state == ElementState::Pressed && !self.camera_locked {
-						// ミドルダブルクリック → ミドルドラッグでアサインされている "パン" 操作のリセット。
-						// target のみを初期位置に戻し、orbit/radius/FOV は保持する。全リセットは
-						// Supervisor の Camera セクションの Reset ボタンに割り当てる。
-						let now = Instant::now();
-						let is_double = self
-							.last_middle_press
-							.is_some_and(|prev| now.duration_since(prev) <= DOUBLE_CLICK_THRESHOLD);
-						self.last_middle_press = Some(now);
-						if is_double {
-							self.clear_camera_transitions();
-							if let Some(gpu) = self.gpu.as_mut() {
-								gpu.reset_camera_pan();
-								self.request_redraw();
-							}
-							self.last_middle_press = None;
-							self.middle_dragging = false;
-						}
-					}
-					if !self.middle_dragging && state == ElementState::Released {
-						self.last_cursor_pos = None;
+				let side = match button {
+					MouseButton::Left => Button::Left,
+					MouseButton::Right => Button::Right,
+					MouseButton::Middle => Button::Middle,
+					_ => return,
+				};
+				if state == ElementState::Released {
+					self.look.release(side);
+				} else if !self.camera_locked {
+					let mods = self.current_modifiers;
+					let press = Input {
+						main: mods.control_key(),
+						shift: mods.shift_key(),
+						alt: mods.alt_key(),
+						..Input::drag(side)
+					};
+					if let Some(look) = self.look.press(&CONTROLS, press, self.look_clock.elapsed()) {
+						self.look_around(look);
 					}
 				}
 			}
@@ -5204,23 +5745,16 @@ impl ApplicationHandler<RendererControlEvent> for AvatarApp {
 						window.set_cursor(cursor);
 					}
 				}
-				if !self.camera_locked && (self.right_dragging || self.middle_dragging) {
-					self.clear_camera_transitions();
-					if let (Some(prev), Some(gpu)) = (self.last_cursor_pos, self.gpu.as_mut()) {
-						let dx = position.x - prev.x;
-						let dy = position.y - prev.y;
-						if self.middle_dragging {
-							gpu.pan_camera_pixels(dx, dy);
-						} else {
-							gpu.orbit_camera_pixels(dx, dy);
-						}
-						self.request_redraw();
-					}
+				let scale = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
+				let at = position.to_logical::<f32>(scale);
+				if let Some(look) = self.look.move_to(at.x, at.y).filter(|_| !self.camera_locked) {
+					self.look_around(look);
 				}
 				self.last_cursor_pos = Some(position);
 			}
 			WindowEvent::CursorLeft { .. } => {
 				self.last_cursor_pos = None;
+				self.look.leave();
 				if let Some(window) = &self.window {
 					window.set_cursor(CursorIcon::Default);
 				}
@@ -5262,6 +5796,18 @@ impl ApplicationHandler<RendererControlEvent> for AvatarApp {
 			RendererControlEvent::Shutdown => {
 				self.hide_window_for_shutdown();
 				event_loop.exit();
+			}
+			RendererControlEvent::ResetPose => {
+				if let Some(Err(error)) = self.gpu.as_mut().map(gpu::GpuState::reset_pose) {
+					eprintln!("un-avatar-renderer: reset pose failed: {error}");
+				}
+				self.request_redraw();
+			}
+			RendererControlEvent::ShakeDynamics => {
+				if let Some(gpu) = self.gpu.as_mut() {
+					gpu.shake_dynamics();
+				}
+				self.request_redraw();
 			}
 			RendererControlEvent::ResetCamera => {
 				self.clear_camera_transitions();
@@ -5393,6 +5939,33 @@ impl ApplicationHandler<RendererControlEvent> for AvatarApp {
 					*guard = Some(outcome);
 				}
 			}
+			RendererControlEvent::SetProp { id, on, result } => {
+				// 着替えの途中は、どちらの衣装の小物か決まらない。
+				let outcome = match self.gpu.as_mut() {
+					_ if self.wardrobe_transition.is_some() => Err("wardrobe transition already running".to_string()),
+					Some(gpu) => gpu.set_prop(&id, on),
+					None => Err("renderer is not initialized".to_string()),
+				};
+				self.update_runtime_props();
+				self.request_redraw();
+				if let Ok(mut guard) = result.lock() {
+					*guard = Some(outcome);
+				}
+			}
+			RendererControlEvent::SetDial { id, value, result } => {
+				let outcome = match self.gpu.as_mut() {
+					_ if self.wardrobe_transition.is_some() => Err("wardrobe transition already running".to_string()),
+					Some(gpu) => gpu.set_dial(&id, value),
+					None => Err("renderer is not initialized".to_string()),
+				};
+				if outcome.is_ok() {
+					self.update_runtime_dial(&id, value);
+				}
+				self.request_redraw();
+				if let Ok(mut guard) = result.lock() {
+					*guard = Some(outcome);
+				}
+			}
 			RendererControlEvent::SetParameter { name, value, result } => {
 				let outcome = match self.gpu.as_mut() {
 					Some(gpu) => gpu.set_runtime_parameter(&name, value),
@@ -5409,6 +5982,20 @@ impl ApplicationHandler<RendererControlEvent> for AvatarApp {
 				}
 				if let Ok(mut guard) = result.lock() {
 					*guard = Some(outcome.map(|_| ()));
+				}
+			}
+			RendererControlEvent::SetPreview { request } => {
+				self.preview_lease = Some(preview::PreviewLease::renew(self.preview_lease, request, Instant::now()));
+			}
+			RendererControlEvent::SetCameraShot { shot, result } => {
+				self.clear_camera_transitions();
+				let outcome = match self.gpu.as_mut() {
+					Some(gpu) => gpu.frame_shot(shot),
+					None => Err("renderer is not initialized".to_string()),
+				};
+				self.request_redraw();
+				if let Ok(mut guard) = result.lock() {
+					*guard = Some(outcome);
 				}
 			}
 			RendererControlEvent::SetTargetFps { target_fps, result } => {
@@ -5503,13 +6090,20 @@ impl ApplicationHandler<RendererControlEvent> for AvatarApp {
 			}
 			RendererControlEvent::SetExpressionOverride { name, weight } => {
 				if let Some(gpu) = self.gpu.as_mut() {
-					gpu.set_expression_override(&name, weight);
+					let name = gpu.own_face_name(name);
+					let made = gpu.choose_made_face(Some(name.as_str()).filter(|_| weight > 0.5));
+					if !made {
+						gpu.set_expression_override(&name, weight);
+					}
+					self.set_chosen_face((weight > 0.5).then_some(name));
 					self.request_redraw();
 				}
 			}
 			RendererControlEvent::ClearExpressionOverrides => {
 				if let Some(gpu) = self.gpu.as_mut() {
+					gpu.choose_made_face(None);
 					gpu.clear_expression_overrides();
+					self.set_chosen_face(None);
 					self.request_redraw();
 				}
 			}
@@ -5538,8 +6132,7 @@ impl ApplicationHandler<RendererControlEvent> for AvatarApp {
 				self.camera_locked = locked;
 				self.opts.camera_locked = locked;
 				if locked {
-					self.right_dragging = false;
-					self.middle_dragging = false;
+					self.look.cancel();
 				}
 			}
 			RendererControlEvent::SetCameraFov { diagonal_deg } => {
@@ -5601,6 +6194,62 @@ impl ApplicationHandler<RendererControlEvent> for AvatarApp {
 					}
 				}
 			}
+			RendererControlEvent::SetInputDevices { devices } => {
+				self.opts.input_devices = devices;
+				if let Some(gpu) = self.gpu.as_mut() {
+					gpu.set_input_devices(devices);
+				}
+				self.request_redraw();
+			}
+			RendererControlEvent::TryInputDevices => {
+				if let Some(gpu) = self.gpu.as_mut() {
+					gpu.devices.try_out();
+				}
+				self.request_redraw();
+			}
+			RendererControlEvent::ReloadArmPose { pose } => {
+				if let Some(gpu) = self.gpu.as_mut() {
+					if let Some(pose) = pose {
+						gpu.set_arm_pose(pose);
+					} else {
+						gpu.reload_arm_pose(self.opts.manifest_path.as_deref());
+					}
+				}
+				self.request_redraw();
+			}
+			RendererControlEvent::ReloadLipSync => {
+				if let Some(gpu) = self.gpu.as_mut() {
+					gpu.reload_lip_sync(self.opts.manifest_path.as_deref());
+				}
+				self.request_redraw();
+			}
+			RendererControlEvent::SetHandSigns { enabled } => {
+				self.opts.hand_signs = enabled;
+				if let Some(gpu) = self.gpu.as_mut() {
+					gpu.set_hand_signs(enabled);
+				}
+				self.request_redraw();
+			}
+			RendererControlEvent::SetIdle { enabled } => {
+				self.opts.idle = enabled;
+				if let Some(gpu) = self.gpu.as_mut() {
+					gpu.set_idle(enabled);
+				}
+				self.request_redraw();
+			}
+			RendererControlEvent::SetMotionClips { clips } => {
+				self.opts.motion_clips.clone_from(&clips);
+				if let Some(gpu) = self.gpu.as_mut() {
+					gpu.set_motion_clips(clips);
+				}
+				self.request_redraw();
+			}
+			RendererControlEvent::PlayMotion { id, result } => {
+				let outcome = self.play_motion(id.as_deref());
+				if let Ok(mut guard) = result.lock() {
+					*guard = Some(outcome);
+				}
+			}
 			RendererControlEvent::SetApplyVmcRootTranslation { enabled } => {
 				self.opts.apply_vmc_root_translation = enabled;
 				if let Some(gpu) = self.gpu.as_mut() {
@@ -5635,7 +6284,7 @@ impl ApplicationHandler<RendererControlEvent> for AvatarApp {
 				self.opts.unmotion_zenoh.subscriptions = unmotion_zenoh_subscriptions;
 				if let Some(gpu) = self.gpu.as_mut() {
 					if let Err(e) =
-						gpu.reconfigure_motion_receivers(self.opts.vmc_address, self.opts.unmotion_zenoh.clone(), self.opts.debug.vmc)
+						gpu.change_motion_receivers(self.opts.vmc_address, self.opts.unmotion_zenoh.clone(), self.opts.debug.vmc)
 					{
 						eprintln!("un-avatar-renderer: motion receiver reconfigure failed: {e}");
 					}
@@ -5821,6 +6470,10 @@ impl ApplicationHandler<RendererControlEvent> for AvatarApp {
 				log_slow_renderer_step("startup scene attach", attach_start.elapsed());
 				match attach_result {
 					Ok(()) => {
+						let outfit = self.first_outfit_model();
+						if let Some(gpu) = self.gpu.as_mut() {
+							gpu.wear_outfit_model(&outfit, &self.opts.outfit_models);
+						}
 						let runtime_actions_start = Instant::now();
 						let startup_activations = match self.gpu.as_mut() {
 							Some(gpu) => match gpu.evaluate_runtime_parameter_actions() {
@@ -5850,6 +6503,7 @@ impl ApplicationHandler<RendererControlEvent> for AvatarApp {
 						log_slow_renderer_step("startup collect active wardrobe set", step_start.elapsed());
 						let step_start = Instant::now();
 						self.update_runtime_wardrobe_set(active_wardrobe_set);
+						self.update_runtime_props();
 						log_slow_renderer_step("startup status wardrobe set", step_start.elapsed());
 						let step_start = Instant::now();
 						let active_asset_groups = self.gpu.as_ref().map(|gpu| gpu.active_asset_groups()).unwrap_or_default();
@@ -5908,6 +6562,7 @@ impl ApplicationHandler<RendererControlEvent> for AvatarApp {
 					}
 				}
 			}
+			RendererControlEvent::OutfitLoaded { turn, result } => self.outfit_model_loaded(turn, result),
 			RendererControlEvent::StartupFailed { message } => {
 				self.set_startup_failed(message.clone());
 				eprintln!("un-avatar-renderer: {message}");
@@ -6230,6 +6885,8 @@ fn parse_midi_note_event(message: &[u8]) -> Option<MidiNoteEvent> {
 #[cfg(windows)]
 struct WardrobeHotkeyRuntime {
 	thread_id: u32,
+	/// ほかのアバターやアプリが先に使っていて、登録できなかったキー。
+	taken: Vec<String>,
 	handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -6247,8 +6904,9 @@ impl WardrobeHotkeyRuntime {
 		let (ready_tx, ready_rx) = std::sync::mpsc::channel();
 		let handle = thread::spawn(move || wardrobe_hotkey_thread(registrations, proxy, ready_tx));
 		match ready_rx.recv_timeout(Duration::from_secs(2)) {
-			Ok(thread_id) if thread_id != 0 => Some(Self {
+			Ok((thread_id, taken)) if thread_id != 0 => Some(Self {
 				thread_id,
+				taken,
 				handle: Some(handle),
 			}),
 			_ => {
@@ -6450,7 +7108,7 @@ fn parse_windows_hotkey(text: &str) -> Result<(windows::Win32::UI::Input::Keyboa
 fn wardrobe_hotkey_thread(
 	registrations: Vec<WardrobeHotkeyRegistration>,
 	proxy: EventLoopProxy<RendererControlEvent>,
-	ready_tx: std::sync::mpsc::Sender<u32>,
+	ready_tx: std::sync::mpsc::Sender<(u32, Vec<String>)>,
 ) {
 	use windows::Win32::{
 		System::Threading::GetCurrentThreadId,
@@ -6461,20 +7119,21 @@ fn wardrobe_hotkey_thread(
 		let thread_id = GetCurrentThreadId();
 		let mut message = MSG::default();
 		let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
-		let _ = ready_tx.send(thread_id);
 		let mut active = Vec::new();
+		let mut taken = Vec::new();
 		for registration in registrations {
 			match RegisterHotKey(None, registration.id, registration.modifiers, registration.virtual_key) {
 				Ok(()) => {
 					eprintln!("un-avatar-renderer: registered global hotkey `{}`", registration.shortcut);
 					active.push(registration);
 				}
-				Err(error) => eprintln!(
-					"un-avatar-renderer: register global hotkey `{}` failed: {error}",
-					registration.shortcut
-				),
+				Err(error) => {
+					eprintln!("un-avatar-renderer: register global hotkey `{}` failed: {error}", registration.shortcut);
+					taken.push(registration.shortcut);
+				}
 			}
 		}
+		let _ = ready_tx.send((thread_id, taken));
 		if active.is_empty() {
 			return;
 		}
@@ -6931,8 +7590,17 @@ struct RendererRuntimeSnapshot {
 	texture_summary: Option<mesh_pass::TextureUploadSummary>,
 	#[serde(default)]
 	active_wardrobe_set: Option<String>,
+	#[serde(skip_deserializing)]
+	props: un_avatar_io_gltf::UnavatarProps,
+	#[serde(default)]
+	prop_choices: BTreeMap<String, BTreeMap<String, f32>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	chosen_face: Option<String>,
 	#[serde(default)]
 	base_wardrobe_set: Option<String>,
+	/// 衣装のファイルを読めずに、着替えをやめた回数。
+	#[serde(default)]
+	outfit_failures: u32,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	active_asset_groups: Vec<String>,
 	#[serde(default, skip_serializing_if = "wardrobe_asset_upload_plan_is_default")]
@@ -7007,6 +7675,13 @@ struct RendererRuntimeSnapshot {
 	spout_sender_height: Option<u32>,
 	#[serde(default)]
 	expression_presets: Vec<String>,
+	/// 作者が手の合図のために仕上げた顔。
+	#[serde(default)]
+	made_faces: Vec<String>,
+	/// 再生しているポーズや動き。
+	playing_motion: Option<String>,
+	/// 読めなかった動きのファイル。
+	failed_motions: Vec<String>,
 	#[serde(default)]
 	look_at_enabled: bool,
 	#[serde(default)]
@@ -7024,11 +7699,22 @@ struct RendererRuntimeSnapshot {
 	unmotion_zenoh_key: String,
 	#[serde(default)]
 	unmotion_zenoh_received_frames: u64,
+	/// 実際に届いた動きの数。
+	#[serde(default)]
+	motion_arrived_frames: u64,
 	#[serde(default)]
 	motion_applied_frames: u64,
 	/// 現在の profile と可視 material set が external AudioLink texture を必要としているか。
 	#[serde(default)]
 	audio_link_texture_needed: bool,
+	lip_sync_status: Option<String>,
+	hand_signs: gpu::hand_signs::Status,
+	/// 両手の合図を見分ける U.N. Motion から届いているか。
+	motion_signs_arriving: bool,
+	/// 部位ごとの、動きの届き先。
+	motion_sources: Vec<gpu::motion_sources::Source>,
+	/// ほかに取られていて、効いていないキー。
+	hotkeys_taken: Vec<String>,
 	#[serde(default)]
 	runtime_requires_audio_link_texture: bool,
 	#[serde(default)]
@@ -7221,7 +7907,11 @@ fn initial_runtime_snapshot(opts: &AvatarWindowOptions) -> RendererRuntimeSnapsh
 		processed_texture_cache: opts.processed_texture_cache,
 		texture_summary: None,
 		active_wardrobe_set: model_loader::normalize_wardrobe_set_id(opts.wardrobe_set.as_deref()).map(str::to_owned),
+		props: Default::default(),
+		prop_choices: BTreeMap::new(),
+		chosen_face: None,
 		base_wardrobe_set: None,
+		outfit_failures: 0,
 		active_asset_groups: Vec::new(),
 		wardrobe_asset_upload: WardrobeAssetUploadPlan::default(),
 		resolver_cache_key: None,
@@ -7270,14 +7960,23 @@ fn initial_runtime_snapshot(opts: &AvatarWindowOptions) -> RendererRuntimeSnapsh
 		spout_sender_width: None,
 		spout_sender_height: None,
 		expression_presets: Vec::new(),
+		made_faces: Vec::new(),
+		playing_motion: None,
+		failed_motions: Vec::new(),
 		look_at_enabled: opts.eye_look_at_clamp_deg.is_some(),
 		look_at_clamp_deg: opts.eye_look_at_clamp_deg,
 		apply_vmc_root_translation: opts.apply_vmc_root_translation,
 		unmotion_zenoh_enabled: opts.unmotion_zenoh.enabled,
 		unmotion_zenoh_key: opts.unmotion_zenoh.base_key_expr.clone(),
 		unmotion_zenoh_received_frames: 0,
+		motion_arrived_frames: 0,
 		motion_applied_frames: 0,
 		audio_link_texture_needed: false,
+		lip_sync_status: None,
+		hand_signs: Default::default(),
+		motion_signs_arriving: false,
+		motion_sources: Vec::new(),
+		hotkeys_taken: Vec::new(),
 		runtime_requires_audio_link_texture: false,
 		runtime_requires_screen_refraction: false,
 		runtime_requires_fur: false,
@@ -7404,8 +8103,9 @@ fn runtime_status_stream_requested(stream: &std::net::TcpStream) -> bool {
 }
 
 fn write_runtime_status_snapshot(stream: &mut std::net::TcpStream, status: &Arc<Mutex<RendererRuntimeSnapshot>>) -> std::io::Result<()> {
+	// This TCP worker can wait for an update. Release the lock before encoding or writing.
 	let snapshot = status
-		.try_lock()
+		.lock()
 		.map_err(|_| std::io::Error::other("runtime status lock poisoned"))?
 		.clone();
 	let json = serde_json::to_string(&snapshot).map_err(std::io::Error::other)?;
@@ -7530,16 +8230,18 @@ fn start_unaa_z_renderer(
 // its status to be reachable while its camera-command peer is still absent.
 // Keep the data/control services on a single transport identity. Motion input
 // with its explicitly configured endpoints remains a separate transport.
-fn renderer_runtime_session(role: &str) -> Result<zenoh::Session, String> {
-	use zenoh::Wait as _;
-	static SESSION: std::sync::OnceLock<Result<zenoh::Session, String>> = std::sync::OnceLock::new();
+fn renderer_runtime_session(role: &str) -> Result<un_link_session::Session, String> {
+	static SESSION: std::sync::OnceLock<Result<un_link_session::Session, String>> = std::sync::OnceLock::new();
 	let session = SESSION
-		.get_or_init(|| zenoh::open(zenoh::Config::default()).wait().map_err(|error| error.to_string()))
+		.get_or_init(|| {
+			let window = std::env::var(un_avatar_zenoh::WINDOW_BUS_ENV).ok();
+			un_avatar_zenoh::open_renderer(window.as_deref()).map_err(|error| error.to_string())
+		})
 		.as_ref()
 		.map_err(Clone::clone)?
 		.clone();
 	if std::env::var_os("UN_AVATAR_RUNTIME_BUS_DIAGNOSTICS").is_some() {
-		eprintln!("runtime-bus shared session: {role}: {}", session.zid());
+		eprintln!("runtime-bus shared session: {role}: {}", session.id());
 	}
 	Ok(session)
 }
@@ -7550,7 +8252,7 @@ fn unaa_z_renderer_loop(
 	status: Arc<Mutex<RendererRuntimeSnapshot>>,
 	proxy: EventLoopProxy<RendererControlEvent>,
 ) {
-	use zenoh::Wait as _;
+	use un_link_session::Wait as _;
 	let session_id = new_renderer_session_id();
 	let base_key = format!("un/app/un-avatar/{instance_id}");
 	let snapshot_key = format!("{base_key}/snapshot");
@@ -7646,7 +8348,7 @@ fn start_runtime_bus(
 }
 
 fn publish_runtime_status_loop(status_key: String, status: Arc<Mutex<RendererRuntimeSnapshot>>) {
-	use zenoh::Wait as _;
+	use un_link_session::Wait as _;
 	let diagnose = std::env::var_os("UN_AVATAR_RUNTIME_BUS_DIAGNOSTICS").is_some();
 	if diagnose {
 		eprintln!("runtime-bus status open begin: {status_key}");
@@ -7691,7 +8393,7 @@ fn publish_runtime_status_loop(status_key: String, status: Arc<Mutex<RendererRun
 }
 
 fn runtime_control_bus_loop(control_key: String, response_base_key: String, proxy: EventLoopProxy<RendererControlEvent>) {
-	use zenoh::Wait as _;
+	use un_link_session::Wait as _;
 	let diagnose = std::env::var_os("UN_AVATAR_RUNTIME_BUS_DIAGNOSTICS").is_some();
 	if diagnose {
 		eprintln!("runtime-bus control open begin: {control_key}");
@@ -7797,6 +8499,8 @@ fn runtime_control_response(command: &str, proxy: &EventLoopProxy<RendererContro
 	}
 	match parse_renderer_control_command(command) {
 		Ok(RendererControlCommand::Screenshot { path }) => dispatch_screenshot_command(proxy, path),
+		Ok(RendererControlCommand::PlayMotion { id }) => dispatch_play_motion_command(proxy, id),
+		Ok(RendererControlCommand::SetCameraShot { shot }) => dispatch_set_camera_shot_command(proxy, shot),
 		Ok(RendererControlCommand::DumpSceneNodes { path, filter }) => dispatch_dump_scene_nodes_command(proxy, path, filter),
 		Ok(RendererControlCommand::DumpRuntimeState { path, morphs_only }) => dispatch_dump_runtime_state_command(proxy, path, morphs_only),
 		Ok(RendererControlCommand::SetWardrobe { set_id }) => dispatch_set_wardrobe_command(proxy, set_id),
@@ -7818,6 +8522,30 @@ fn runtime_control_response(command: &str, proxy: &EventLoopProxy<RendererContro
 			parameter_name,
 			parameter_value,
 		),
+		Ok(RendererControlCommand::SetProp { id, on }) => {
+			let result: CommandResultSlot = Arc::new(Mutex::new(None));
+			let event = RendererControlEvent::SetProp {
+				id,
+				on,
+				result: Arc::clone(&result),
+			};
+			if proxy.send_event(event).is_err() {
+				return "err event-loop-closed".to_string();
+			}
+			wait_command_result(result, Duration::from_secs(3), "set_prop")
+		}
+		Ok(RendererControlCommand::SetDial { id, value }) => {
+			let result: CommandResultSlot = Arc::new(Mutex::new(None));
+			let event = RendererControlEvent::SetDial {
+				id,
+				value,
+				result: Arc::clone(&result),
+			};
+			if proxy.send_event(event).is_err() {
+				return "err event-loop-closed".to_string();
+			}
+			wait_command_result(result, Duration::from_secs(3), "set_dial")
+		}
 		Ok(RendererControlCommand::SetParameter { name, value }) => dispatch_set_parameter_command(proxy, name, value),
 		Ok(RendererControlCommand::SetTargetFps { target_fps }) => dispatch_set_target_fps_command(proxy, target_fps),
 		Ok(RendererControlCommand::SetDynamicsEnabled { source_id, enabled }) => {
@@ -7864,6 +8592,23 @@ fn dispatch_set_parameter_command(proxy: &EventLoopProxy<RendererControlEvent>, 
 		return "err event-loop-closed".to_string();
 	}
 	wait_command_result(result, Duration::from_secs(2), "set_parameter")
+}
+
+fn dispatch_play_motion_command(proxy: &EventLoopProxy<RendererControlEvent>, id: Option<String>) -> String {
+	let result: CommandResultSlot = Arc::new(Mutex::new(None));
+	if proxy.send_event(RendererControlEvent::PlayMotion { id, result: Arc::clone(&result) }).is_err() {
+		return "err event-loop-closed".to_string();
+	}
+	wait_command_result(result, Duration::from_secs(2), "play_motion")
+}
+
+fn dispatch_set_camera_shot_command(proxy: &EventLoopProxy<RendererControlEvent>, shot: preview::CameraShot) -> String {
+	let result: CommandResultSlot = Arc::new(Mutex::new(None));
+	let event = RendererControlEvent::SetCameraShot { shot, result: Arc::clone(&result) };
+	if proxy.send_event(event).is_err() {
+		return "err event-loop-closed".to_string();
+	}
+	wait_command_result(result, Duration::from_secs(2), "set_camera_shot")
 }
 
 fn dispatch_set_target_fps_command(proxy: &EventLoopProxy<RendererControlEvent>, target_fps: f32) -> String {
@@ -8209,7 +8954,11 @@ pub fn run(mut opts: AvatarWindowOptions) -> Result<(), RunError> {
 		app.wardrobe_hotkeys = wardrobe_hotkeys;
 	}
 	app.wardrobe_midi = wardrobe_midi;
-	event_loop.run_app(&mut app).map_err(|e| RunError::EventLoop(e.to_string()))
+	event_loop.run_app(&mut app).map_err(|e| RunError::EventLoop(e.to_string()))?;
+	if app.gpu.as_ref().is_some_and(gpu::GpuState::is_lost) {
+		return Err(RunError::EventLoop("the graphics device was lost".to_string()));
+	}
+	Ok(())
 }
 
 /// `un-avatar-renderer` バイナリと同一の clap CLI で起動する。
@@ -8525,6 +9274,8 @@ pub fn run_cli() -> Result<(), RunError> {
 		gltf_path: cli.gltf,
 		manifest_path: None,
 		wardrobe_set: cli.wardrobe_set,
+		wardrobe_props: Default::default(),
+		outfit_models: Vec::new(),
 		wardrobe_billboard_anchor: AvatarWindowOptions::default().wardrobe_billboard_anchor,
 		wardrobe_billboard_y_offset_m: AvatarWindowOptions::default().wardrobe_billboard_y_offset_m,
 		wardrobe_bindings: Vec::new(),
@@ -8594,6 +9345,10 @@ pub fn run_cli() -> Result<(), RunError> {
 		disable_vmc_eye_look: cli.no_eye_look,
 		eye_look_at_clamp_deg: AvatarWindowOptions::default().eye_look_at_clamp_deg,
 		apply_vmc_root_translation: cli.apply_vmc_root_translation,
+		idle: AvatarWindowOptions::default().idle,
+		motion_clips: Vec::new(),
+		hand_signs: false,
+		input_devices: Default::default(),
 		simple_basecolor_only: cli.simple_basecolor_only,
 		debug_material_dump: cli.debug_material_dump,
 		show_axes: false,
@@ -9449,7 +10204,6 @@ mod tests {
 			group_override_applied: false,
 			invalid_match_regexes: vec!["broken regex: regex parse error".to_string()],
 			joint_count: 1,
-			solver: un_avatar_skeleton::DynamicsSolver::Verlet,
 			average_rest_response: 0.0,
 			min_rest_response: 0.0,
 			max_rest_response: 0.0,
@@ -9472,12 +10226,10 @@ mod tests {
 			max_stretch_motion_response: 0.0,
 			average_spring: 0.0,
 			average_drag_force: 0.0,
-			average_damping_half_life_ms: None,
 			average_parent_motion_follow: 0.0,
 			min_parent_motion_follow: 0.0,
 			max_parent_motion_follow: 0.0,
 			average_orientation_follow: 0.0,
-			xpbd_compliance: 0.0,
 			..Default::default()
 		}];
 
@@ -9863,7 +10615,6 @@ mod tests {
 				visible_mesh_subtree_node_count: 1,
 				matched_override_group_count: 1,
 				group_override_group_count: 1,
-				xpbd_group_count: 1,
 				average_rest_response: 0.35,
 				min_rest_response: 0.20,
 				max_rest_response: 0.45,
@@ -9886,12 +10637,10 @@ mod tests {
 				max_stretch_motion_response: 0.8,
 				average_spring: 0.2,
 				average_drag_force: 0.2,
-				average_damping_half_life_ms: Some(120.0),
 				average_parent_motion_follow: 0.5,
 				min_parent_motion_follow: 0.3,
 				max_parent_motion_follow: 0.7,
 				average_orientation_follow: 0.17,
-				average_xpbd_compliance: 0.01,
 				..Default::default()
 			}];
 			status.dynamics_response_groups = vec![un_avatar_skeleton::DynamicsResponseGroupSummary {
@@ -9901,7 +10650,6 @@ mod tests {
 				group_override_applied: true,
 				invalid_match_regexes: vec!["broken regex: regex parse error".to_string()],
 				joint_count: 3,
-				solver: un_avatar_skeleton::DynamicsSolver::Xpbd,
 				average_rest_response: 0.35,
 				min_rest_response: 0.20,
 				max_rest_response: 0.45,
@@ -9924,12 +10672,10 @@ mod tests {
 				max_stretch_motion_response: 0.8,
 				average_spring: 0.2,
 				average_drag_force: 0.2,
-				average_damping_half_life_ms: Some(120.0),
 				average_parent_motion_follow: 0.5,
 				min_parent_motion_follow: 0.3,
 				max_parent_motion_follow: 0.7,
 				average_orientation_follow: 0.17,
-				xpbd_compliance: 0.01,
 				..Default::default()
 			}];
 			status.dynamics_interaction_hooks = vec![crate::gpu::RuntimeDynamicsInteractionHookStatus {
@@ -10207,12 +10953,6 @@ mod tests {
 		);
 		assert_eq!(
 			response_categories[0]
-				.get("average_damping_half_life_ms")
-				.and_then(|value| value.as_f64()),
-			Some(120.0)
-		);
-		assert_eq!(
-			response_categories[0]
 				.get("average_orientation_follow")
 				.and_then(|value| value.as_f64()),
 			Some(0.17)
@@ -10226,7 +10966,6 @@ mod tests {
 			response_groups[0].get("source_id").and_then(|value| value.as_str()),
 			Some("physbone:hair")
 		);
-		assert_eq!(response_groups[0].get("solver").and_then(|value| value.as_str()), Some("xpbd"));
 		assert_eq!(
 			response_groups[0]
 				.get("matched_overrides")
@@ -10272,12 +11011,6 @@ mod tests {
 				.get("average_shape_preservation")
 				.and_then(|value| value.as_f64()),
 			Some(0.34)
-		);
-		assert_eq!(
-			response_groups[0]
-				.get("average_damping_half_life_ms")
-				.and_then(|value| value.as_f64()),
-			Some(120.0)
 		);
 		let interaction_hooks = snapshot
 			.get("dynamics_interaction_hooks")
@@ -10839,6 +11572,27 @@ mod tests {
 	}
 
 	#[test]
+	fn runtime_status_stream_survives_snapshot_update() {
+		let address = reserve_runtime_status_address();
+		let status = start_runtime_status_server(address, &AvatarWindowOptions::default());
+		let mut stream = connect_runtime_status(address);
+		stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+		let mut update = status.lock().unwrap();
+		stream.write_all(b"stream\n").unwrap();
+		// Keep the snapshot busy while the client worker processes its first request.
+		std::thread::sleep(Duration::from_millis(100));
+		update.target_fps = 37.;
+		drop(update);
+		let mut reader = BufReader::new(stream);
+		for _ in 0..2 {
+			let mut line = String::new();
+			assert!(reader.read_line(&mut line).unwrap() > 0);
+			let snapshot: serde_json::Value = serde_json::from_str(&line).unwrap();
+			assert_eq!(snapshot["target_fps"], 37.);
+		}
+	}
+
+	#[test]
 	fn runtime_status_server_streams_newline_json() {
 		let address = reserve_runtime_status_address();
 		let _status = start_runtime_status_server(address, &AvatarWindowOptions::default());
@@ -11200,7 +11954,7 @@ mod tests {
 	#[test]
 	fn parses_json_set_dynamics_control_command() {
 		let command = parse_renderer_control_command(
-			r#"{"command":"set_dynamics","enabled":false,"bone_colliders":{"enabled":false},"physics":{"simulation_hz":120.0,"surface_constraints_enabled":false,"surface_constraint_topology_max_edge_distance_m":0.04,"surface_constraint_topology_max_mean_edge_distance_m":0.02,"surface_constraint_spatial_max_distance_m":0.01,"surface_constraint_topology_stiffness":0.25,"surface_constraint_spatial_stiffness":0.8,"surface_constraint_min_edge_count":4,"overrides":[{"category":"ears","solver":"xpbd","damping_half_life_ms":90.0,"rest_response":0.08,"shape_preservation":0.05,"bounce_scale":0.4,"motion_coupling":0.35}],"match_overrides":[{"name":"soft named parts","source_id_contains":["cape"],"source_id_regex":["(?i)ribbon"],"damping_half_life_ms":160.0,"rest_response":0.05,"shape_preservation":0.025,"bounce_scale":0.65,"motion_coupling":0.3,"drag_scale":0.6}],"group_overrides":[{"sourceId":"physbone:ear-tip","solver":"verlet","damping_half_life_ms":120.0,"rest_response":0.03,"shape_preservation":0.02,"bounce_scale":0.8,"drag_scale":1.4}]}}"#,
+			r#"{"command":"set_dynamics","enabled":false,"bone_colliders":{"enabled":false},"physics":{"simulation_hz":120.0,"surface_constraints_enabled":false,"surface_constraint_topology_max_edge_distance_m":0.04,"surface_constraint_topology_max_mean_edge_distance_m":0.02,"surface_constraint_spatial_max_distance_m":0.01,"surface_constraint_topology_stiffness":0.25,"surface_constraint_spatial_stiffness":0.8,"surface_constraint_min_edge_count":4,"overrides":[{"category":"ears","rest_response_scale":1.7,"bounce_scale":0.4,"motion_coupling_scale":0.35}],"match_overrides":[{"name":"soft named parts","source_id_contains":["cape"],"source_id_regex":["(?i)ribbon"],"rest_response_scale":0.6,"bounce_scale":0.65,"motion_coupling_scale":0.3,"drag_scale":0.6}],"group_overrides":[{"sourceId":"physbone:ear-tip","rest_response_scale":0.4,"bounce_scale":0.8,"drag_scale":1.4}]}}"#,
 		)
 		.unwrap();
 		let RendererControlCommand::SetDynamics {
@@ -11223,26 +11977,20 @@ mod tests {
 		assert_eq!(physics_config.surface_constraint_spatial_stiffness, 0.8);
 		assert_eq!(physics_config.surface_constraint_min_edge_count, 4);
 		assert_eq!(physics_config.overrides[0].category, "ears");
-		assert_eq!(physics_config.overrides[0].params.damping_half_life_ms, Some(90.0));
-		assert_eq!(physics_config.overrides[0].params.rest_response, Some(0.08));
-		assert_eq!(physics_config.overrides[0].params.shape_preservation, Some(0.05));
+		assert_eq!(physics_config.overrides[0].params.rest_response_scale, Some(1.7));
 		assert_eq!(physics_config.overrides[0].params.bounce_scale, Some(0.4));
-		assert_eq!(physics_config.overrides[0].params.motion_coupling, Some(0.35));
+		assert_eq!(physics_config.overrides[0].params.motion_coupling_scale, Some(0.35));
 		assert_eq!(physics_config.match_overrides.len(), 1);
 		assert_eq!(physics_config.match_overrides[0].name, "soft named parts");
 		assert_eq!(physics_config.match_overrides[0].source_id_contains, vec!["cape"]);
 		assert_eq!(physics_config.match_overrides[0].source_id_regex, vec!["(?i)ribbon"]);
-		assert_eq!(physics_config.match_overrides[0].params.damping_half_life_ms, Some(160.0));
-		assert_eq!(physics_config.match_overrides[0].params.rest_response, Some(0.05));
-		assert_eq!(physics_config.match_overrides[0].params.shape_preservation, Some(0.025));
+		assert_eq!(physics_config.match_overrides[0].params.rest_response_scale, Some(0.6));
 		assert_eq!(physics_config.match_overrides[0].params.bounce_scale, Some(0.65));
-		assert_eq!(physics_config.match_overrides[0].params.motion_coupling, Some(0.3));
+		assert_eq!(physics_config.match_overrides[0].params.motion_coupling_scale, Some(0.3));
 		assert_eq!(physics_config.match_overrides[0].params.drag_scale, Some(0.6));
 		assert_eq!(physics_config.group_overrides.len(), 1);
 		assert_eq!(physics_config.group_overrides[0].source_id, "physbone:ear-tip");
-		assert_eq!(physics_config.group_overrides[0].params.damping_half_life_ms, Some(120.0));
-		assert_eq!(physics_config.group_overrides[0].params.rest_response, Some(0.03));
-		assert_eq!(physics_config.group_overrides[0].params.shape_preservation, Some(0.02));
+		assert_eq!(physics_config.group_overrides[0].params.rest_response_scale, Some(0.4));
 		assert_eq!(physics_config.group_overrides[0].params.bounce_scale, Some(0.8));
 		assert_eq!(physics_config.group_overrides[0].params.drag_scale, Some(1.4));
 	}

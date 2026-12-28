@@ -1,5 +1,7 @@
 # U.N. Avatar 操作ガイド
 
+> **画面の使い方は [取扱説明書](manual.ja.md) を見てください。** この文書に出てくる画面名と `un-avatar-supervisor.exe` は、2.4 までの窓のものです。いまの配布物には入っていません。設定の意味と接続の説明は、そのまま使えます。
+
 ## はじめて使う場合
 
 1. [Windows版のZIP](https://github.com/usagi/un-avatar/releases/latest)をすべて展開し、`un-avatar-supervisor.exe` を起動します。
@@ -14,7 +16,7 @@
 LAN内の別PCへ接続する場合は「Address（LAN）」を選び、U.N. Motionに表示された
 `IP:port`を入力します。送信側PCでは、指定したTCP待受ポートの受信をFirewallで許可する必要があります。
 
-VRC / Unity アバターを使う場合は、先に U.N. Avatar Exporter で `.unavatar` を作ります。`.unavatar` は、VRC / Unity アバターを U.N. Avatar で使うための配信用アバターパッケージです。Exporter の導入、`1. Base -> 2. Wardrobe Sets -> 3. Export` の操作、Wardrobe の作り方は [v2 Getting Started](v2-getting-started.md) を参照してください。
+VRC アバターは、買ったままの `.unitypackage` から [衣装を着せて舞台に出せます](vrc-avatar.ja.md)。Unity で改変したアバターを使う場合は、U.N. Avatar Exporter で `.unavatar` を作ります。`.unavatar` は、VRC / Unity アバターを U.N. Avatar で使うための配信用アバターパッケージです。Exporter の導入、`1. Base -> 2. Wardrobe Sets -> 3. Export` の操作、Wardrobe の作り方は [v2 Getting Started](v2-getting-started.md) を参照してください。
 
 最初は Supervisor でプロファイルを作成・調整します。設定が固まったら、ショートカットやピン留めから特定プロファイルの Renderer を直接起動できます。Renderer 単独起動中の Wardrobe、出力、ウィンドウ、カメラなどの操作は、Windows タスクトレイの Renderer アイコンを右クリックして行います。
 

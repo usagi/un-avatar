@@ -7,6 +7,7 @@ export type AvatarFeature = {
 	ja: string;
 	en: string;
 	terms: string;
+	aliases?: string;
 };
 export const avatarFeatures: AvatarFeature[] = [
 	{
@@ -25,7 +26,8 @@ export const avatarFeatures: AvatarFeature[] = [
 		destination: "settings",
 		ja: "動き・表情を受け取る",
 		en: "Receive motion and expressions",
-		terms: "UN Motion / Zenoh / VMC / 複数購読 / 頭 / 顔 / 手 / 体 / 視線 / ルート移動 / LookAt / root translation",
+		aliases: "腕の基本姿勢 キーボード マウス キーマウ ゲームパッド arm pose gamepad keyboard mouse モーション入力 トラッキング iPhone iFacialMocap 口パク 声で口を動かす マイク単独 音声 口形 lip sync lip-sync microphone viseme:auto UNM VAC UNMF/Z",
+		terms: "マイク / リップシンク / PerfectSync / UN Motion / Zenoh / VMC / 複数購読 / 頭 / 顔 / 腕の基本姿勢 / 手 / 体 / 視線 / ルート移動 / LookAt / root translation",
 	},
 	{
 		id: "physics",
@@ -126,5 +128,5 @@ export const avatarFeatures: AvatarFeature[] = [
 ];
 export function findAvatarFeatures(query: string): AvatarFeature[] {
 	const words = query.normalize("NFKC").toLowerCase().trim().split(/\s+/).filter(Boolean);
-	return avatarFeatures.filter((f) => words.every((word) => `${f.ja} ${f.en} ${f.terms}`.normalize("NFKC").toLowerCase().includes(word)));
+	return avatarFeatures.filter((f) => words.every((word) => `${f.ja} ${f.en} ${f.terms} ${f.aliases ?? ""}`.normalize("NFKC").toLowerCase().includes(word)));
 }

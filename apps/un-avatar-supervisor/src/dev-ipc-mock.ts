@@ -75,6 +75,10 @@ let avatarSettings: AvatarSetting[] = [
 		unmotion_zenoh_key: "un-motion/frame",
 		unmotion_zenoh_connect: null,
 		unmotion_zenoh_subscriptions: [{ id: "un-motion/frame", lan_enabled: false, host: null, port: 47447 }],
+		arm_pose_mode: "off", arm_pose_height: 0, arm_pose_depth: 0, arm_pose_elbow: 0, arm_pose_roll: 0, arm_pose_pitch: 0, arm_pose_width: 0,
+		lip_sync_enabled: false,
+		lip_sync_device: null,
+		lip_sync_gain: 1,
 		audio_link_source: "none",
 		audio_link_input_device_id: null,
 		audio_link_input_device_name_hint: null,
@@ -209,6 +213,10 @@ let avatarSettings: AvatarSetting[] = [
 		unmotion_zenoh_key: null,
 		unmotion_zenoh_connect: null,
 		unmotion_zenoh_subscriptions: [{ id: "un-motion/frame", lan_enabled: false, host: null, port: 47447 }],
+		arm_pose_mode: "off", arm_pose_height: 0, arm_pose_depth: 0, arm_pose_elbow: 0, arm_pose_roll: 0, arm_pose_pitch: 0, arm_pose_width: 0,
+		lip_sync_enabled: false,
+		lip_sync_device: null,
+		lip_sync_gain: 1,
 		audio_link_source: "none",
 		audio_link_input_device_id: null,
 		audio_link_input_device_name_hint: null,
@@ -338,7 +346,8 @@ function applyPreviewSettingValue(setting: typeof avatarSettings[number], field:
 		(setting as { camera_target: [number, number, number] | null }).camera_target = target;
 		return structuredClone(setting);
 	}
-	const presetField = field.startsWith("render_quality.") ? field.slice("render_quality.".length)
+	const presetField = field.startsWith("arm_pose.") || field.startsWith("lip_sync.") ? field.replace(".", "_")
+		: field.startsWith("render_quality.") ? field.slice("render_quality.".length)
 		: field.startsWith("output.spout2.") ? `spout_${field.slice("output.spout2.".length)}`
 		: field.startsWith("effects.avatar.outline.") ? `outline_${field.slice("effects.avatar.outline.".length)}`
 		: field === "window.minimized" ? "minimized" : null;
@@ -928,6 +937,20 @@ export function installDevIpcMock(): void {
 				case "set_renderer_camera_lock":
 				case "set_renderer_camera_state":
 					throw new Error("隔離プレビューでは実Rendererに接続していないため、この操作は実行していません。製品版で対象Rendererを起動して確認してください。 / Preview: this operation requires a real Renderer; it was not performed.");
+				case "begin_midi_note_capture":
+				case "capture_midi_note_binding":
+					throw new Error("隔離プレビューでは MIDI 入力を取得できません。 / MIDI capture requires the desktop app.");
+				case "cancel_midi_note_capture":
+					return null;
+				case "create_renderer_desktop_shortcut":
+				case "capture_renderer_screenshot":
+				case "save_supervisor_logs":
+				case "clear_taskbar_profile_pins":
+				case "pick_file_path":
+				case "set_taskbar_profile_pinned":
+				case "clear_renderer_cache":
+				case "prewarm_renderer_scene_cache":
+					throw new Error("隔離プレビューではこの操作を実行できません。 / This operation requires the desktop app.");
 				case "set_last_selected_setting_id":
 					if (args.value != null && typeof args.value !== "string") throw new Error("Invalid selected setting id");
 					appSettings = { ...appSettings, last_selected_setting_id: typeof args.value === "string" ? args.value.trim() || null : null };
@@ -939,6 +962,9 @@ export function installDevIpcMock(): void {
 				case "save_renderer_window_to_profile":
 				case "restore_renderer_window_from_profile":
 					throw new Error("隔離プレビューでは実Rendererに接続していないため、この保存・復元は実行していません。製品版で対象Rendererを起動して確認してください。 / Preview: this save or restore requires a real Renderer; no settings were changed.");
+				case "list_lip_sync_inputs": return [];
+				case "reload_renderer_arm_pose":
+				case "reload_renderer_lip_sync":
 				case "set_renderer_apply_vmc_root_translation":
 				case "set_renderer_avatar_outline":
 				case "set_renderer_bloom":
@@ -957,11 +983,6 @@ export function installDevIpcMock(): void {
 					throw new Error("隔離プレビューでは実Rendererに接続していないため、この操作は実行していません。製品版で対象Rendererを起動して確認してください。 / Preview: this operation requires a real Renderer; it was not performed.");
 				case "reveal_profiles_dir":
 					throw new Error("隔離プレビューではOSへの操作やファイル出力は実行していません。製品版で確認してください。 / Preview: native OS or file operation was not performed.");
-					return null;
-				case "begin_midi_note_capture":
-				case "capture_midi_note_binding":
-					throw new Error("MIDI input requires the desktop Supervisor.");
-				case "cancel_midi_note_capture":
 					return null;
 				default:
 					throw new Error(`dev IPC mock: unsupported command ${cmd}`);

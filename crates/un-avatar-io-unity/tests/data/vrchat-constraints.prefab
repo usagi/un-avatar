@@ -1,0 +1,396 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &54014720894989220
+GameObject:
+  m_Component:
+  - component: {fileID: 6758468779818624627}
+  - component: {fileID: 7014528540072462422}
+  m_Name: T_Scale
+  m_IsActive: 1
+--- !u!4 &6758468779818624627
+Transform:
+  m_GameObject: {fileID: 54014720894989220}
+  m_LocalRotation: {x: 0.04667035, y: 0.049529374, z: 0.058628246, w: 0.99595755}
+  m_LocalPosition: {x: 0.1, y: 0.2, z: 0.3}
+  m_LocalScale: {x: 1, y: 1, z: 1}
+  m_Children: []
+  m_Father: {fileID: 5520676577826892374}
+--- !u!114 &7014528540072462422
+MonoBehaviour:
+  m_GameObject: {fileID: 54014720894989220}
+  m_Enabled: 1
+  m_Script: {fileID: 41250163, guid: 58e2f01a24261a14cb82e6d3399e8b16, type: 3}
+  m_Name: 
+  IsActive: 1
+  GlobalWeight: 0.4
+  TargetTransform: {fileID: 0}
+  SolveInLocalSpace: 0
+  FreezeToWorld: 0
+  RebakeOffsetsWhenUnfrozen: 0
+  Locked: 1
+  Sources:
+    source0:
+      SourceTransform: {fileID: 3995573402747753887}
+      Weight: 1
+      ParentPositionOffset: {x: 0, y: 0, z: 0}
+      ParentRotationOffset: {x: 0, y: 0, z: 0}
+    source1:
+      SourceTransform: {fileID: 4654672732710598161}
+      Weight: 3
+      ParentPositionOffset: {x: 0, y: 0, z: 0}
+      ParentRotationOffset: {x: 0, y: 0, z: 0}
+    totalLength: 2
+    overflowList: []
+  ScaleAtRest: {x: 1.5, y: 1, z: 2}
+  ScaleOffset: {x: 2, y: 3, z: 4}
+  AffectsScaleX: 1
+  AffectsScaleY: 1
+  AffectsScaleZ: 1
+--- !u!1 &991853789832385650
+GameObject:
+  m_Component:
+  - component: {fileID: 5520676577826892374}
+  m_Name: P
+  m_IsActive: 1
+--- !u!4 &5520676577826892374
+Transform:
+  m_GameObject: {fileID: 991853789832385650}
+  m_LocalRotation: {x: 0.19305384, y: 0.40089753, z: 0.0046822503, w: 0.8955387}
+  m_LocalPosition: {x: 0.3, y: 0.5, z: -0.2}
+  m_LocalScale: {x: 1.5, y: 1.5, z: 1.5}
+  m_Children:
+  - {fileID: 5886885443065239844}
+  - {fileID: 4934871771991426409}
+  - {fileID: 7633000716221540286}
+  - {fileID: 6758468779818624627}
+  - {fileID: 1836054769141286932}
+  - {fileID: 1205344478937649209}
+  - {fileID: 4229149115798733093}
+  m_Father: {fileID: 13518627073277225}
+--- !u!1 &1607471506275189358
+GameObject:
+  m_Component:
+  - component: {fileID: 5886885443065239844}
+  m_Name: T
+  m_IsActive: 1
+--- !u!4 &5886885443065239844
+Transform:
+  m_GameObject: {fileID: 1607471506275189358}
+  m_LocalRotation: {x: 0.04667035, y: 0.049529374, z: 0.058628246, w: 0.99595755}
+  m_LocalPosition: {x: 0.1, y: 0.2, z: 0.3}
+  m_LocalScale: {x: 1, y: 1, z: 1}
+  m_Children: []
+  m_Father: {fileID: 5520676577826892374}
+--- !u!1 &2217892887551387312
+GameObject:
+  m_Component:
+  - component: {fileID: 1205344478937649209}
+  - component: {fileID: 8729431440467454487}
+  m_Name: T_Aim
+  m_IsActive: 1
+--- !u!4 &1205344478937649209
+Transform:
+  m_GameObject: {fileID: 2217892887551387312}
+  m_LocalRotation: {x: 0.04667035, y: 0.049529374, z: 0.058628246, w: 0.99595755}
+  m_LocalPosition: {x: 0.1, y: 0.2, z: 0.3}
+  m_LocalScale: {x: 1, y: 1, z: 1}
+  m_Children: []
+  m_Father: {fileID: 5520676577826892374}
+--- !u!114 &8729431440467454487
+MonoBehaviour:
+  m_GameObject: {fileID: 2217892887551387312}
+  m_Enabled: 1
+  m_Script: {fileID: -926596935, guid: 58e2f01a24261a14cb82e6d3399e8b16, type: 3}
+  m_Name: 
+  IsActive: 1
+  GlobalWeight: 0.4
+  TargetTransform: {fileID: 0}
+  SolveInLocalSpace: 0
+  FreezeToWorld: 0
+  RebakeOffsetsWhenUnfrozen: 0
+  Locked: 1
+  Sources:
+    source0:
+      SourceTransform: {fileID: 3995573402747753887}
+      Weight: 1
+      ParentPositionOffset: {x: 0, y: 0, z: 0}
+      ParentRotationOffset: {x: 0, y: 0, z: 0}
+    source1:
+      SourceTransform: {fileID: 4654672732710598161}
+      Weight: 3
+      ParentPositionOffset: {x: 0, y: 0, z: 0}
+      ParentRotationOffset: {x: 0, y: 0, z: 0}
+    totalLength: 2
+    overflowList: []
+  RotationAtRest: {x: 10, y: 20, z: 30}
+  RotationOffset: {x: 15, y: 25, z: 35}
+  WorldUpTransform: {fileID: 0}
+  AffectsRotationX: 1
+  AffectsRotationY: 1
+  AffectsRotationZ: 1
+  AimAxis: {x: 0, y: 0, z: 1}
+  UpAxis: {x: 0, y: 1, z: 0}
+  WorldUp: 0
+  WorldUpVector: {x: 0, y: 1, z: 0}
+--- !u!1 &2956669302105772413
+GameObject:
+  m_Component:
+  - component: {fileID: 3995573402747753887}
+  m_Name: S1
+  m_IsActive: 1
+--- !u!4 &3995573402747753887
+Transform:
+  m_GameObject: {fileID: 2956669302105772413}
+  m_LocalRotation: {x: -0.07511047, y: -0.5503157, z: 0.65410036, w: 0.5134821}
+  m_LocalPosition: {x: 1, y: 2, z: 3}
+  m_LocalScale: {x: 3, y: 6, z: 9}
+  m_Children: []
+  m_Father: {fileID: 13518627073277225}
+--- !u!1 &3669151620757999348
+GameObject:
+  m_Component:
+  - component: {fileID: 4934871771991426409}
+  - component: {fileID: 7830485354815469694}
+  m_Name: T_Position
+  m_IsActive: 1
+--- !u!4 &4934871771991426409
+Transform:
+  m_GameObject: {fileID: 3669151620757999348}
+  m_LocalRotation: {x: 0.04667035, y: 0.049529374, z: 0.058628246, w: 0.99595755}
+  m_LocalPosition: {x: 0.1, y: 0.2, z: 0.3}
+  m_LocalScale: {x: 1, y: 1, z: 1}
+  m_Children: []
+  m_Father: {fileID: 5520676577826892374}
+--- !u!114 &7830485354815469694
+MonoBehaviour:
+  m_GameObject: {fileID: 3669151620757999348}
+  m_Enabled: 1
+  m_Script: {fileID: 1116338486, guid: 58e2f01a24261a14cb82e6d3399e8b16, type: 3}
+  m_Name: 
+  IsActive: 1
+  GlobalWeight: 0.4
+  TargetTransform: {fileID: 0}
+  SolveInLocalSpace: 0
+  FreezeToWorld: 0
+  RebakeOffsetsWhenUnfrozen: 0
+  Locked: 1
+  Sources:
+    source0:
+      SourceTransform: {fileID: 3995573402747753887}
+      Weight: 1
+      ParentPositionOffset: {x: 0, y: 0, z: 0}
+      ParentRotationOffset: {x: 0, y: 0, z: 0}
+    source1:
+      SourceTransform: {fileID: 4654672732710598161}
+      Weight: 3
+      ParentPositionOffset: {x: 0, y: 0, z: 0}
+      ParentRotationOffset: {x: 0, y: 0, z: 0}
+    totalLength: 2
+    overflowList: []
+  PositionAtRest: {x: 0.4, y: 0.5, z: 0.6}
+  PositionOffset: {x: 0.01, y: 0.02, z: 0.03}
+  AffectsPositionX: 1
+  AffectsPositionY: 1
+  AffectsPositionZ: 1
+--- !u!1 &5023850688465633859
+GameObject:
+  m_Component:
+  - component: {fileID: 4229149115798733093}
+  - component: {fileID: 4216609496386003062}
+  m_Name: T_LookAt
+  m_IsActive: 1
+--- !u!4 &4229149115798733093
+Transform:
+  m_GameObject: {fileID: 5023850688465633859}
+  m_LocalRotation: {x: 0.04667035, y: 0.049529374, z: 0.058628246, w: 0.99595755}
+  m_LocalPosition: {x: 0.1, y: 0.2, z: 0.3}
+  m_LocalScale: {x: 1, y: 1, z: 1}
+  m_Children: []
+  m_Father: {fileID: 5520676577826892374}
+--- !u!114 &4216609496386003062
+MonoBehaviour:
+  m_GameObject: {fileID: 5023850688465633859}
+  m_Enabled: 1
+  m_Script: {fileID: -372946275, guid: 58e2f01a24261a14cb82e6d3399e8b16, type: 3}
+  m_Name: 
+  IsActive: 1
+  GlobalWeight: 0.4
+  TargetTransform: {fileID: 0}
+  SolveInLocalSpace: 0
+  FreezeToWorld: 0
+  RebakeOffsetsWhenUnfrozen: 0
+  Locked: 1
+  Sources:
+    source0:
+      SourceTransform: {fileID: 3995573402747753887}
+      Weight: 1
+      ParentPositionOffset: {x: 0, y: 0, z: 0}
+      ParentRotationOffset: {x: 0, y: 0, z: 0}
+    source1:
+      SourceTransform: {fileID: 4654672732710598161}
+      Weight: 3
+      ParentPositionOffset: {x: 0, y: 0, z: 0}
+      ParentRotationOffset: {x: 0, y: 0, z: 0}
+    totalLength: 2
+    overflowList: []
+  RotationAtRest: {x: 10, y: 20, z: 30}
+  RotationOffset: {x: 15, y: 25, z: 35}
+  WorldUpTransform: {fileID: 0}
+  Roll: 0
+  UseUpTransform: 0
+--- !u!1 &5242033994224322743
+GameObject:
+  m_Component:
+  - component: {fileID: 4654672732710598161}
+  m_Name: S2
+  m_IsActive: 1
+--- !u!4 &4654672732710598161
+Transform:
+  m_GameObject: {fileID: 5242033994224322743}
+  m_LocalRotation: {x: -0.14487815, y: 0.26853585, z: 0.12767945, w: 0.9437144}
+  m_LocalPosition: {x: 1, y: 1, z: 1}
+  m_LocalScale: {x: 4, y: 1, z: 2}
+  m_Children: []
+  m_Father: {fileID: 13518627073277225}
+--- !u!1 &5547506167614119769
+GameObject:
+  m_Component:
+  - component: {fileID: 13518627073277225}
+  m_Name: Rig
+  m_IsActive: 1
+--- !u!4 &13518627073277225
+Transform:
+  m_GameObject: {fileID: 5547506167614119769}
+  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}
+  m_LocalPosition: {x: 0, y: 0, z: 0}
+  m_LocalScale: {x: 1, y: 1, z: 1}
+  m_Children:
+  - {fileID: 5520676577826892374}
+  - {fileID: 3995573402747753887}
+  - {fileID: 4654672732710598161}
+  - {fileID: 1790894344892460063}
+  m_Father: {fileID: 7735148996238586770}
+--- !u!1 &7180888889872322015
+GameObject:
+  m_Component:
+  - component: {fileID: 1836054769141286932}
+  - component: {fileID: 8074405736763059095}
+  m_Name: T_Parent
+  m_IsActive: 1
+--- !u!4 &1836054769141286932
+Transform:
+  m_GameObject: {fileID: 7180888889872322015}
+  m_LocalRotation: {x: 0.04667035, y: 0.049529374, z: 0.058628246, w: 0.99595755}
+  m_LocalPosition: {x: 0.1, y: 0.2, z: 0.3}
+  m_LocalScale: {x: 1, y: 1, z: 1}
+  m_Children: []
+  m_Father: {fileID: 5520676577826892374}
+--- !u!114 &8074405736763059095
+MonoBehaviour:
+  m_GameObject: {fileID: 7180888889872322015}
+  m_Enabled: 1
+  m_Script: {fileID: 575728033, guid: 58e2f01a24261a14cb82e6d3399e8b16, type: 3}
+  m_Name: 
+  IsActive: 1
+  GlobalWeight: 0.4
+  TargetTransform: {fileID: 0}
+  SolveInLocalSpace: 0
+  FreezeToWorld: 0
+  RebakeOffsetsWhenUnfrozen: 0
+  Locked: 1
+  Sources:
+    source0:
+      SourceTransform: {fileID: 3995573402747753887}
+      Weight: 1
+      ParentPositionOffset: {x: 0.01, y: 0.02, z: 0.03}
+      ParentRotationOffset: {x: 15, y: 25, z: 35}
+    source1:
+      SourceTransform: {fileID: 4654672732710598161}
+      Weight: 3
+      ParentPositionOffset: {x: 0.01, y: 0.02, z: 0.03}
+      ParentRotationOffset: {x: 15, y: 25, z: 35}
+    totalLength: 2
+    overflowList: []
+  PositionAtRest: {x: 0.4, y: 0.5, z: 0.6}
+  AffectsPositionX: 1
+  AffectsPositionY: 1
+  AffectsPositionZ: 1
+  RotationAtRest: {x: 10, y: 20, z: 30}
+  AffectsRotationX: 1
+  AffectsRotationY: 1
+  AffectsRotationZ: 1
+--- !u!1 &7634728619554044483
+GameObject:
+  m_Component:
+  - component: {fileID: 1790894344892460063}
+  m_Name: Up
+  m_IsActive: 1
+--- !u!4 &1790894344892460063
+Transform:
+  m_GameObject: {fileID: 7634728619554044483}
+  m_LocalRotation: {x: 0.02149019, y: 0.3497641, z: -0.19191113, w: 0.9167188}
+  m_LocalPosition: {x: 3, y: 1, z: 0.5}
+  m_LocalScale: {x: 1, y: 1, z: 1}
+  m_Children: []
+  m_Father: {fileID: 13518627073277225}
+--- !u!1 &7856607786513619554
+GameObject:
+  m_Component:
+  - component: {fileID: 7633000716221540286}
+  - component: {fileID: 7724149943517614909}
+  m_Name: T_Rotation
+  m_IsActive: 1
+--- !u!4 &7633000716221540286
+Transform:
+  m_GameObject: {fileID: 7856607786513619554}
+  m_LocalRotation: {x: 0.04667035, y: 0.049529374, z: 0.058628246, w: 0.99595755}
+  m_LocalPosition: {x: 0.1, y: 0.2, z: 0.3}
+  m_LocalScale: {x: 1, y: 1, z: 1}
+  m_Children: []
+  m_Father: {fileID: 5520676577826892374}
+--- !u!114 &7724149943517614909
+MonoBehaviour:
+  m_GameObject: {fileID: 7856607786513619554}
+  m_Enabled: 1
+  m_Script: {fileID: 1788371120, guid: 58e2f01a24261a14cb82e6d3399e8b16, type: 3}
+  m_Name: 
+  IsActive: 1
+  GlobalWeight: 0.4
+  TargetTransform: {fileID: 0}
+  SolveInLocalSpace: 0
+  FreezeToWorld: 0
+  RebakeOffsetsWhenUnfrozen: 0
+  Locked: 1
+  Sources:
+    source0:
+      SourceTransform: {fileID: 3995573402747753887}
+      Weight: 1
+      ParentPositionOffset: {x: 0, y: 0, z: 0}
+      ParentRotationOffset: {x: 0, y: 0, z: 0}
+    source1:
+      SourceTransform: {fileID: 4654672732710598161}
+      Weight: 3
+      ParentPositionOffset: {x: 0, y: 0, z: 0}
+      ParentRotationOffset: {x: 0, y: 0, z: 0}
+    totalLength: 2
+    overflowList: []
+  RotationAtRest: {x: 10, y: 20, z: 30}
+  RotationOffset: {x: 15, y: 25, z: 35}
+  AffectsRotationX: 1
+  AffectsRotationY: 1
+  AffectsRotationZ: 1
+--- !u!1 &8896660938231375348
+GameObject:
+  m_Component:
+  - component: {fileID: 7735148996238586770}
+  m_Name: all-six
+  m_IsActive: 1
+--- !u!4 &7735148996238586770
+Transform:
+  m_GameObject: {fileID: 8896660938231375348}
+  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}
+  m_LocalPosition: {x: 0, y: 0, z: 0}
+  m_LocalScale: {x: 1, y: 1, z: 1}
+  m_Children:
+  - {fileID: 13518627073277225}
+  m_Father: {fileID: 0}

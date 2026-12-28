@@ -23,6 +23,7 @@ namespace UNAvatar.UnityExporter
             public List<ExportedTextureRecord> Textures = new List<ExportedTextureRecord>();
             public List<UnavatarTextureAssetRecord> TextureAssets = new List<UnavatarTextureAssetRecord>();
             public List<UnavatarRendererAssetRecord> RendererAssets = new List<UnavatarRendererAssetRecord>();
+            public IReadOnlyDictionary<Material, int> MaterialIndices = new Dictionary<Material, int>();
         }
 
         public static ExportResult ExportGlb(
@@ -30,18 +31,20 @@ namespace UNAvatar.UnityExporter
             string directory,
             string fileName,
             HashSet<string> morphTargetNames,
-            IEnumerable<Texture> extraTextureAssets = null)
+            IEnumerable<Texture> extraTextureAssets = null,
+            IEnumerable<Material> extraMaterials = null)
         {
             var writer = new Writer(root, morphTargetNames);
             var path = Path.Combine(directory, fileName + ".glb");
-            writer.Export(path);
+            writer.Export(path, extraMaterials);
             writer.ExportAdditionalTextureAssets(extraTextureAssets);
             return new ExportResult
             {
                 Path = path,
                 Textures = writer.ExportedTextures,
                 TextureAssets = writer.TextureAssets,
-                RendererAssets = writer.RendererAssets
+                RendererAssets = writer.RendererAssets,
+                MaterialIndices = writer.MaterialIndices
             };
         }
 
@@ -77,6 +80,7 @@ namespace UNAvatar.UnityExporter
             public List<ExportedTextureRecord> ExportedTextures => exportedTextures;
             public List<UnavatarTextureAssetRecord> TextureAssets => textureAssets;
             public List<UnavatarRendererAssetRecord> RendererAssets => rendererAssets;
+            public IReadOnlyDictionary<Material, int> MaterialIndices => materialIndices;
 
             private struct MaterialPropertyKey : IEquatable<MaterialPropertyKey>
             {
@@ -131,10 +135,14 @@ namespace UNAvatar.UnityExporter
                 return count;
             }
 
-            public void Export(string path)
+            public void Export(string path, IEnumerable<Material> extraMaterials)
             {
                 BuildNodeTree(root.transform);
                 AttachRenderers(root.transform);
+                foreach (var material in extraMaterials ?? Array.Empty<Material>())
+                {
+                    ExportMaterial(material);
+                }
 
                 var gltf = new Dictionary<string, object>
                 {
@@ -446,6 +454,14 @@ namespace UNAvatar.UnityExporter
                 var normalAccessor = normals != null && normals.Length == vertices.Length ? AddVec3Accessor(normals, false, true) : -1;
                 var tangentAccessor = tangents != null && tangents.Length == vertices.Length ? AddVec4Accessor(tangents, true) : -1;
                 var uvAccessor = uv != null && uv.Length == vertices.Length ? AddVec2Accessor(uv) : -1;
+                // lilToon の2枚目の絵や発光は、別の UV を使うことがある。
+                var moreUvAccessors = new int[3];
+                for (var channel = 0; channel < 3; channel++)
+                {
+                    var more = new List<Vector2>();
+                    mesh.GetUVs(channel + 1, more);
+                    moreUvAccessors[channel] = more.Count == vertices.Length ? AddVec2Accessor(more.ToArray()) : -1;
+                }
                 var colorAccessor = colors != null && colors.Length == vertices.Length ? AddColorAccessor(colors) : -1;
                 var jointsAccessor = boneWeights != null && boneWeights.Length == vertices.Length && skinPlan != null ? AddJointsAccessor(boneWeights, skinPlan) : -1;
                 var weightsAccessor = boneWeights != null && boneWeights.Length == vertices.Length && skinPlan != null ? AddWeightsAccessor(boneWeights) : -1;
@@ -454,13 +470,15 @@ namespace UNAvatar.UnityExporter
 
                 var primitiveCapacity = sourceMaterials != null ? Math.Max(mesh.subMeshCount, sourceMaterials.Length) : mesh.subMeshCount;
                 var primitives = new List<object>(primitiveCapacity);
-                int[] firstSubmeshIndices = null;
+                int[] lastSubmeshIndices = null;
                 void AddPrimitive(int[] indices, Material material)
                 {
                     var attributes = new Dictionary<string, object> { ["POSITION"] = positionAccessor };
                     if (normalAccessor >= 0) attributes["NORMAL"] = normalAccessor;
                     if (tangentAccessor >= 0) attributes["TANGENT"] = tangentAccessor;
                     if (uvAccessor >= 0) attributes["TEXCOORD_0"] = uvAccessor;
+                    for (var channel = 0; channel < 3; channel++)
+                        if (moreUvAccessors[channel] >= 0) attributes["TEXCOORD_" + (channel + 1)] = moreUvAccessors[channel];
                     if (colorAccessor >= 0) attributes["COLOR_0"] = colorAccessor;
                     if (jointsAccessor >= 0 && weightsAccessor >= 0)
                     {
@@ -494,19 +512,16 @@ namespace UNAvatar.UnityExporter
                     {
                         continue;
                     }
-                    if (submesh == 0)
-                    {
-                        firstSubmeshIndices = indices;
-                    }
+                    lastSubmeshIndices = indices;
                     var material = sourceMaterials != null && submesh < sourceMaterials.Length ? sourceMaterials[submesh] : null;
                     AddPrimitive(indices, material);
                 }
-                if (firstSubmeshIndices != null && sourceMaterials != null)
+                if (lastSubmeshIndices != null && sourceMaterials != null)
                 {
-                    // Unity renders material slots beyond subMeshCount as extra passes over the first submesh.
+                    // Unity renders material slots beyond subMeshCount as extra passes over the last submesh.
                     for (var materialSlot = mesh.subMeshCount; materialSlot < sourceMaterials.Length; materialSlot++)
                     {
-                        AddPrimitive(firstSubmeshIndices, sourceMaterials[materialSlot]);
+                        AddPrimitive(lastSubmeshIndices, sourceMaterials[materialSlot]);
                     }
                 }
                 if (primitives.Count == 0)

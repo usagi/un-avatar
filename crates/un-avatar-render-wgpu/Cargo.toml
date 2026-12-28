@@ -27,6 +27,9 @@ name = "bcn-bench"
 path = "src/bin/bcn_bench.rs"
 
 [dependencies]
+un-motion-frame-link = { version = "=0.1.0" }
+una-link = { path = "../../adapters/unlink", version = "=0.1.0" }
+unuit = { workspace = true, features = ["controls"] }
 bytemuck = { version = "1.25", features = ["derive"] }
 clap = { version = "4.6", features = ["derive"] }
 glam = { version = "0.32", features = ["bytemuck"] }
@@ -40,7 +43,7 @@ pic-scale = "0.7.6"
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
-zenoh = { workspace = true }
+un-link-session = { workspace = true }
 jiff = { workspace = true }
 pollster = "0.4"
 un-avatar-core = { path = "../un-avatar-core" }
@@ -50,11 +53,13 @@ un-avatar-vmc = { path = "../un-avatar-vmc" }
 un-avatar-zenoh = { path = "../un-avatar-zenoh" }
 un-avatar-io-gltf = { path = "../un-avatar-io-gltf" }
 un-avatar-io-vrm = { path = "../un-avatar-io-vrm" }
+un-motion-lipsync = { path = "../../vendor/un-motion-lipsync" }
 un-motion-frame = { workspace = true }
 un-motion-frame-zenoh = { workspace = true }
 crossbeam-channel = { workspace = true }
 crossbeam-queue = "0.3"
 cpal = "0.15"
+un-motion-microphone = { path = "../../vendor/un-motion-microphone" }
 rustfft = "6"
 wgpu = { version = "29", default-features = false, features = [
  "std",
@@ -82,6 +87,7 @@ windows = { version = "0.61.3", features = [
  "Win32_System_Threading",
  "Win32_UI_Shell",
  "Win32_UI_Input_KeyboardAndMouse",
+ "Win32_UI_Input_XboxController",
  "Win32_UI_WindowsAndMessaging",
 ] }
 

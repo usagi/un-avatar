@@ -27,6 +27,9 @@ namespace UNAvatar.UnityExporter
         private const float PreviewNear = 0.05f;
         private const float PreviewFar = 100.0f;
         private const int PreviewCaptureLayer = 31;
+        private const int FramingSize = 256;
+        /// How much of the picture the figure may fill. The rest stays empty so nothing touches the edge.
+        private const float FramingFill = 0.9f;
 
         public static List<WardrobePreviewImageDraft> Capture(GameObject root)
         {
@@ -60,7 +63,6 @@ namespace UNAvatar.UnityExporter
             var center = bounds.center;
             var radius = Mathf.Max(bounds.extents.magnitude, 0.5f);
             var distance = radius / Mathf.Sin(PreviewFovY * Mathf.Deg2Rad * 0.5f);
-            distance *= 0.56f;
 
             using (new WardrobePreviewLayerScope(root, PreviewCaptureLayer))
             {
@@ -135,6 +137,7 @@ namespace UNAvatar.UnityExporter
                 camera.clearFlags = CameraClearFlags.SolidColor;
                 camera.backgroundColor = new Color(0, 0, 0, 0);
                 camera.cullingMask = 1 << PreviewCaptureLayer;
+                target = FrameVisiblePixels(camera, target);
                 camera.targetTexture = renderTexture;
                 using (new WardrobePreviewQualityScope(options))
                 {
@@ -179,6 +182,61 @@ namespace UNAvatar.UnityExporter
                 RenderTexture.ReleaseTemporary(renderTexture);
                 UnityEngine.Object.DestroyImmediate(cameraObject);
             }
+        }
+
+        /// Renderer bounds are often far larger than what is drawn, so the framing is taken
+        /// from a small test picture. The view direction never changes.
+        private static Vector3 FrameVisiblePixels(Camera camera, Vector3 target)
+        {
+            var test = RenderTexture.GetTemporary(FramingSize, FramingSize, 24, RenderTextureFormat.ARGB32);
+            var pixels = new Texture2D(FramingSize, FramingSize, TextureFormat.RGBA32, false, false);
+            try
+            {
+                camera.targetTexture = test;
+                // The size on screen is not exactly proportional to the distance, so the result is refined.
+                for (var pass = 0; pass < 3; pass++)
+                {
+                    camera.Render();
+                    RenderTexture.active = test;
+                    pixels.ReadPixels(new Rect(0, 0, FramingSize, FramingSize), 0, 0);
+                    if (!VisibleRect(pixels.GetPixels32(), out var seen))
+                    {
+                        break;
+                    }
+                    var transform = camera.transform;
+                    var distance = Vector3.Distance(transform.position, target);
+                    var half = distance * Mathf.Tan(PreviewFovY * Mathf.Deg2Rad * 0.5f);
+                    var center = seen.center / FramingSize * 2.0f - Vector2.one;
+                    target += transform.right * (center.x * half) + transform.up * (center.y * half);
+                    var fill = Mathf.Max(seen.width, seen.height) / FramingSize;
+                    transform.position = target - transform.forward * Mathf.Max(distance * fill / FramingFill, PreviewNear * 2.0f);
+                }
+            }
+            finally
+            {
+                camera.targetTexture = null;
+                RenderTexture.active = null;
+                RenderTexture.ReleaseTemporary(test);
+                UnityEngine.Object.DestroyImmediate(pixels);
+            }
+            return target;
+        }
+
+        private static bool VisibleRect(Color32[] pixels, out Rect rect)
+        {
+            int left = FramingSize, right = -1, bottom = FramingSize, top = -1;
+            for (var i = 0; i < pixels.Length; i++)
+            {
+                if (pixels[i].a < 8) continue;
+                var x = i % FramingSize;
+                var y = i / FramingSize;
+                left = Mathf.Min(left, x);
+                right = Mathf.Max(right, x);
+                bottom = Mathf.Min(bottom, y);
+                top = Mathf.Max(top, y);
+            }
+            rect = right < 0 ? default : new Rect(left, bottom, right - left + 1, top - bottom + 1);
+            return right >= 0;
         }
 
         private sealed class WardrobePreviewLayerScope : IDisposable

@@ -148,6 +148,7 @@ pub(crate) struct SourceTextureUpload {
 	pub(crate) width: u32,
 	pub(crate) height: u32,
 	pub(crate) bytes_per_row: u32,
+	pub(crate) mip_count: u32,
 	pub(crate) data: Vec<u8>,
 }
 
@@ -192,6 +193,49 @@ pub(crate) fn source_texture_upload(
 	}
 }
 
+// The native 16-bit upload bypasses the RGBA8 mip builder. Average the
+// packed linear channels before the shader unpacks and scales the normals.
+// Keep level zero byte-identical and include the chain in residency accounting.
+fn append_normal_mips(upload: &mut SourceTextureUpload) {
+	let mut w = upload.width as usize;
+	let mut h = upload.height as usize;
+
+	let mut offset = 0;
+	for _ in 1..upload.mip_count {
+		let nw = (w / 2).max(1);
+		let nh = (h / 2).max(1);
+		let end = upload.data.len();
+		upload.data.resize(end + nw * nh * 8, 0);
+		let (previous, output) = upload.data.split_at_mut(end);
+		let previous = &previous[offset..];
+		for y in 0..nh {
+			let y0 = y * h / nh;
+			let y1 = (y + 1) * h / nh;
+			for x in 0..nw {
+				// Partition odd extents so edge texels are not dropped.
+				let x0 = x * w / nw;
+				let x1 = (x + 1) * w / nw;
+				let count = ((y1 - y0) * (x1 - x0)) as u32;
+				let mut sum = [0u32; 4];
+				for row in y0..y1 {
+					for px in previous[(row * w + x0) * 8..(row * w + x1) * 8].chunks_exact(8) {
+						for (c, v) in sum.iter_mut().enumerate() {
+							*v += u16::from_ne_bytes([px[2 * c], px[2 * c + 1]]) as u32;
+						}
+					}
+				}
+				let dst = (y * nw + x) * 8;
+				for (c, v) in sum.iter().enumerate() {
+					output[dst + 2 * c..dst + 2 * c + 2].copy_from_slice(&(((v + count / 2) / count) as u16).to_ne_bytes());
+				}
+			}
+		}
+		offset = end;
+		w = nw;
+		h = nh;
+	}
+}
+
 fn rgba16_unorm_or_srgb_float_upload(
 	pixels: &[u8],
 	width: u32,
@@ -203,7 +247,7 @@ fn rgba16_unorm_or_srgb_float_upload(
 	if source_texture_upload_needs_srgb_to_linear(source_metadata, role) {
 		rgba16_unorm_srgb_to_float_upload(pixels, width, height, channels)
 	} else {
-		rgba16_unorm_upload(pixels, width, height, channels)
+		rgba16_unorm_upload(pixels, width, height, channels, role == TextureRole::Normal)
 	}
 }
 
@@ -265,11 +309,12 @@ fn rgba16_unorm_srgb_to_float_upload(pixels: &[u8], width: u32, height: u32, cha
 		width,
 		height,
 		bytes_per_row: width * 8,
+		mip_count: 1,
 		data,
 	})
 }
 
-fn rgba16_unorm_upload(pixels: &[u8], width: u32, height: u32, channels: usize) -> Option<SourceTextureUpload> {
+fn rgba16_unorm_upload(pixels: &[u8], width: u32, height: u32, channels: usize, normal: bool) -> Option<SourceTextureUpload> {
 	let stride = channels.checked_mul(2)?;
 	if stride == 0 || pixels.len() % stride != 0 {
 		return None;
@@ -278,36 +323,49 @@ fn rgba16_unorm_upload(pixels: &[u8], width: u32, height: u32, channels: usize) 
 	if pixels.len() / stride != expected_pixels {
 		return None;
 	}
-	let mut data = Vec::with_capacity(expected_pixels * 8);
-	for pixel in pixels.chunks_exact(stride) {
-		let channel = |index: usize| -> u16 {
-			if index >= channels {
-				return if index == 3 { u16::MAX } else { 0 };
+	let levels = if normal { mip_level_count(width, height) } else { 1 };
+	let capacity = (0..levels)
+		.map(|i| (width >> i).max(1) as usize * (height >> i).max(1) as usize * 8)
+		.sum();
+	let mut data = Vec::with_capacity(capacity);
+	if channels == 4 {
+		data.extend_from_slice(pixels);
+	} else {
+		for pixel in pixels.chunks_exact(stride) {
+			let channel = |index: usize| -> u16 {
+				if index >= channels {
+					return if index == 3 { u16::MAX } else { 0 };
+				}
+				let offset = index * 2;
+				u16::from_ne_bytes([pixel[offset], pixel[offset + 1]])
+			};
+			let r = channel(0);
+			let g = if channels == 1 { r } else { channel(1) };
+			let b = if channels == 1 {
+				r
+			} else if channels == 2 {
+				0
+			} else {
+				channel(2)
+			};
+			let a = if channels >= 4 { channel(3) } else { u16::MAX };
+			for value in [r, g, b, a] {
+				data.extend_from_slice(&value.to_ne_bytes());
 			}
-			let offset = index * 2;
-			u16::from_ne_bytes([pixel[offset], pixel[offset + 1]])
-		};
-		let r = channel(0);
-		let g = if channels == 1 { r } else { channel(1) };
-		let b = if channels == 1 {
-			r
-		} else if channels == 2 {
-			0
-		} else {
-			channel(2)
-		};
-		let a = if channels >= 4 { channel(3) } else { u16::MAX };
-		for value in [r, g, b, a] {
-			data.extend_from_slice(&value.to_ne_bytes());
 		}
 	}
-	Some(SourceTextureUpload {
+	let mut upload = SourceTextureUpload {
 		format: wgpu::TextureFormat::Rgba16Unorm,
 		width,
 		height,
 		bytes_per_row: width * 8,
+		mip_count: levels,
 		data,
-	})
+	};
+	if normal {
+		append_normal_mips(&mut upload);
+	}
+	Some(upload)
 }
 
 fn rgba16_float_upload_from_half(pixels: &[u8], width: u32, height: u32, channels: usize) -> Option<SourceTextureUpload> {
@@ -338,6 +396,7 @@ fn rgba16_float_upload_from_half(pixels: &[u8], width: u32, height: u32, channel
 		width,
 		height,
 		bytes_per_row: width * 8,
+		mip_count: 1,
 		data,
 	})
 }
@@ -373,6 +432,7 @@ fn rgba16_float_upload(pixels: &[u8], width: u32, height: u32, channels: usize) 
 		width,
 		height,
 		bytes_per_row: width * 8,
+		mip_count: 1,
 		data,
 	})
 }
@@ -784,7 +844,6 @@ fn downsample_rgba_mip(
 	}
 }
 
-#[cfg(test)]
 fn build_rgba_mips_with_mode(
 	rgba: &[u8],
 	width: u32,
@@ -794,6 +853,11 @@ fn build_rgba_mips_with_mode(
 ) -> Vec<(u32, u32, Vec<u8>)> {
 	let mip_data = normalized_rgba_base(rgba, width.max(1), height.max(1));
 	build_rgba_mips_from_base(mip_data, width, height, mipmap_filter, alpha_weighted_rgb)
+}
+
+/// 透ける所の色がにじまない縮小版を、元の大きさから順に作る。
+pub(crate) fn picture_mips(rgba: &[u8], width: u32, height: u32) -> Vec<(u32, u32, Vec<u8>)> {
+	build_rgba_mips_with_mode(rgba, width, height, TextureMipmapFilter::Box2x2, true)
 }
 
 fn build_rgba_mips_from_base(
@@ -2166,6 +2230,49 @@ mod tests {
 		assert!((sample[1] - 0.214).abs() < 0.002);
 		assert_eq!(sample[2], 1.0);
 		assert!((sample[3] - 0.5).abs() < 0.001);
+	}
+
+	#[test]
+	fn normal_mips_preserve_precision_and_average_odd_edges() {
+		let pixels = [0u16, 0, 3, 60000, 60000, 60003].into_iter().flat_map(u16::to_ne_bytes).collect();
+		let image = UnaImageRgba {
+			width: 3,
+			height: 2,
+			pixel_format: UnaImagePixelFormat::R16,
+			pixels,
+		};
+		let base = source_texture_upload(&image, None, TextureRole::Data).unwrap();
+		let normal = source_texture_upload(&image, None, TextureRole::Normal).unwrap();
+		assert_eq!(base.mip_count, 1);
+		assert_eq!(normal.mip_count, 2);
+		assert_eq!(&normal.data[..48], &base.data);
+		let tail: Vec<_> = normal.data[48..]
+			.chunks_exact(2)
+			.map(|v| u16::from_ne_bytes([v[0], v[1]]))
+			.collect();
+		assert_eq!(tail, [30001, 30001, 30001, 65535]);
+	}
+
+	#[test]
+	fn normal_mips_continue_along_single_axis_and_keep_alpha() {
+		let pixels = [0u16, 65535, 32768, 12345]
+			.into_iter()
+			.cycle()
+			.take(32)
+			.flat_map(u16::to_ne_bytes)
+			.collect();
+		let image = UnaImageRgba {
+			width: 1,
+			height: 8,
+			pixel_format: UnaImagePixelFormat::R16G16B16A16,
+			pixels,
+		};
+		let upload = source_texture_upload(&image, None, TextureRole::Normal).unwrap();
+		assert_eq!(upload.mip_count, 4);
+		assert_eq!(upload.data.len(), 15 * 8);
+		for px in upload.data.chunks_exact(8) {
+			assert_eq!(px, &image.pixels[..8]);
+		}
 	}
 
 	#[test]

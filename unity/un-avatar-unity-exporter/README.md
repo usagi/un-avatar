@@ -46,7 +46,7 @@ The exporter writes:
 - `avatar.unavatar`
 - `avatar.unavatar.report.json`
 
-Supported Animator curve bindings are preserved for the whole clip, including zero-valued resets. Files exported with the earlier 32-binding limit need to be exported again to recover omitted data; updating the exporter alone cannot repair an existing `.unavatar`.
+Supported Animator curve bindings are preserved for the whole clip, including zero-valued resets. Files exported with the earlier 32-binding limit need to be exported again to recover omitted data; updating the exporter alone cannot repair an existing `.unavatar`. The same applies to menu dials, colors that belong to materials used only by a menu switch, and FX controllers with more than 32 layers, which 2.4 and earlier cut off.
 
 ## Prototype Scope
 

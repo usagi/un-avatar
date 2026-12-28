@@ -1,5 +1,6 @@
 [workspace]
 members = [
+ "apps/un-avatar",
  "apps/un-avatar-supervisor/src-tauri",
  "crates/un-avatar-render-wgpu",
  "crates/un-avatar-types",
@@ -12,17 +13,18 @@ members = [
  "crates/un-avatar-io",
  "crates/un-avatar-io-gltf",
  "crates/un-avatar-io-vrm",
+ "crates/un-avatar-io-unity",
  "crates/un-avatar-optimizer",
  "crates/un-avatar-plugin-host",
  "plugins/sample-io-plugin",
  "crates/un-avatar-cli",
  "xtask",
 ]
-default-members = ["apps/un-avatar-supervisor/src-tauri"]
+default-members = ["apps/un-avatar"]
 resolver = "3"
 
 [workspace.package]
-version = "2.4.0"
+version = "3.0.0-beta.1"
 edition = "2024"
 authors = ["usagi / USAGI.NETWORK"]
 license = "MIT"
@@ -32,13 +34,17 @@ repository = "https://github.com/usagi/un-avatar"
 unsafe_code = "deny"
 
 [workspace.dependencies]
-# https://crates.io/crates/un-motion-frame / un-motion-frame-zenoh (registry で統一)
-un-motion-frame = "1.1"
-un-motion-frame-zenoh = { version = "1.1", default-features = true }
+# UNMF 2 draft workspace. Its transport depends on crates.io un-link =1.0.1.
+un-motion-frame = { version = "=2.0.0" }
+un-motion-frame-zenoh = { version = "=2.0.0", features = ["local-pipe"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1.1"
 regex = "1"
 crossbeam-channel = "0.5"
-zenoh = { version = "1.9.0", default-features = false, features = ["transport_tcp", "transport_udp"] }
+un-link-session = { version = "=0.1.0" }
 jiff = "0.2"
+unuit = { version = "=2.1.0", default-features = false }
+unuit-ui = { version = "=4.2.0", default-features = false }
+un-packagemanager = "=2.3.0"
+unpm-build = "=2.1.1"

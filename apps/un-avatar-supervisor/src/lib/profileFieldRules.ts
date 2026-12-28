@@ -13,7 +13,7 @@ export function isLaunchTimeRendererField(field: string): boolean {
 		field.startsWith("effects.") ||
 		field.startsWith("environment.") ||
 		field.startsWith("expression.") ||
-		field.startsWith("motion.") ||
+		field.startsWith("arm_pose.") || field.startsWith("motion.") ||
 		field.startsWith("physics.contacts.")
 	);
 }
@@ -31,7 +31,7 @@ export function canApplyWithoutRestart(field: string): boolean {
 		field.startsWith("animator.") ||
 		field.startsWith("output.spout2.") ||
 		field.startsWith("runtime.") ||
-		field.startsWith("motion.") ||
+		field.startsWith("arm_pose.") || field.startsWith("motion.") ||
 		field === DYNAMICS_ENABLED_FIELD ||
 		field.startsWith(DYNAMICS_OVERRIDE_FIELD_PREFIX) ||
 		field.startsWith(DYNAMICS_BONE_COLLIDER_FIELD_PREFIX) ||
@@ -62,7 +62,7 @@ export function profileFieldLabel(field: string, translate: (key: string) => str
 	if (field.startsWith("effects.")) return translate("profiles.fields.avatar_effects");
 	if (field.startsWith("expression.")) return translate("profiles.fields.expression_settings");
 	if (field.startsWith("window.")) return translate("profiles.fields.window_settings");
-	if (field.startsWith("motion.")) return translate("profiles.fields.motion_settings");
+	if (field.startsWith("arm_pose.") || field.startsWith("motion.")) return translate("profiles.fields.motion_settings");
 	if (field.startsWith("physics.contacts.")) return translate("profiles.fields.contact_settings");
 	if (field.startsWith("physics.dynamics.")) return translate("profiles.fields.dynamics_settings");
 	if (field.startsWith("output.")) return translate("profiles.fields.output_settings");

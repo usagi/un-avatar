@@ -1,0 +1,38 @@
+/* Optional UNArtDesign 1.1 colors for the series' explicitly primary buttons.
+   Keep product layout, identity, selection and destructive actions independent. */
+[data-un-theme][data-un-bridge~="series"] button.primary:not(.danger) {
+  background: var(--un-primary);
+  border-color: var(--un-primary);
+  color: var(--un-on-primary);
+
+  &:enabled:hover {
+    background: color-mix(in srgb, var(--un-on-primary) 8%, var(--un-primary));
+  }
+
+  &:enabled:active {
+    box-shadow: inset 0 0 0 2px currentColor;
+  }
+
+  &:disabled {
+    background: var(--un-surface);
+    border-color: var(--un-boundary);
+    border-style: dashed;
+    color: var(--un-secondary);
+    opacity: 1;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--un-focus);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 2px var(--un-surface);
+  }
+
+  &:enabled:active:focus-visible {
+    box-shadow: inset 0 0 0 2px currentColor, 0 0 0 2px var(--un-surface);
+  }
+
+  @media (forced-colors: active) {
+    &:focus-visible { outline-color: Highlight; }
+    &:enabled:hover { text-decoration: underline; }
+  }
+}

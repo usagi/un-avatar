@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
@@ -48,7 +49,8 @@ namespace UNAvatar.UnityExporter
                 EditorUtility.DisplayProgressBar("U.N. Avatar Export", "Exporting GLB", 0.55f);
                 var glbName = SanitizeFileName(avatarRoot.name);
                 var modularAvatarExtraTextures = CollectModularAvatarMaskTextures(clone);
-                var exportResult = MinimalGltfExporter.ExportGlb(clone, tempDir, glbName, null, modularAvatarExtraTextures);
+                var exportResult = MinimalGltfExporter.ExportGlb(clone, tempDir, glbName, null, modularAvatarExtraTextures, CollectAnimatorMaterials(clone).Concat(CollectParticleMaterials(clone)));
+                exportedMaterials = exportResult.MaterialIndices;
                 var tempGlb = exportResult.Path;
 
                 EditorUtility.DisplayProgressBar("U.N. Avatar Export", "Patching UN_avatar extension", 0.8f);

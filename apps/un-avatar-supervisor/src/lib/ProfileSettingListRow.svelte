@@ -22,6 +22,8 @@
 		values: { name: setting.name },
 	})}
 	data-profile-id={setting.id}
+	class="un-list-item"
+	aria-pressed={selected}
 	class:selected
 	class:dragging
 	class:running={runningCount > 0}

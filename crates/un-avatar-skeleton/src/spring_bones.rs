@@ -2,8 +2,8 @@
 //!
 //! This module keeps the historic `spring_bones` name as an API compatibility
 //! shim. The runtime model is UNDynamics: VRM SpringBone and VRC PhysBone data
-//! are lowered into source-neutral response terms, then solved by the same
-//! backend. The goal is not numeric compatibility with either source solver.
+//! share one pipeline and differ only in how a tail moves. A PhysBone follows the
+//! bone positions recorded in Unity (`phys_bone_tail`).
 //! Each joint step uses the following source-neutral pipeline:
 //!
 //! 1. `parent_world_rot = decompose(world[parent]).rotation`
@@ -11,13 +11,10 @@
 //! 3. `target_rotation  = parent_world_rot * rest_local_rotation`  (= 揺れが無いときの joint world rot)
 //! 4. `target_axis_world = target_rotation * bone_axis`             (= rest pose 子方向の world ベクトル)
 //! 5. 前回の child/target frame から現在の child/target frame へ tail 状態を移し、親 motion を反映する。
-//! 6. Verlet / XPBD 共通の UNPhysics response terms:
-//!    - `inertia      = (curr_tail - prev_tail) * inertia_retention(damping, bounce_response)`
-//!    - `rest_response = (target_tail - curr_tail) * rest_gain`      (= rest pose への復元)
-//!    - `bounce_response` preserves some damped inertia but never raises retention above 1
-//!    - `orientation  = previous_orientation_tail - curr_tail`       (= 向き保持)
-//!    - `target_tail` is rest pose biased by gravity, and may stretch only when a stretch constraint allows it.
-//!    - `next_tail    = curr_tail + inertia + rest_response + orientation`
+//! 6. 次の tail 位置（拘束を掛ける前）:
+//!    - PhysBone は `phys_bone_tail`。Pull・Spring・Stiffness を 1/60 秒ごとの割合として読む。
+//!    - VRM の SpringBone は `vrm_spring_tail`。参照実装を毎秒 60 回で動かした時と同じ所へ進む。
+//!    - どちらも、刻みの長さを変えても同じ動きになる。
 //! 7. 長さ拘束: stretch writeback target が無い場合は rest length、ある場合は limit の範囲へ収める
 //! 8. 回転補正: `q_corr = from_rotation_arc(target_axis_world, (next_tail - child_world_pos).normalize())`
 //!    - `new_world_rot   = q_corr * target_rotation`
@@ -25,43 +22,25 @@
 //!    - `scene.nodes[child].transform` に `(rest_scale, new_local_rot, rest_translation)` で書き戻す
 //! 9. `world_scratch` に新しい `world[child]` 以下を伝播し、次の joint の親回転に使う
 //!
-//! 旧実装から v2.1 UNDynamics へ移行する上で固定した主な性質:
-//! - `ideal_tail` を「grandchild の現在 world 座標」から取っていたため、SpringBone 自身が前フレームで
-//!   動かした位置が次フレームの目標位置になり stiffness pull が打ち消されていた
-//!   → `rest_local_rotation` と `bone_axis` を初期化時に snapshot 保存し、毎フレームの目標は
-//!   **rest pose ベース** で再計算する。
-//! - source の Pull / Spring / Momentum / Stiffness / Immobile は最終 solver 値ではなく、
-//!   `rest_response` / `bounce` / `shape_preservation` / `motion_coupling` へ lower する authored intent。
-//! - VRC PhysBone Stiffness 相当値は rest pose 復元力へ混ぜず、局所形状保持
-//!   `shape_preservation` として扱う。VRM SpringBone stiffness は UNDynamics view で
-//!   rest-pull intent として `pull` へ lower する。
-//! - dt 可変だと Verlet 速度 `curr - prev` が前フレームの dt 分の変位を表すため発散しやすい
-//!   → accumulator で profile 設定の固定 dt サブステップ化を行う。
+//! 主な性質:
+//! - 目標は毎回 rest pose から計算する。前の刻みで動かした骨の位置を目標に使うと、戻す力が打ち消される。
+//! - profile の上書きは、作者の設定への倍率だけを持つ。
+//! - dt 可変だと `curr - prev` が前フレームの dt 分の変位を表すため発散しやすい。
+//!   accumulator で、profile 設定の固定 dt に分ける。
 
 use std::{collections::BTreeMap, time::Instant};
 
 use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use un_avatar_core::{
-	UnaDynamicsGroup, UnaDynamicsImmobileType, UnaDynamicsLimit, UnaDynamicsSettings, UnaDynamicsWritebackMode, UnaRuntimeDynamics,
-	UnaSceneNode, UnaSceneSnapshot, una_dynamics_translation_writeback_candidate_count,
+	UnaDynamicsGroup, UnaDynamicsImmobileType, UnaDynamicsIntegrationType, UnaDynamicsLimit, UnaDynamicsSettings, UnaDynamicsWritebackMode,
+	UnaRuntimeDynamics, UnaSceneNode, UnaSceneSnapshot, una_dynamics_translation_writeback_candidate_count,
 };
 
 use crate::bone_colliders::{
 	BoneColliderPrimitive, RuntimeBoneColliderPrimitive, WorldBoneColliderPrimitive, push_tail_out_of_world_collider,
 	resolve_world_colliders,
 };
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DynamicsSolver {
-	#[default]
-	#[serde(alias = "compat_univrm", alias = "compat_euler", alias = "compat", alias = "euler")]
-	Verlet,
-	Xpbd,
-}
-
-pub type SpringBoneSolver = DynamicsSolver;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -420,7 +399,7 @@ pub fn dynamics_mesh_cloth_assist_transfer_candidate(
 	transferred_total: f32,
 ) -> Option<DynamicsMeshClothAssistTransferCandidate> {
 	let remaining_assist = (config.max_assist_weight - transferred_total).max(0.0);
-	if remaining_assist <= 0.000001 || body_weight <= 0.000001 {
+	if remaining_assist <= 0.001 || body_weight <= 0.001 {
 		return None;
 	}
 	if !has_dynamic_lane {
@@ -432,7 +411,7 @@ pub fn dynamics_mesh_cloth_assist_transfer_candidate(
 			return None;
 		}
 		let transfer_weight = neighbor_dynamic_weight.min(remaining_assist).min(body_weight).max(0.0);
-		return (transfer_weight > 0.000001).then_some(DynamicsMeshClothAssistTransferCandidate {
+		return (transfer_weight > 0.001).then_some(DynamicsMeshClothAssistTransferCandidate {
 			kind: DynamicsMeshClothAssistTransferKind::SeedMissingDynamicLane,
 			transfer_weight,
 		});
@@ -456,7 +435,7 @@ pub fn dynamics_mesh_cloth_assist_transfer_candidate(
 		.min(remaining_assist)
 		.min(body_weight)
 		.max(0.0);
-	(transfer_weight > 0.000001).then_some(DynamicsMeshClothAssistTransferCandidate {
+	(transfer_weight > 0.001).then_some(DynamicsMeshClothAssistTransferCandidate {
 		kind: DynamicsMeshClothAssistTransferKind::ExistingDynamicLane,
 		transfer_weight,
 	})
@@ -644,7 +623,7 @@ pub fn apply_dynamics_mesh_cloth_assist_to_vertices<V: DynamicsMeshClothAssistVe
 			normalize_dynamics_mesh_cloth_assist_weights(&mut weights);
 			vertices[vertex_index].set_joints(joints);
 			vertices[vertex_index].set_weights(weights);
-			if transferred_total[vertex_index] <= 0.000001 {
+			if transferred_total[vertex_index] <= 0.001 {
 				changed += 1;
 			}
 			transferred_total[vertex_index] += transfer;
@@ -685,7 +664,7 @@ fn dynamics_mesh_cloth_assist_vertex_profile(
 	for lane in 0..4 {
 		let joint_index = joints[lane] as usize;
 		let weight = weights[lane].max(0.0);
-		if joint_index >= joint_count || weight <= 0.000001 {
+		if joint_index >= joint_count || weight <= 0.001 {
 			continue;
 		}
 		match joint_role(joint_index) {
@@ -726,7 +705,7 @@ fn update_dynamics_mesh_cloth_assist_neighbor(
 }
 
 fn dynamics_mesh_cloth_assist_seed_lane(weights: &[f32; 4], profile: &DynamicsMeshClothAssistVertexProfile) -> Option<usize> {
-	(0..4).find(|&lane| weights[lane].abs() <= 0.000001).or_else(|| {
+	(0..4).find(|&lane| weights[lane].abs() <= 0.001).or_else(|| {
 		profile
 			.body_lanes()
 			.min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
@@ -740,7 +719,7 @@ fn normalize_dynamics_mesh_cloth_assist_weights(weights: &mut [f32; 4]) {
 		.copied()
 		.filter(|value| value.is_finite() && *value > 0.0)
 		.sum::<f32>();
-	if sum <= 0.000001 {
+	if sum <= 0.001 {
 		*weights = [1.0, 0.0, 0.0, 0.0];
 		return;
 	}
@@ -908,66 +887,49 @@ impl DynamicsColliderAugmentOverride {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
+/// 作者の設定への倍率。無い項目は 1。
 pub struct DynamicsPhysicsParams {
-	pub solver: Option<DynamicsSolver>,
-	pub damping_half_life_ms: Option<f32>,
-	pub rest_response: Option<f32>,
-	/// Legacy profile key. v2.1 treats this as an alias for `rest_response`.
-	pub stiffness_hz: Option<f32>,
-	pub shape_preservation: Option<f32>,
+	/// Spring, relative to the authored settings.
 	pub bounce_scale: Option<f32>,
+	/// How far the bone may stretch, relative to the authored settings.
 	pub stretch_range_scale: Option<f32>,
-	pub stretch_motion: Option<f32>,
-	pub xpbd_compliance: Option<f32>,
+	/// Gravity, relative to the authored settings.
 	pub gravity_scale: Option<f32>,
-	pub motion_coupling: Option<f32>,
+	/// VRM drag, relative to the authored settings.
 	pub drag_scale: Option<f32>,
-	pub constraint_iterations: Option<u32>,
+	/// How long the swing lasts, relative to the authored settings.
+	pub swing_time_scale: Option<f32>,
+	/// Pull back to the rest shape, relative to the authored settings.
+	pub rest_response_scale: Option<f32>,
+	/// How closely the part follows the body, relative to the authored settings.
+	pub motion_coupling_scale: Option<f32>,
 }
 
 pub type SpringBonePhysicsParams = DynamicsPhysicsParams;
 
 impl DynamicsPhysicsParams {
-	fn normalized(mut self) -> Self {
-		self.damping_half_life_ms = self
-			.damping_half_life_ms
-			.and_then(|v| v.is_finite().then_some(v.clamp(1.0, 10_000.0)));
-		self.rest_response = self.rest_response.and_then(|v| v.is_finite().then_some(v.clamp(0.0, 1.0)));
-		self.stiffness_hz = self.stiffness_hz.and_then(|v| v.is_finite().then_some(v.clamp(0.0, 60.0)));
-		self.shape_preservation = self.shape_preservation.and_then(|v| v.is_finite().then_some(v.clamp(0.0, 1.0)));
-		self.bounce_scale = self.bounce_scale.and_then(|v| v.is_finite().then_some(v.clamp(0.0, 4.0)));
-		self.stretch_range_scale = self.stretch_range_scale.and_then(|v| v.is_finite().then_some(v.clamp(0.0, 4.0)));
-		self.stretch_motion = self.stretch_motion.and_then(|v| v.is_finite().then_some(v.clamp(0.0, 1.0)));
-		self.xpbd_compliance = self.xpbd_compliance.and_then(|v| v.is_finite().then_some(v.clamp(0.0, 10.0)));
-		self.gravity_scale = self.gravity_scale.and_then(|v| v.is_finite().then_some(v.clamp(0.0, 10.0)));
-		self.motion_coupling = self.motion_coupling.and_then(|v| v.is_finite().then_some(v.clamp(0.0, 1.0)));
-		self.drag_scale = self.drag_scale.and_then(|v| v.is_finite().then_some(v.clamp(0.0, 10.0)));
-		self.constraint_iterations = self.constraint_iterations.map(|v| v.clamp(1, 32));
-		self
-	}
-
-	fn rest_response_override(self) -> Option<f32> {
-		self.rest_response.or_else(|| {
-			self.stiffness_hz
-				.map(|legacy| if legacy <= 1.0 { legacy } else { (legacy / 60.0).clamp(0.0, 1.0) })
-		})
-	}
-
-	fn merge(self, override_params: Self) -> Self {
+	fn normalized(self) -> Self {
+		let scale = |value: Option<f32>, min: f32, max: f32| value.filter(|v| v.is_finite()).map(|v| v.clamp(min, max));
 		Self {
-			solver: override_params.solver.or(self.solver),
-			damping_half_life_ms: override_params.damping_half_life_ms.or(self.damping_half_life_ms),
-			rest_response: override_params.rest_response.or(self.rest_response),
-			stiffness_hz: override_params.stiffness_hz.or(self.stiffness_hz),
-			shape_preservation: override_params.shape_preservation.or(self.shape_preservation),
-			bounce_scale: override_params.bounce_scale.or(self.bounce_scale),
-			stretch_range_scale: override_params.stretch_range_scale.or(self.stretch_range_scale),
-			stretch_motion: override_params.stretch_motion.or(self.stretch_motion),
-			xpbd_compliance: override_params.xpbd_compliance.or(self.xpbd_compliance),
-			gravity_scale: override_params.gravity_scale.or(self.gravity_scale),
-			motion_coupling: override_params.motion_coupling.or(self.motion_coupling),
-			drag_scale: override_params.drag_scale.or(self.drag_scale),
-			constraint_iterations: override_params.constraint_iterations.or(self.constraint_iterations),
+			bounce_scale: scale(self.bounce_scale, 0.0, 4.0),
+			stretch_range_scale: scale(self.stretch_range_scale, 0.0, 4.0),
+			gravity_scale: scale(self.gravity_scale, 0.0, 10.0),
+			drag_scale: scale(self.drag_scale, 0.0, 10.0),
+			swing_time_scale: scale(self.swing_time_scale, 0.1, 4.0),
+			rest_response_scale: scale(self.rest_response_scale, 0.0, 4.0),
+			motion_coupling_scale: scale(self.motion_coupling_scale, 0.0, 4.0),
+		}
+	}
+
+	fn merge(self, over: Self) -> Self {
+		Self {
+			bounce_scale: over.bounce_scale.or(self.bounce_scale),
+			stretch_range_scale: over.stretch_range_scale.or(self.stretch_range_scale),
+			gravity_scale: over.gravity_scale.or(self.gravity_scale),
+			drag_scale: over.drag_scale.or(self.drag_scale),
+			swing_time_scale: over.swing_time_scale.or(self.swing_time_scale),
+			rest_response_scale: over.rest_response_scale.or(self.rest_response_scale),
+			motion_coupling_scale: over.motion_coupling_scale.or(self.motion_coupling_scale),
 		}
 	}
 }
@@ -1144,19 +1106,18 @@ struct JointRuntime {
 	bone_axis: Vec3,
 	/// rest pose での「子 → 子の子」までの距離 (m)。次の tail 拘束距離。
 	length: f32,
-	/// Number of simulated joints in the source chain. Used by UNPhysics to distinguish
-	/// distributed long-chain deflection from a genuinely small local sway.
-	chain_joint_count: usize,
 	/// Collider radius used for this joint tail.
 	hit_radius: f32,
+	/// 付け根側の太さ。
+	anchor_radius: f32,
 	rest_response: f32,
 	shape_preservation: f32,
 	bounce_response: f32,
 	max_stretch_response: f32,
 	max_squish_response: f32,
 	stretch_motion_response: f32,
-	damping_half_life_ms: Option<f32>,
 	drag_force: f32,
+	swing_time_scale: f32,
 	gravity_power: f32,
 	gravity_falloff: f32,
 	immobile: f32,
@@ -1165,6 +1126,7 @@ struct JointRuntime {
 	limit_rotation: [f32; 3],
 	limit_max_angle_x: f32,
 	limit_max_angle_z: f32,
+	authored_limit: Option<(UnaDynamicsLimit, [f32; 3])>,
 	motion_frame_node: Option<usize>,
 	/// Whether this joint may later use translation writeback without moving a skinned deformation joint.
 	translation_writeback_allowed: bool,
@@ -1179,12 +1141,12 @@ struct JointRuntime {
 	/// 前回 step の child head 位置。親/center motion を tail 状態へ移す基準。
 	last_child_pos: Vec3,
 	/// 前回 step の rest target world rotation。親回転 motion を tail 状態へ移す基準。
+	/// PhysBone が前の刻みで目指した先の位置。
+	last_target_tail: Option<Vec3>,
 	last_target_rotation: Quat,
 	/// 前回 step の UNPhysics motion frame。center がある group は center、無ければ child frame。
 	last_motion_pos: Vec3,
 	last_motion_rotation: Quat,
-	/// 動的: XPBD rest-pose constraint の累積 Lagrange multiplier。
-	rest_lambda: f32,
 }
 
 /// 1 チェーン分のランタイム状態。
@@ -1246,8 +1208,7 @@ impl<'a> WorldColliderSelection<'a> {
 		}
 	}
 
-	fn push_tail_out(self, anchor: Vec3, mut tail: Vec3, extra_radius: f32) -> Vec3 {
-		let extra_radius = extra_radius.max(0.0);
+	fn push_tail_out(self, anchor: Vec3, mut tail: Vec3, extra_radius: [f32; 2]) -> Vec3 {
 		match self {
 			Self::All { colliders, .. } => {
 				for &collider in colliders {
@@ -1265,8 +1226,7 @@ impl<'a> WorldColliderSelection<'a> {
 		tail
 	}
 
-	fn projected_tail_path(self, anchor: Vec3, mut tail: Vec3, extra_radius: f32) -> Option<&'a str> {
-		let extra_radius = extra_radius.max(0.0);
+	fn projected_tail_path(self, anchor: Vec3, mut tail: Vec3, extra_radius: [f32; 2]) -> Option<&'a str> {
 		let mut projected_path = None;
 		match self {
 			Self::All { colliders, paths } => {
@@ -1292,14 +1252,6 @@ impl<'a> WorldColliderSelection<'a> {
 			}
 		}
 		projected_path
-	}
-}
-
-impl GroupRuntime {
-	fn reset_xpbd_lambdas(&mut self) {
-		for joint in &mut self.joints {
-			joint.rest_lambda = 0.0;
-		}
 	}
 }
 
@@ -1373,8 +1325,6 @@ fn visible_mesh_used_skin_joint_indices(scene: &UnaSceneSnapshot, mesh_index: us
 pub struct DynamicsSimulator {
 	runtimes: Vec<Option<GroupRuntime>>,
 	active_runtime_indices: Vec<usize>,
-	active_verlet_runtime_indices: Vec<usize>,
-	active_xpbd_runtime_indices: Vec<usize>,
 	surface_constraints: Vec<RuntimeSurfaceConstraint>,
 	surface_constraint_runtime_indices: Vec<usize>,
 	world_scratch: Vec<Mat4>,
@@ -1416,7 +1366,6 @@ pub struct DynamicsResponseCategorySummary {
 	pub visible_mesh_subtree_node_count: usize,
 	pub matched_override_group_count: usize,
 	pub group_override_group_count: usize,
-	pub xpbd_group_count: usize,
 	pub average_rest_response: f32,
 	pub min_rest_response: f32,
 	pub max_rest_response: f32,
@@ -1446,13 +1395,10 @@ pub struct DynamicsResponseCategorySummary {
 	pub average_immobile: f32,
 	pub min_immobile: f32,
 	pub max_immobile: f32,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub average_damping_half_life_ms: Option<f32>,
 	pub average_parent_motion_follow: f32,
 	pub min_parent_motion_follow: f32,
 	pub max_parent_motion_follow: f32,
 	pub average_orientation_follow: f32,
-	pub average_xpbd_compliance: f32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -1472,7 +1418,6 @@ pub struct DynamicsResponseGroupSummary {
 	pub root_node: Option<usize>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub tip_node: Option<usize>,
-	pub solver: DynamicsSolver,
 	pub average_rest_response: f32,
 	pub min_rest_response: f32,
 	pub max_rest_response: f32,
@@ -1502,13 +1447,10 @@ pub struct DynamicsResponseGroupSummary {
 	pub average_immobile: f32,
 	pub min_immobile: f32,
 	pub max_immobile: f32,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub average_damping_half_life_ms: Option<f32>,
 	pub average_parent_motion_follow: f32,
 	pub min_parent_motion_follow: f32,
 	pub max_parent_motion_follow: f32,
 	pub average_orientation_follow: f32,
-	pub xpbd_compliance: f32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1658,13 +1600,15 @@ pub struct DynamicsTailSample {
 	pub limit_max_angle_z_deg: f32,
 	pub limit_bend_x_deg: f32,
 	pub limit_bend_z_deg: f32,
+	/// 掛けている角度制限を超えた角度。PhysBone だけで、ほかは 0。
+	pub limit_excess_deg: f32,
 	pub prev_velocity: [f32; 3],
 	pub length: f32,
 	pub hit_radius: f32,
 	pub rest_response: f32,
 	pub shape_preservation: f32,
 	pub bounce_response: f32,
-	pub damping: f32,
+	pub drag_force: f32,
 	pub gravity_power: f32,
 	pub gravity_falloff: f32,
 	pub parent_motion_follow: f32,
@@ -1693,8 +1637,6 @@ impl Default for DynamicsSimulator {
 		Self {
 			runtimes: Vec::new(),
 			active_runtime_indices: Vec::new(),
-			active_verlet_runtime_indices: Vec::new(),
-			active_xpbd_runtime_indices: Vec::new(),
 			surface_constraints: Vec::new(),
 			surface_constraint_runtime_indices: Vec::new(),
 			world_scratch: Vec::new(),
@@ -1714,101 +1656,13 @@ impl Default for DynamicsSimulator {
 
 #[derive(Clone, Copy, Debug)]
 struct ResolvedDynamicsPhysicsParams {
-	solver: DynamicsSolver,
-	damping_half_life_ms: Option<f32>,
-	rest_response_override: Option<f32>,
-	shape_preservation_override: Option<f32>,
 	bounce_scale: f32,
-	source_shape_preservation_scale: f32,
-	source_rest_response_scale: f32,
-	source_bounce_response_scale: f32,
-	shape_preservation: f32,
-	rest_response: f32,
-	bounce_response: f32,
-	xpbd_compliance: f32,
 	stretch_range_scale: f32,
-	stretch_motion_override: Option<f32>,
 	gravity_scale: f32,
-	gravity_falloff: f32,
-	immobile: f32,
-	immobile_type: UnaDynamicsImmobileType,
-	motion_coupling_override: Option<f32>,
 	drag_scale: f32,
-	constraint_iterations: u32,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct DynamicsChainResponseScale {
-	pull_scale: f32,
-	stiffness_scale: f32,
-	spring_scale: f32,
-}
-
-impl Default for DynamicsChainResponseScale {
-	fn default() -> Self {
-		Self {
-			pull_scale: 1.0,
-			stiffness_scale: 1.0,
-			spring_scale: 1.0,
-		}
-	}
-}
-
-fn dynamics_chain_response_scale(joint_count: usize) -> DynamicsChainResponseScale {
-	let extra = joint_count.saturating_sub(2) as f32;
-	if extra <= 0.0 {
-		return DynamicsChainResponseScale::default();
-	}
-	let extra = extra.min(5.0);
-	DynamicsChainResponseScale {
-		pull_scale: (1.0 - 0.055 * extra).max(0.68),
-		stiffness_scale: (1.0 - 0.10 * extra).max(0.50),
-		spring_scale: (1.0 + 0.025 * extra).min(1.12),
-	}
-}
-
-#[derive(Clone, Copy, Debug)]
-struct DynamicsJointPositionResponseScale {
+	swing_time_scale: f32,
 	rest_response_scale: f32,
-	shape_preservation_scale: f32,
-	bounce_response_scale: f32,
-}
-
-impl Default for DynamicsJointPositionResponseScale {
-	fn default() -> Self {
-		Self {
-			rest_response_scale: 1.0,
-			shape_preservation_scale: 1.0,
-			bounce_response_scale: 1.0,
-		}
-	}
-}
-
-fn dynamics_joint_position_response_scale(joint_index: usize, joint_count: usize) -> DynamicsJointPositionResponseScale {
-	if joint_count <= 1 {
-		return DynamicsJointPositionResponseScale::default();
-	}
-	let t = (joint_index as f32 / (joint_count - 1) as f32).clamp(0.0, 1.0);
-	let lerp = |root: f32, tip: f32| root + (tip - root) * t;
-	DynamicsJointPositionResponseScale {
-		rest_response_scale: lerp(1.04, 0.86),
-		shape_preservation_scale: lerp(1.06, 0.68),
-		bounce_response_scale: lerp(0.92, 1.14),
-	}
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ConvertedDynamicsPhysicsParams {
-	shape_preservation: f32,
-	rest_response: f32,
-	bounce_response: f32,
-	xpbd_compliance: f32,
-	gravity_scale: f32,
-	gravity_falloff: f32,
-	immobile: f32,
-	immobile_type: UnaDynamicsImmobileType,
-	drag_scale: f32,
-	constraint_iterations: u32,
+	motion_coupling_scale: f32,
 }
 
 /// シーンの全 root から world 行列を再計算する。
@@ -2102,60 +1956,48 @@ pub fn classify_dynamics_group_category(
 		}
 	}
 
+	if looks_like_animal_ear(scene, group.chain.bone_node_indices) && categories.iter().any(|category| category.id == "ears") {
+		return "ears".to_string();
+	}
+
 	"other".to_string()
+}
+
+/// Ears are often left with names such as "Bone". They rise from the side of the head;
+/// hair hangs down, and an ahoge stands near the middle.
+fn looks_like_animal_ear(scene: &UnaSceneSnapshot, chain: &[usize]) -> bool {
+	if chain.iter().any(|&index| index >= scene.nodes.len()) {
+		return false;
+	}
+	let is_head = |index: usize| {
+		let name = scene.nodes[index].name.as_deref().map(normalize_match_text).unwrap_or_default();
+		name.split('_').any(|part| part == "head")
+	};
+	// A chain may start with the head itself as its fixed anchor.
+	let anchors = chain.iter().take_while(|&&index| is_head(index)).count();
+	let [root, .., tip] = chain[anchors..] else { return false };
+	let parents = node_parents(scene);
+	let position = |node: usize| {
+		let mut world = Mat4::IDENTITY;
+		let mut at = Some(node);
+		for _ in 0..scene.nodes.len() {
+			let Some(index) = at else { break };
+			world = Mat4::from_cols_array(&scene.nodes[index].transform) * world;
+			at = parents[index];
+		}
+		world.transform_point3(Vec3::ZERO)
+	};
+	let head = std::iter::successors(parents.get(root).copied().flatten(), |&index| parents[index])
+		.take(4)
+		.find(|&index| is_head(index));
+	let Some(head) = head else { return false };
+	let (head, start, end) = (position(head), position(root), position(tip));
+	let along = end - start;
+	along.length() > 0.06 && along.normalize_or_zero().y > 0.6 && (start.x - head.x).abs() > 0.012 && end.y > head.y
 }
 
 fn classify_group(scene: &UnaSceneSnapshot, group: UnaDynamicsGroup<'_>, categories: &[DynamicsCategoryDefinition]) -> String {
 	classify_dynamics_group_category(scene, group, categories)
-}
-
-fn convert_normalized_dynamics_params(group: UnaDynamicsGroup<'_>, solver: DynamicsSolver) -> ConvertedDynamicsPhysicsParams {
-	let authored_stiffness = group.parameters.stiffness.max(0.0);
-	let pull = if group.parameters.pull.is_finite() && group.parameters.pull > 0.0 {
-		group.parameters.pull
-	} else {
-		authored_stiffness
-	};
-	ConvertedDynamicsPhysicsParams {
-		// The runtime term is UNPhysics rest response. Importers lower each source
-		// format's authored restore intent into `pull` before the solver sees it.
-		shape_preservation: authored_stiffness,
-		rest_response: pull,
-		bounce_response: group.parameters.spring.max(0.0),
-		xpbd_compliance: convert_unphysics_response_to_xpbd_compliance(pull.max(authored_stiffness)),
-		gravity_scale: 1.0,
-		gravity_falloff: group.parameters.gravity_falloff.clamp(0.0, 1.0),
-		immobile: group.parameters.immobile.clamp(0.0, 1.0),
-		immobile_type: group.parameters.immobile_type,
-		drag_scale: 1.0,
-		constraint_iterations: if matches!(solver, DynamicsSolver::Xpbd) { 4 } else { 1 },
-	}
-}
-
-fn convert_unphysics_response_to_xpbd_compliance(response: f32) -> f32 {
-	if !response.is_finite() || response <= f32::EPSILON {
-		return 10.0;
-	}
-	let effective_hz = (response * 10.0).clamp(0.1, 32.0);
-	let omega = std::f32::consts::TAU * effective_hz;
-	(1.0 / (omega * omega)).clamp(0.0, 10.0)
-}
-
-fn convert_unphysics_rest_response_to_xpbd_compliance(rest_response: f32) -> f32 {
-	if !rest_response.is_finite() || rest_response <= f32::EPSILON {
-		return 10.0;
-	}
-	convert_unphysics_response_to_xpbd_compliance(rest_response.clamp(0.0, 1.0))
-}
-
-fn resolve_xpbd_compliance(explicit: Option<f32>, rest_response_override: Option<f32>, source_default: f32) -> f32 {
-	let rest_response_compliance = rest_response_override.map(convert_unphysics_rest_response_to_xpbd_compliance);
-	match (explicit, rest_response_compliance) {
-		(Some(explicit), Some(rest_response_compliance)) => explicit.max(rest_response_compliance),
-		(Some(explicit), None) => explicit,
-		(None, Some(rest_response_compliance)) => rest_response_compliance,
-		(None, None) => source_default,
-	}
 }
 
 fn resolve_group_params(
@@ -2180,41 +2022,14 @@ fn resolve_group_params(
 				}),
 		)
 		.merge(override_params_by_source_id.get(group.source_id).copied().unwrap_or_default());
-	let solver = params.solver.unwrap_or(DynamicsSolver::Verlet);
-	let converted = convert_normalized_dynamics_params(group, solver);
-	let joint_count = group.chain.bone_node_indices.len().saturating_sub(1);
-	let chain_scale = dynamics_chain_response_scale(joint_count);
-	let rest_response_override = params.rest_response_override().map(|value| value.max(0.0));
-	let shape_preservation_override = params.shape_preservation.map(|value| value.max(0.0));
-	let shape_preservation = shape_preservation_override
-		.unwrap_or(converted.shape_preservation * chain_scale.stiffness_scale)
-		.max(0.0);
-	let rest_response = rest_response_override
-		.unwrap_or(converted.rest_response * chain_scale.pull_scale)
-		.max(0.0);
-	let bounce_scale = params.bounce_scale.unwrap_or(1.0).max(0.0);
 	ResolvedDynamicsPhysicsParams {
-		solver,
-		damping_half_life_ms: params.damping_half_life_ms,
-		rest_response_override,
-		shape_preservation_override,
-		bounce_scale,
-		source_shape_preservation_scale: chain_scale.stiffness_scale,
-		source_rest_response_scale: chain_scale.pull_scale,
-		source_bounce_response_scale: chain_scale.spring_scale,
-		shape_preservation,
-		rest_response,
-		bounce_response: (converted.bounce_response * chain_scale.spring_scale * bounce_scale).max(0.0),
-		xpbd_compliance: resolve_xpbd_compliance(params.xpbd_compliance, rest_response_override, converted.xpbd_compliance),
-		stretch_range_scale: params.stretch_range_scale.unwrap_or(1.0).max(0.0),
-		stretch_motion_override: params.stretch_motion,
-		gravity_scale: params.gravity_scale.unwrap_or(converted.gravity_scale),
-		gravity_falloff: converted.gravity_falloff,
-		immobile: converted.immobile,
-		immobile_type: converted.immobile_type,
-		motion_coupling_override: params.motion_coupling,
-		drag_scale: params.drag_scale.unwrap_or(converted.drag_scale),
-		constraint_iterations: params.constraint_iterations.unwrap_or(converted.constraint_iterations).clamp(1, 32),
+		bounce_scale: params.bounce_scale.unwrap_or(1.0),
+		stretch_range_scale: params.stretch_range_scale.unwrap_or(1.0),
+		gravity_scale: params.gravity_scale.unwrap_or(1.0),
+		drag_scale: params.drag_scale.unwrap_or(1.0),
+		swing_time_scale: params.swing_time_scale.unwrap_or(1.0),
+		rest_response_scale: params.rest_response_scale.unwrap_or(1.0),
+		motion_coupling_scale: params.motion_coupling_scale.unwrap_or(1.0),
 	}
 }
 
@@ -2223,7 +2038,6 @@ struct ResolvedJointDynamicsResponse {
 	rest_response: f32,
 	shape_preservation: f32,
 	bounce_response: f32,
-	damping_half_life_ms: Option<f32>,
 	drag_force: f32,
 	gravity_power: f32,
 	gravity_falloff: f32,
@@ -2235,64 +2049,71 @@ fn dynamics_sample(samples: &[f32], joint_index: usize) -> Option<f32> {
 	samples.get(joint_index).copied().filter(|value| value.is_finite())
 }
 
+fn node_parents(scene: &UnaSceneSnapshot) -> Vec<Option<usize>> {
+	let mut parents = vec![None; scene.nodes.len()];
+	for (index, node) in scene.nodes.iter().enumerate() {
+		for &child in &node.children {
+			if let Some(slot) = parents.get_mut(child) {
+				*slot = Some(index);
+			}
+		}
+	}
+	parents
+}
+
+/// VRM の SpringBone 以外は、すべて PhysBone として動かす。
+fn is_phys_bone(group: UnaDynamicsGroup<'_>) -> bool {
+	!group.parameters.integration_type.is_vrm()
+}
+
+/// Immobile が付いて行く相手。All Motion は PhysBone の付け根、World はアバター全体。
+fn phys_bone_motion_frame(group: UnaDynamicsGroup<'_>, parents: &[Option<usize>], root: usize) -> usize {
+	match group.parameters.immobile_type {
+		UnaDynamicsImmobileType::AllMotion => root,
+		UnaDynamicsImmobileType::World => std::iter::successors(Some(root), |&node| parents.get(node).copied().flatten())
+			.last()
+			.unwrap_or(root),
+	}
+}
+
 fn resolve_joint_response(
 	group: UnaDynamicsGroup<'_>,
 	params: ResolvedDynamicsPhysicsParams,
 	joint_index: usize,
 ) -> ResolvedJointDynamicsResponse {
-	let joint_count = group.chain.bone_node_indices.len().saturating_sub(1);
-	let position_scale = dynamics_joint_position_response_scale(joint_index, joint_count);
-	let source_stiffness_sample = dynamics_sample(group.chain.stiffness_samples, joint_index);
-	let source_pull_sample = dynamics_sample(group.chain.pull_samples, joint_index);
-	let legacy_rest_sample_from_stiffness =
-		group.parameters.stiffness <= f32::EPSILON && group.chain.pull_samples.is_empty() && source_stiffness_sample.is_some();
-	let source_stiffness = if legacy_rest_sample_from_stiffness {
-		params.shape_preservation * position_scale.shape_preservation_scale
-	} else {
-		source_stiffness_sample
-			.map(|stiffness| stiffness * params.source_shape_preservation_scale)
-			.unwrap_or(params.shape_preservation * position_scale.shape_preservation_scale)
+	let sample = |samples: &[f32], whole: f32| dynamics_sample(samples, joint_index).unwrap_or(whole).max(0.0);
+	let source = group.parameters;
+	let gravity_power = sample(group.chain.gravity_power_samples, source.gravity_power) * params.gravity_scale;
+	let pull = sample(group.chain.pull_samples, source.pull) * params.rest_response_scale;
+	if source.integration_type.is_vrm() {
+		// The tail is kept in world space, or in the space of `center` when the file names one.
+		let parent_motion_follow = if source.center_node.is_some() {
+			params.motion_coupling_scale
+		} else {
+			0.25 * (params.motion_coupling_scale - 1.0)
+		};
+		return ResolvedJointDynamicsResponse {
+			rest_response: pull,
+			shape_preservation: 0.0,
+			bounce_response: 0.0,
+			drag_force: (source.drag_force * params.drag_scale).clamp(0.0, 1.0),
+			gravity_power,
+			gravity_falloff: 0.0,
+			immobile: 0.0,
+			parent_motion_follow: parent_motion_follow.clamp(0.0, 1.0),
+		};
 	}
-	.max(0.0);
-	let source_pull = source_pull_sample
-		.or_else(|| legacy_rest_sample_from_stiffness.then_some(source_stiffness_sample).flatten())
-		.map(|pull| pull * params.source_rest_response_scale)
-		.unwrap_or(params.rest_response * position_scale.rest_response_scale)
-		.max(0.0);
-	let source_spring = dynamics_sample(group.chain.spring_samples, joint_index)
-		.map(|spring| spring.max(0.0) * params.source_bounce_response_scale * params.bounce_scale)
-		.unwrap_or(params.bounce_response * position_scale.bounce_response_scale)
-		.clamp(0.0, 1.0);
-	let shape_preservation = params.shape_preservation_override.unwrap_or(source_stiffness).max(0.0);
-	let rest_response = params.rest_response_override.unwrap_or(source_pull).max(0.0);
-	let drag_force = (group.parameters.drag_force * params.drag_scale).clamp(0.0, 1.0);
-	let gravity_power = dynamics_sample(group.chain.gravity_power_samples, joint_index)
-		.unwrap_or(group.parameters.gravity_power)
-		.max(0.0)
-		* params.gravity_scale;
-	let gravity_falloff = dynamics_sample(group.chain.gravity_falloff_samples, joint_index)
-		.unwrap_or(params.gravity_falloff)
-		.clamp(0.0, 1.0);
-	let immobile = dynamics_sample(group.chain.immobile_samples, joint_index)
-		.unwrap_or(params.immobile)
-		.clamp(0.0, 1.0);
-	let source_motion_coupling = match params.immobile_type {
-		UnaDynamicsImmobileType::AllMotion => 0.25 + immobile * 0.65,
-		UnaDynamicsImmobileType::World => 0.5,
-	};
-	let parent_motion_follow = params.motion_coupling_override.unwrap_or(source_motion_coupling).clamp(0.0, 1.0);
+	let immobile = sample(group.chain.immobile_samples, source.immobile).min(1.0);
+	// The coefficients are fractions per 1/60 s, as VRCPhysBone reads them.
 	ResolvedJointDynamicsResponse {
-		rest_response,
-		shape_preservation,
-		bounce_response: source_spring,
-		damping_half_life_ms: params
-			.damping_half_life_ms
-			.or_else(|| (group.parameters.integration_type == un_avatar_core::UnaDynamicsIntegrationType::VrcAdvanced).then_some(80.0)),
-		drag_force,
+		rest_response: pull.min(1.0),
+		shape_preservation: sample(group.chain.stiffness_samples, source.stiffness).min(1.0),
+		bounce_response: (sample(group.chain.spring_samples, source.spring).min(1.0) * params.bounce_scale).min(1.0),
+		drag_force: 0.0,
 		gravity_power,
-		gravity_falloff,
+		gravity_falloff: sample(group.chain.gravity_falloff_samples, source.gravity_falloff).min(1.0),
 		immobile,
-		parent_motion_follow,
+		parent_motion_follow: (immobile * params.motion_coupling_scale).clamp(0.0, 1.0),
 	}
 }
 
@@ -2415,10 +2236,9 @@ impl DynamicsSimulator {
 			let match_evaluation = match_override_evaluation(group, &match_text, &compiled_match_overrides);
 			matched_match_indices.extend(match_evaluation.matched_indices.iter().copied());
 		}
+		let parents = node_parents(scene);
 		let mut runtimes: Vec<Option<GroupRuntime>> = Vec::new();
 		let mut active_runtime_indices = Vec::new();
-		let mut active_verlet_runtime_indices = Vec::new();
-		let mut active_xpbd_runtime_indices = Vec::new();
 		let mut runtime_joint_by_child_node = vec![None; scene.nodes.len()];
 		for (dynamics_group_index, g) in groups.iter().copied() {
 			if !g.effective_enabled {
@@ -2445,7 +2265,15 @@ impl DynamicsSimulator {
 			);
 			let mut joints: Vec<JointRuntime> = Vec::with_capacity(chain.len() - 1);
 			let mut ok = true;
-			for i in 0..chain.len() - 1 {
+			// The end joint of a VRM 1.0 spring has no rotation of its own.
+			let joint_count = match g.parameters.integration_type {
+				UnaDynamicsIntegrationType::Vrm1Spring => chain.len() - 2,
+				// Neither has the last transform of a PhysBone.
+				_ if is_phys_bone(g) && chain.len() > 2 => chain.len() - 2,
+				_ => chain.len() - 1,
+			};
+			let is_vrm0 = g.parameters.integration_type == UnaDynamicsIntegrationType::Vrm0Spring;
+			for i in 0..joint_count {
 				let parent = chain[i];
 				let child = chain[i + 1];
 				if parent >= scene.nodes.len() || child >= scene.nodes.len() {
@@ -2497,6 +2325,11 @@ impl DynamicsSimulator {
 				} else {
 					trans.length().max(1e-4)
 				};
+				let (bone_axis, length) = if is_vrm0 && i + 2 >= chain.len() {
+					((rot.conjugate() * trans).try_normalize().unwrap_or(Vec3::Y), VRM0_END_BONE_LENGTH)
+				} else {
+					(bone_axis, length)
+				};
 				let hit_radius = g
 					.chain
 					.hit_radius_samples
@@ -2505,6 +2338,11 @@ impl DynamicsSimulator {
 					.filter(|value| value.is_finite())
 					.unwrap_or(g.parameters.hit_radius)
 					.max(0.0);
+				let anchor_radius = if g.source_kind == un_avatar_core::UnaDynamicsSourceKind::VrcPhysBone {
+					joints.last().map_or(hit_radius, |parent: &JointRuntime| parent.hit_radius)
+				} else {
+					hit_radius
+				};
 				let response = resolve_joint_response(g, params, i);
 				let mut sampled_limit = sampled_joint_limit(g, i);
 				if let Some(limit) = sampled_limit.as_mut() {
@@ -2530,7 +2368,11 @@ impl DynamicsSimulator {
 				} else {
 					world0[child].transform_point3(Vec3::ZERO) + world0[child].transform_vector3(bone_axis) * length
 				};
-				let motion_frame_node = g.parameters.center_node.filter(|&node| node < world0.len());
+				let motion_frame_node = g
+					.parameters
+					.center_node
+					.filter(|&node| node < world0.len())
+					.or_else(|| is_phys_bone(g).then(|| phys_bone_motion_frame(g, &parents, chain[0])));
 				let (motion_pos, motion_rotation) = motion_frame_from_world(&world0, motion_frame_node, solver_anchor_pos, target_rotation);
 				joints.push(JointRuntime {
 					parent_node: parent,
@@ -2540,16 +2382,16 @@ impl DynamicsSimulator {
 					rest_local_scale: scale,
 					bone_axis,
 					length,
-					chain_joint_count: chain.len().saturating_sub(1),
 					hit_radius,
+					anchor_radius,
 					rest_response: response.rest_response,
 					shape_preservation: response.shape_preservation,
 					bounce_response: response.bounce_response,
 					max_stretch_response,
 					max_squish_response,
 					stretch_motion_response,
-					damping_half_life_ms: response.damping_half_life_ms,
 					drag_force: response.drag_force,
+					swing_time_scale: params.swing_time_scale,
 					gravity_power: response.gravity_power,
 					gravity_falloff: response.gravity_falloff,
 					immobile: response.immobile,
@@ -2558,6 +2400,7 @@ impl DynamicsSimulator {
 					limit_rotation,
 					limit_max_angle_x,
 					limit_max_angle_z,
+					authored_limit: authored_limit(g, sampled_limit.as_ref(), i),
 					motion_frame_node,
 					translation_writeback_allowed,
 					translation_writeback_target,
@@ -2565,10 +2408,10 @@ impl DynamicsSimulator {
 					prev_tail: curr,
 					prev_velocity: Vec3::ZERO,
 					last_child_pos: solver_anchor_pos,
+					last_target_tail: None,
 					last_target_rotation: target_rotation,
 					last_motion_pos: motion_pos,
 					last_motion_rotation: motion_rotation,
-					rest_lambda: 0.0,
 				});
 			}
 			if !ok || joints.is_empty() {
@@ -2584,10 +2427,6 @@ impl DynamicsSimulator {
 					}
 				}
 				active_runtime_indices.push(runtime_index);
-				match params.solver {
-					DynamicsSolver::Verlet => active_verlet_runtime_indices.push(runtime_index),
-					DynamicsSolver::Xpbd => active_xpbd_runtime_indices.push(runtime_index),
-				}
 				runtimes.push(Some(GroupRuntime {
 					dynamics_group_index,
 					source_id: g.source_id.to_string(),
@@ -2634,8 +2473,6 @@ impl DynamicsSimulator {
 			Some(Self {
 				runtimes,
 				active_runtime_indices,
-				active_verlet_runtime_indices,
-				active_xpbd_runtime_indices,
 				surface_constraints,
 				surface_constraint_runtime_indices,
 				world_scratch: Vec::new(),
@@ -2656,6 +2493,42 @@ impl DynamicsSimulator {
 	/// ヒューマノイド等で親の局所姿勢を更新したあと、揺れボーンの回転だけ上書きする。
 	///
 	/// 実時間 `dt` を蓄積し、設定された fixed timestep 単位の固定サブステップで進める。
+	/// Continue the motion of `old` with this simulator's settings, so tuning does not freeze the parts.
+	/// Chains whose bones differ keep their own start state.
+	pub fn carry_motion_from(&mut self, old: &Self) {
+		self.accumulator = old.accumulator;
+		for (new, old) in self.runtimes.iter_mut().zip(&old.runtimes) {
+			let (Some(new), Some(old)) = (new, old) else { continue };
+			let same = new.dynamics_group_index == old.dynamics_group_index
+				&& new.joints.len() == old.joints.len()
+				&& new.joints.iter().zip(&old.joints).all(|(a, b)| a.child_node == b.child_node);
+			if !same {
+				continue;
+			}
+			for (new, old) in new.joints.iter_mut().zip(&old.joints) {
+				new.curr_tail = old.curr_tail;
+				new.prev_tail = old.prev_tail;
+				new.prev_velocity = old.prev_velocity;
+				new.last_child_pos = old.last_child_pos;
+				new.last_target_rotation = old.last_target_rotation;
+				new.last_target_tail = old.last_target_tail;
+				new.last_motion_pos = old.last_motion_pos;
+				new.last_motion_rotation = old.last_motion_rotation;
+			}
+		}
+	}
+
+	/// Push every simulated part, like a breeze. `acceleration` is in m/s², in world space.
+	pub fn push(&mut self, acceleration: [f32; 3], dt: f32) {
+		let offset = Vec3::from_array(acceleration) * dt.clamp(0.0, 0.1) * self.physics.fixed_dt();
+		if !offset.is_finite() {
+			return;
+		}
+		for joint in self.runtimes.iter_mut().flatten().flat_map(|runtime| &mut runtime.joints) {
+			joint.prev_tail -= offset;
+		}
+	}
+
 	pub fn step(&mut self, scene: &mut UnaSceneSnapshot, settings: &UnaDynamicsSettings, dt: f32) {
 		self.step_runtime_dynamics(scene, settings.runtime_dynamics(), dt);
 	}
@@ -2705,7 +2578,7 @@ impl DynamicsSimulator {
 				profile.collider_ms += t_collider.elapsed().as_secs_f32() * 1000.0;
 			}
 			let t_solve = profile.is_some().then(Instant::now);
-			for &runtime_index in &self.active_verlet_runtime_indices {
+			for &runtime_index in &self.active_runtime_indices {
 				let Some(dynamics_group_index) = self
 					.runtimes
 					.get(runtime_index)
@@ -2728,42 +2601,7 @@ impl DynamicsSimulator {
 					self.runtime_collider_indices.get(runtime_index).map(Vec::as_slice).unwrap_or(&[]),
 				);
 				for _ in 0..substeps {
-					step_group_solver::<false>(
-						scene,
-						g,
-						rt,
-						&mut self.world_scratch,
-						group_world_colliders,
-						sub_dt,
-						profile.as_deref_mut(),
-					);
-				}
-			}
-			for &runtime_index in &self.active_xpbd_runtime_indices {
-				let Some(dynamics_group_index) = self
-					.runtimes
-					.get(runtime_index)
-					.and_then(Option::as_ref)
-					.map(|runtime| runtime.dynamics_group_index)
-				else {
-					continue;
-				};
-				let (Some(g), Some(Some(rt))) = (dynamics.dynamics_group(dynamics_group_index), self.runtimes.get_mut(runtime_index))
-				else {
-					continue;
-				};
-				if !g.effective_enabled {
-					continue;
-				}
-				let group_world_colliders = WorldColliderSelection::new(
-					&self.world_colliders,
-					&self.bone_collider_paths,
-					self.all_bone_colliders_global,
-					self.runtime_collider_indices.get(runtime_index).map(Vec::as_slice).unwrap_or(&[]),
-				);
-				for _ in 0..substeps {
-					rt.reset_xpbd_lambdas();
-					step_group_solver::<true>(
+					step_group_solver(
 						scene,
 						g,
 						rt,
@@ -2861,6 +2699,11 @@ impl DynamicsSimulator {
 					};
 					let (limit_bend_x_deg, limit_bend_z_deg) =
 						limit_frame_bend_degrees(current_axis_world, rest_axis_world, joint.limit_rotation);
+					let limit_excess_deg = joint.authored_limit.as_ref().map_or(0.0, |(limit, rotation)| {
+						let frame = authored_limit_frame(joint.last_target_rotation, joint.bone_axis, *rotation);
+						let bound = constrain_tail_limit(current_axis_world, Vec3::ZERO, rest_axis_world, 1.0, Some(limit), Some(frame));
+						current_axis_world.angle_between(bound).to_degrees()
+					});
 					DynamicsTailSample {
 						source_id: runtime.source_id.clone(),
 						runtime_index,
@@ -2878,13 +2721,14 @@ impl DynamicsSimulator {
 						limit_max_angle_z_deg: joint.limit_max_angle_z,
 						limit_bend_x_deg,
 						limit_bend_z_deg,
+						limit_excess_deg,
 						prev_velocity: joint.prev_velocity.to_array(),
 						length: joint.length,
 						hit_radius: joint.hit_radius,
 						rest_response: joint.rest_response,
 						shape_preservation: joint.shape_preservation,
 						bounce_response: joint.bounce_response,
-						damping: joint_damping(joint, 1.0 / 60.0),
+						drag_force: joint.drag_force,
 						gravity_power: joint.gravity_power,
 						gravity_falloff: joint.gravity_falloff,
 						parent_motion_follow: joint.parent_motion_follow,
@@ -2952,8 +2796,6 @@ impl DynamicsSimulator {
 			joint_count: usize,
 			matched_override_group_count: usize,
 			group_override_group_count: usize,
-			xpbd_group_count: usize,
-			xpbd_compliance: f32,
 			pull: f32,
 			min_pull: f32,
 			max_pull: f32,
@@ -2980,8 +2822,6 @@ impl DynamicsSimulator {
 			immobile: f32,
 			min_immobile: f32,
 			max_immobile: f32,
-			damping_half_life_ms: f32,
-			damping_half_life_count: usize,
 			parent_motion_follow: f32,
 			min_parent_motion_follow: f32,
 			max_parent_motion_follow: f32,
@@ -3041,10 +2881,6 @@ impl DynamicsSimulator {
 				self.gravity_power += joint.gravity_power;
 				self.gravity_falloff += joint.gravity_falloff;
 				self.immobile += joint.immobile;
-				if let Some(half_life) = joint.damping_half_life_ms {
-					self.damping_half_life_ms += half_life;
-					self.damping_half_life_count += 1;
-				}
 				self.parent_motion_follow += joint.parent_motion_follow;
 				self.orientation_follow += orientation_follow;
 			}
@@ -3064,10 +2900,6 @@ impl DynamicsSimulator {
 			if runtime.group_override_applied {
 				accum.group_override_group_count += 1;
 			}
-			if matches!(runtime.params.solver, DynamicsSolver::Xpbd) {
-				accum.xpbd_group_count += 1;
-				accum.xpbd_compliance += runtime.params.xpbd_compliance;
-			}
 			for joint in &runtime.joints {
 				accum.push_joint(joint);
 			}
@@ -3086,7 +2918,6 @@ impl DynamicsSimulator {
 					visible_mesh_subtree_node_count: 0,
 					matched_override_group_count: accum.matched_override_group_count,
 					group_override_group_count: accum.group_override_group_count,
-					xpbd_group_count: accum.xpbd_group_count,
 					average_rest_response: accum.pull / denom,
 					min_rest_response: accum.min_pull,
 					max_rest_response: accum.max_pull,
@@ -3116,17 +2947,10 @@ impl DynamicsSimulator {
 					average_immobile: accum.immobile / denom,
 					min_immobile: accum.min_immobile,
 					max_immobile: accum.max_immobile,
-					average_damping_half_life_ms: (accum.damping_half_life_count > 0)
-						.then_some(accum.damping_half_life_ms / accum.damping_half_life_count as f32),
 					average_parent_motion_follow: accum.parent_motion_follow / denom,
 					min_parent_motion_follow: accum.min_parent_motion_follow,
 					max_parent_motion_follow: accum.max_parent_motion_follow,
 					average_orientation_follow: accum.orientation_follow / denom,
-					average_xpbd_compliance: if accum.xpbd_group_count > 0 {
-						accum.xpbd_compliance / accum.xpbd_group_count as f32
-					} else {
-						0.0
-					},
 				}
 			})
 			.collect()
@@ -3163,8 +2987,6 @@ impl DynamicsSimulator {
 				let mut immobile = 0.0;
 				let mut min_immobile = 0.0;
 				let mut max_immobile = 0.0;
-				let mut damping_half_life_ms = 0.0;
-				let mut damping_half_life_count = 0usize;
 				let mut parent_motion_follow = 0.0;
 				let mut min_parent_motion_follow = 0.0;
 				let mut max_parent_motion_follow = 0.0;
@@ -3219,10 +3041,6 @@ impl DynamicsSimulator {
 					gravity_power += joint.gravity_power;
 					gravity_falloff += joint.gravity_falloff;
 					immobile += joint.immobile;
-					if let Some(half_life) = joint.damping_half_life_ms {
-						damping_half_life_ms += half_life;
-						damping_half_life_count += 1;
-					}
 					parent_motion_follow += joint.parent_motion_follow;
 					orientation_follow += joint.shape_preservation * joint.parent_motion_follow;
 				}
@@ -3241,7 +3059,6 @@ impl DynamicsSimulator {
 					mesh_subtree_node_count: 0,
 					root_node: runtime.joints.first().map(|joint| joint.child_node),
 					tip_node: runtime.joints.last().map(|joint| joint.child_node),
-					solver: runtime.params.solver,
 					average_rest_response: pull / denom,
 					min_rest_response: min_pull,
 					max_rest_response: max_pull,
@@ -3271,17 +3088,10 @@ impl DynamicsSimulator {
 					average_immobile: immobile / denom,
 					min_immobile,
 					max_immobile,
-					average_damping_half_life_ms: (damping_half_life_count > 0)
-						.then_some(damping_half_life_ms / damping_half_life_count as f32),
 					average_parent_motion_follow: parent_motion_follow / denom,
 					min_parent_motion_follow,
 					max_parent_motion_follow,
 					average_orientation_follow: orientation_follow / denom,
-					xpbd_compliance: if matches!(runtime.params.solver, DynamicsSolver::Xpbd) {
-						runtime.params.xpbd_compliance
-					} else {
-						0.0
-					},
 				}
 			})
 			.collect()
@@ -3379,62 +3189,6 @@ fn gravity_with_falloff(gravity_dir: Vec3, gravity_power: f32, target_axis_world
 	gravity_dir * gravity_power * falloff
 }
 
-fn unphysics_response_gain(value: f32, dt: f32) -> f32 {
-	if !value.is_finite() || value <= 0.0 || !dt.is_finite() || dt <= 0.0 {
-		return 0.0;
-	}
-	// UNPhysics response values are normalized authored intent, not a raw per-frame
-	// snap factor. Shape the low/mid range so profile sliders can make hair, cloth,
-	// and long ears visibly soft without requiring values extremely close to zero,
-	// while still allowing high values to recover quickly.
-	let shaped = value.clamp(0.0, 1.0).powf(1.65);
-	let response_hz = 1.0 + shaped * 23.0;
-	(1.0 - (-response_hz * dt).exp()).clamp(0.0, 1.0)
-}
-
-fn unphysics_displacement_response_gain(
-	value: f32,
-	dt: f32,
-	displacement: f32,
-	rest_length: f32,
-	parent_motion_follow: f32,
-	chain_joint_count: usize,
-) -> f32 {
-	let base = unphysics_response_gain(value, dt);
-	let boost = unphysics_displacement_boost(displacement, rest_length, value, parent_motion_follow, chain_joint_count);
-	if base <= 0.0 || boost <= 0.0 {
-		return base;
-	}
-	let boosted_value = (value.clamp(0.0, 1.0) + (1.0 - value.clamp(0.0, 1.0)) * 0.85 * boost).clamp(0.0, 1.0);
-	base.max(unphysics_response_gain(boosted_value, dt))
-}
-
-fn unphysics_displacement_boost(
-	displacement: f32,
-	rest_length: f32,
-	rest_response: f32,
-	parent_motion_follow: f32,
-	chain_joint_count: usize,
-) -> f32 {
-	if !displacement.is_finite()
-		|| !rest_length.is_finite()
-		|| rest_length <= 1e-6
-		|| !rest_response.is_finite()
-		|| !parent_motion_follow.is_finite()
-	{
-		return 0.0;
-	}
-	let displacement_ratio = (displacement / rest_length).max(0.0);
-	let displacement_boost = ((displacement_ratio - 0.35) / 1.25).clamp(0.0, 1.0);
-	let soft_response_boost = ((0.22 - rest_response.clamp(0.0, 1.0)) / 0.22).clamp(0.0, 1.0);
-	let loose_motion_boost = ((0.40 - parent_motion_follow.clamp(0.0, 1.0)) / 0.40).clamp(0.0, 1.0);
-	let local_large_deflection_boost = displacement_boost * soft_response_boost * loose_motion_boost;
-	let long_chain_factor = ((chain_joint_count.saturating_sub(4) as f32) / 7.0).clamp(0.0, 1.0);
-	let distributed_deflection_boost = ((displacement_ratio - 0.10) / 0.65).clamp(0.0, 1.0);
-	let long_chain_boost = long_chain_factor * distributed_deflection_boost * soft_response_boost * loose_motion_boost * 0.82;
-	local_large_deflection_boost.max(long_chain_boost)
-}
-
 fn unphysics_gravity_rest_target(
 	child_pos: Vec3,
 	target_axis_world: Vec3,
@@ -3523,7 +3277,16 @@ fn apply_parent_motion_to_joint(joint: &mut JointRuntime, child_pos: Vec3, targe
 		);
 		joint.curr_tail = joint.curr_tail.lerp(followed_curr, follow_parent_motion);
 		joint.prev_tail = joint.prev_tail.lerp(followed_prev, follow_parent_motion);
-		joint.rest_lambda = 0.0;
+		joint.last_target_tail = joint.last_target_tail.map(|last| {
+			let followed = transform_tail_between_child_frames(
+				last,
+				joint.last_motion_pos,
+				joint.last_motion_rotation,
+				motion_pos,
+				motion_rotation,
+			);
+			last.lerp(followed, follow_parent_motion)
+		});
 	}
 	joint.last_child_pos = child_pos;
 	joint.last_target_rotation = target_rotation;
@@ -3531,29 +3294,106 @@ fn apply_parent_motion_to_joint(joint: &mut JointRuntime, child_pos: Vec3, targe
 	joint.last_motion_rotation = motion_rotation;
 }
 
-fn joint_damping(joint: &JointRuntime, dt: f32) -> f32 {
-	let time_damping = match joint.damping_half_life_ms {
-		Some(half_life_ms) if half_life_ms > 0.0 => 1.0 - (-std::f32::consts::LN_2 * dt / (half_life_ms / 1000.0)).exp(),
-		_ => 0.0,
+/// Stretch or shorten the time a swing takes to die down. Retention is per step, so time is an exponent.
+fn swing_retention(retention: f32, swing_time_scale: f32) -> f32 {
+	if swing_time_scale == 1.0 {
+		return retention;
 	}
-	.clamp(0.0, 1.0);
-	combine_independent_damping(joint.drag_force, time_damping)
+	retention.clamp(0.0, 1.0).powf(swing_time_scale.max(0.05).recip()).min(0.995)
 }
 
-fn combine_independent_damping(authored_drag: f32, time_damping: f32) -> f32 {
-	let authored_drag = authored_drag.clamp(0.0, 1.0);
-	let time_damping = time_damping.clamp(0.0, 1.0);
-	1.0 - (1.0 - authored_drag) * (1.0 - time_damping)
+/// Tail length UniVRM gives a bone without children, in metres.
+const VRM0_END_BONE_LENGTH: f32 = 0.07;
+
+/// SpringBone as the VRM reference code moves it. That code runs once per displayed frame, so the
+/// result here is the one it gives at 60 frames per second, whatever the length of our step.
+fn vrm_spring_tail(joint: &JointRuntime, rest_axis: Vec3, gravity_dir: Vec3, dt: f32) -> Vec3 {
+	const FRAME: f32 = 1.0 / 60.0;
+	let steps = dt / FRAME;
+	let keep = swing_retention(1.0 - joint.drag_force, joint.swing_time_scale);
+	let keep_step = keep.powf(steps);
+	let push_steps = if keep > 0.999 {
+		steps * steps
+	} else {
+		steps * (1.0 - keep_step) / (1.0 - keep)
+	};
+	let push = rest_axis * joint.rest_response + gravity_dir * joint.gravity_power;
+	joint.curr_tail + (joint.curr_tail - joint.prev_tail) * keep_step + push * FRAME * push_steps
 }
 
-fn unphysics_inertia_retention(damping: f32, bounce_response: f32) -> f32 {
-	let damping = damping.clamp(0.0, 1.0);
-	let retained = 1.0 - damping;
-	let bounce_response = bounce_response.clamp(0.0, 1.0);
-	(retained + damping * bounce_response * 0.6).min(0.995)
+/// 目標からのずれ `e` と 1/60 秒の移動 `v` が、1/60 秒ごとに `e' = (1 - q) e + g v + a`、`v' = -q e + g v + b` と
+/// 進む時の、`steps` 回分の係数。`[e, v]` に掛ける行列と、毎回加わる `[a, b]` に掛ける行列を行ごとに返す。
+/// 1 回分の行列を `steps` 乗するので、刻みを変えても同じ動きになる。
+fn phys_bone_transition(q: f32, g: f32, steps: f32) -> ([f32; 4], [f32; 4]) {
+	if (steps - 1.0).abs() < 1e-4 {
+		return ([1.0 - q, g, -q, g], [1.0, 0.0, 0.0, 1.0]);
+	}
+	// q = 1 の行列は分数乗を、q = 0 の行列は和の式を持たない。
+	let q = q.clamp(1e-4, 0.99);
+	let half_trace = (1.0 - q + g) * 0.5;
+	let discriminant = half_trace * half_trace - g;
+	// A^n = identity * I + linear * A
+	let (identity, linear) = if discriminant > 1e-6 {
+		let root = discriminant.sqrt();
+		let (large, small) = (half_trace + root, (half_trace - root).max(0.0));
+		let linear = (large.powf(steps) - small.powf(steps)) / (large - small);
+		(large.powf(steps) - linear * large, linear)
+	} else if discriminant < -1e-6 {
+		let radius = g.sqrt();
+		let angle = (-discriminant).sqrt().atan2(half_trace);
+		let linear = radius.powf(steps - 1.0) * (steps * angle).sin() / angle.sin();
+		(radius.powf(steps) * (steps * angle).cos() - linear * half_trace, linear)
+	} else {
+		let linear = steps * half_trace.powf(steps - 1.0);
+		(half_trace.powf(steps) - linear * half_trace, linear)
+	};
+	let [ee, ev, ve, vv] = [
+		identity + linear * (1.0 - q),
+		linear * g,
+		-linear * q,
+		identity + linear * g,
+	];
+	// I + A + … + A^(n-1) = (A^n - I) (A - I)^-1
+	let sum = |x: f32, y: f32| [x * (g - 1.0) / q + y, -x * g / q - y];
+	let ([e0, e1], [v0, v1]) = (sum(ee - 1.0, ev), sum(ve, vv - 1.0));
+	([ee, ev, ve, vv], [e0, e1, v0, v1])
 }
 
-fn step_group_solver<const XPBD: bool>(
+/// PhysBone の 1 刻み。先の新しい位置と、次へ残す 1 刻み分の移動を返す。Unity で動かした記録と 0.1 mm 以内で合う。
+///
+/// Advanced は、勢いの後で戻りを当てる。Simplified は、戻りを速さとして Spring の割合だけ前の速さと混ぜるので、
+/// 一定の速さで動く間の遅れは Spring によらない。
+fn phys_bone_tail(joint: &JointRuntime, simplified: bool, target: Vec3, previous_orientation: Vec3, dt: f32) -> (Vec3, Vec3) {
+	/// Simplified の Spring 1 で残る勢い。
+	const SIMPLIFIED_MOMENTUM: f32 = 0.99;
+	const FRAME: f32 = 1.0 / 60.0;
+	let steps = dt / FRAME;
+	let spring = joint.bounce_response.clamp(0.0, 1.0) * if simplified { SIMPLIFIED_MOMENTUM } else { 1.0 };
+	let momentum = swing_retention(spring, joint.swing_time_scale);
+	let pull = joint.rest_response.clamp(0.0, 1.0);
+	let stiffness = joint.shape_preservation.clamp(0.0, 1.0);
+	let (pull, momentum) = if simplified {
+		(pull * (1.0 - momentum), momentum)
+	} else {
+		(pull, momentum * (1.0 - pull))
+	};
+	let (pull, momentum) = (pull * (1.0 - stiffness), momentum * (1.0 - stiffness));
+	let ([ee, ev, ve, vv], [ea, eb, va, vb]) = phys_bone_transition(pull, momentum, steps);
+	// 前の刻みの目標から測ったずれと、1/60 秒ごとに目標と付け根が動く分。
+	let last_target = joint.last_target_tail.unwrap_or(target);
+	let error = joint.curr_tail - last_target;
+	let velocity = (joint.curr_tail - joint.prev_tail) / steps;
+	let target_step = (target - last_target) / steps;
+	let anchor_step = (previous_orientation - joint.curr_tail) / steps * stiffness;
+	let a = target_step * (pull - 1.0) + anchor_step;
+	let b = target_step * pull + anchor_step;
+	(
+		target + error * ee + velocity * ev + a * ea + b * eb,
+		(error * ve + velocity * vv + a * va + b * vb) * steps,
+	)
+}
+
+fn step_group_solver(
 	scene: &mut UnaSceneSnapshot,
 	group: UnaDynamicsGroup<'_>,
 	rt: &mut GroupRuntime,
@@ -3600,11 +3440,16 @@ fn step_group_solver<const XPBD: bool>(
 			continue;
 		}
 		let limit_axis_world = target_axis_world;
-		let drag = joint_damping(joint, dt);
 		let mut sampled_limit = sampled_joint_limit(group, joint_index);
+		let mut local_limit_frame = None;
 		if let Some(limit) = sampled_limit.as_mut() {
 			apply_dynamics_limit_overrides(limit, &rt.params);
-			apply_dynamics_limit_category_adjustments(limit, &rt.category);
+			if let Some((authored_limit, rotation)) = &joint.authored_limit {
+				limit.clone_from(authored_limit);
+				local_limit_frame = Some(authored_limit_frame(target_rotation, joint.bone_axis, *rotation));
+			} else {
+				apply_dynamics_limit_category_adjustments(limit, &rt.category);
+			}
 		}
 		let effective_limit = sampled_limit.as_ref().or(group.limit);
 		let (min_tail_length, max_tail_length) = tail_length_range(joint.length, effective_limit);
@@ -3619,88 +3464,69 @@ fn step_group_solver<const XPBD: bool>(
 			joint.gravity_falloff,
 		);
 		let target_length = tail_distance_or(target_tail, solver_anchor_pos, joint.length);
-		let target_tail = constrain_tail_limit(target_tail, solver_anchor_pos, limit_axis_world, target_length, effective_limit);
-		let rest_offset = target_tail - joint.curr_tail;
-		let rest_offset_len = rest_offset.length();
-		let displacement_boost = unphysics_displacement_boost(
-			rest_offset_len,
-			joint.length,
-			joint.rest_response,
-			joint.parent_motion_follow,
-			joint.chain_joint_count,
+		let target_tail = constrain_tail_limit(
+			target_tail,
+			solver_anchor_pos,
+			limit_axis_world,
+			target_length,
+			effective_limit,
+			local_limit_frame,
 		);
-		let inertia_retention = unphysics_inertia_retention(drag, joint.bounce_response) * (1.0 - 0.16 * displacement_boost);
-		let inertia = (joint.curr_tail - joint.prev_tail) * inertia_retention;
-		let rest_response = rest_offset
-			* unphysics_displacement_response_gain(
-				joint.rest_response,
-				dt,
-				rest_offset_len,
-				joint.length,
-				joint.parent_motion_follow,
-				joint.chain_joint_count,
-			);
+		let phys_bone = is_phys_bone(group);
+		let simplified = group.parameters.integration_type == UnaDynamicsIntegrationType::VrcSimplified;
 		let previous_orientation_tail = solver_anchor_pos + previous_orientation_vector.normalize_or_zero() * joint.length;
-		let shape_response = joint.shape_preservation;
-		let orientation_response = (previous_orientation_tail - joint.curr_tail) * unphysics_response_gain(shape_response, dt);
-		let velocity = inertia + rest_response + orientation_response;
-		joint.prev_velocity = velocity;
-		let unconstrained_tail = joint.curr_tail + velocity;
-		let mut next_tail = unconstrained_tail;
-		let mut collision_projected = false;
-
-		if XPBD {
-			for _ in 0..rt.params.constraint_iterations {
-				next_tail = solve_xpbd_rest_constraint(next_tail, target_tail, rt.params.xpbd_compliance, dt, &mut joint.rest_lambda);
-				next_tail = constrain_tail_length_range(next_tail, solver_anchor_pos, target_axis_world, min_tail_length, max_tail_length);
-				let constrained_length = tail_distance_or(next_tail, solver_anchor_pos, joint.length);
-				next_tail = constrain_tail_limit(next_tail, solver_anchor_pos, limit_axis_world, constrained_length, effective_limit);
-				let constrained_length = tail_distance_or(next_tail, solver_anchor_pos, joint.length);
-				let t_collision = profile.is_some().then(Instant::now);
-				let before_collision = next_tail;
-				next_tail = constrain_tail_colliders(
-					next_tail,
-					solver_anchor_pos,
-					target_axis_world,
-					constrained_length,
-					bone_colliders,
-					joint.hit_radius,
-				);
-				let projected = (next_tail - before_collision).length_squared() > 1e-12;
-				collision_projected |= projected;
-				if let (Some(profile), Some(t_collision)) = (profile.as_deref_mut(), t_collision) {
-					if projected {
-						let collider_path = bone_colliders.projected_tail_path(solver_anchor_pos, before_collision, joint.hit_radius);
-						profile.record_collision_projection(group.source_id, collider_path);
-					}
-					profile.solve_collision_ms += t_collision.elapsed().as_secs_f32() * 1000.0;
-				}
-			}
+		let mut phys_bone_travel = Vec3::ZERO;
+		let unconstrained_tail = if phys_bone {
+			let (next, travel) = phys_bone_tail(joint, simplified, target_tail, previous_orientation_tail, dt);
+			phys_bone_travel = travel;
+			joint.last_target_tail = Some(target_tail);
+			next
 		} else {
-			joint.rest_lambda = 0.0;
-			next_tail = constrain_tail_length_range(next_tail, solver_anchor_pos, target_axis_world, min_tail_length, max_tail_length);
-			let constrained_length = tail_distance_or(next_tail, solver_anchor_pos, joint.length);
-			next_tail = constrain_tail_limit(next_tail, solver_anchor_pos, limit_axis_world, constrained_length, effective_limit);
-			let constrained_length = tail_distance_or(next_tail, solver_anchor_pos, joint.length);
-			let t_collision = profile.is_some().then(Instant::now);
-			let before_collision = next_tail;
-			next_tail = constrain_tail_colliders(
+			vrm_spring_tail(joint, target_axis_world, gravity_dir, dt)
+		};
+		joint.prev_velocity = unconstrained_tail - joint.curr_tail;
+		let mut next_tail = unconstrained_tail;
+
+		next_tail = constrain_tail_length_range(next_tail, solver_anchor_pos, target_axis_world, min_tail_length, max_tail_length);
+		let constrained_length = tail_distance_or(next_tail, solver_anchor_pos, joint.length);
+		next_tail = constrain_tail_limit(
+			next_tail,
+			solver_anchor_pos,
+			limit_axis_world,
+			constrained_length,
+			effective_limit,
+			local_limit_frame,
+		);
+		let constrained_length = tail_distance_or(next_tail, solver_anchor_pos, joint.length);
+		let t_collision = profile.is_some().then(Instant::now);
+		let before_collision = next_tail;
+		next_tail = constrain_tail_colliders(
+			next_tail,
+			solver_anchor_pos,
+			target_axis_world,
+			constrained_length,
+			bone_colliders,
+			[joint.anchor_radius, joint.hit_radius],
+		);
+		// 押し出された後も、曲がってよい角度は超えない（VRC PhysBone、VRMC_springBone_limit と同じ）。
+		if (next_tail - before_collision).length_squared() > 1e-12 {
+			next_tail = constrain_tail_limit(
 				next_tail,
 				solver_anchor_pos,
-				target_axis_world,
+				limit_axis_world,
 				constrained_length,
-				bone_colliders,
-				joint.hit_radius,
+				effective_limit,
+				local_limit_frame,
 			);
-			let projected = (next_tail - before_collision).length_squared() > 1e-12;
-			collision_projected |= projected;
-			if let (Some(profile), Some(t_collision)) = (profile.as_deref_mut(), t_collision) {
-				if projected {
-					let collider_path = bone_colliders.projected_tail_path(solver_anchor_pos, before_collision, joint.hit_radius);
-					profile.record_collision_projection(group.source_id, collider_path);
-				}
-				profile.solve_collision_ms += t_collision.elapsed().as_secs_f32() * 1000.0;
+		}
+		let projected = (next_tail - before_collision).length_squared() > 1e-12;
+		if let (Some(profile), Some(t_collision)) = (profile.as_deref_mut(), t_collision) {
+			if projected {
+				let collider_path =
+					bone_colliders.projected_tail_path(solver_anchor_pos, before_collision, [joint.anchor_radius, joint.hit_radius]);
+				profile.record_collision_projection(group.source_id, collider_path);
 			}
+			profile.solve_collision_ms += t_collision.elapsed().as_secs_f32() * 1000.0;
 		}
 
 		// 回転補正: rest pose の axis (target_axis_world) を実際の axis (next_tail - child_pos) に向ける。
@@ -3740,12 +3566,12 @@ fn step_group_solver<const XPBD: bool>(
 			profile.solve_propagate_ms += t_propagate.elapsed().as_secs_f32() * 1000.0;
 		}
 
-		// Constraint projection is positional correction, not kinetic energy for the next frame.
-		let constraint_correction = next_tail - unconstrained_tail;
-		let projected_prev_tail = if collision_projected {
-			next_tail
+		// A PhysBone keeps its speed through a contact. Advanced keeps the speed the constraints left,
+		// Simplified the speed before them.
+		let projected_prev_tail = if phys_bone {
+			(if simplified { next_tail } else { unconstrained_tail }) - phys_bone_travel
 		} else {
-			joint.curr_tail + constraint_correction
+			joint.curr_tail
 		};
 		joint.prev_tail = if projected_prev_tail.is_finite() {
 			projected_prev_tail
@@ -3888,7 +3714,7 @@ fn post_surface_collider_tail(joint: &JointRuntime, world_scratch: &[Mat4], bone
 		target_axis_world,
 		length,
 		bone_colliders,
-		joint.hit_radius,
+		[joint.anchor_radius, joint.hit_radius],
 	))
 }
 
@@ -4044,20 +3870,34 @@ fn constrain_tail_length_range(next_tail: Vec3, child_pos: Vec3, fallback_axis: 
 }
 
 fn sampled_joint_limit(group: UnaDynamicsGroup<'_>, joint_index: usize) -> Option<UnaDynamicsLimit> {
-	let mut limit = group.limit?.clone();
+	let source = group.limit?;
+	let mut limit = UnaDynamicsLimit {
+		limit_type: source.limit_type.clone(),
+		limit_rotation: source
+			.limit_rotation_samples
+			.get(joint_index)
+			.copied()
+			.unwrap_or(source.limit_rotation),
+		max_angle_x: source.max_angle_x,
+		max_angle_z: source.max_angle_z,
+		max_stretch: source.max_stretch,
+		max_squish: source.max_squish,
+		stretch_motion: source.stretch_motion,
+		..Default::default()
+	};
 	if let Some(max_angle_x) = dynamics_sample(group.chain.max_angle_x_samples, joint_index) {
 		limit.max_angle_x = max_angle_x.max(0.0);
 	}
 	if let Some(max_angle_z) = dynamics_sample(group.chain.max_angle_z_samples, joint_index) {
 		limit.max_angle_z = max_angle_z.max(0.0);
 	}
-	if let Some(max_stretch) = dynamics_sample(&limit.max_stretch_samples, joint_index) {
+	if let Some(max_stretch) = dynamics_sample(&source.max_stretch_samples, joint_index) {
 		limit.max_stretch = max_stretch.max(0.0);
 	}
-	if let Some(max_squish) = dynamics_sample(&limit.max_squish_samples, joint_index) {
+	if let Some(max_squish) = dynamics_sample(&source.max_squish_samples, joint_index) {
 		limit.max_squish = max_squish.max(0.0);
 	}
-	if let Some(stretch_motion) = dynamics_sample(&limit.stretch_motion_samples, joint_index) {
+	if let Some(stretch_motion) = dynamics_sample(&source.stretch_motion_samples, joint_index) {
 		limit.stretch_motion = Some(stretch_motion.clamp(0.0, 1.0));
 	}
 	Some(limit)
@@ -4072,10 +3912,6 @@ fn apply_dynamics_limit_overrides(limit: &mut UnaDynamicsLimit, params: &Resolve
 	for value in &mut limit.max_squish_samples {
 		*value = (*value * params.stretch_range_scale).max(0.0);
 	}
-	if let Some(stretch_motion) = params.stretch_motion_override {
-		limit.stretch_motion = Some(stretch_motion.clamp(0.0, 1.0));
-		limit.stretch_motion_samples.clear();
-	}
 }
 
 fn apply_dynamics_limit_category_adjustments(limit: &mut UnaDynamicsLimit, category: &str) {
@@ -4086,7 +3922,14 @@ fn apply_dynamics_limit_category_adjustments(limit: &mut UnaDynamicsLimit, categ
 	}
 }
 
-fn constrain_tail_limit(next_tail: Vec3, child_pos: Vec3, fallback_axis: Vec3, length: f32, limit: Option<&UnaDynamicsLimit>) -> Vec3 {
+fn constrain_tail_limit(
+	next_tail: Vec3,
+	child_pos: Vec3,
+	fallback_axis: Vec3,
+	length: f32,
+	limit: Option<&UnaDynamicsLimit>,
+	local_limit_frame: Option<Quat>,
+) -> Vec3 {
 	let Some(limit) = limit else {
 		return next_tail;
 	};
@@ -4095,10 +3938,19 @@ fn constrain_tail_limit(next_tail: Vec3, child_pos: Vec3, fallback_axis: Vec3, l
 	if rest_axis.length_squared() < 1e-12 || dir.length_squared() < 1e-12 {
 		return child_pos + fallback_axis * length;
 	}
+	if let Some(frame) = local_limit_frame
+		&& limit.limit_type.starts_with("authored_")
+	{
+		return child_pos + constrain_authored_axis(dir, rest_axis, frame, limit).normalize_or_zero() * length;
+	}
 	if (dir - rest_axis).length_squared() <= 1e-10 {
 		return child_pos + rest_axis * length;
 	}
-	let constrained_dir = constrain_axis_by_limit_type(dir, rest_axis, limit);
+	let constrained_dir = if let Some(frame) = local_limit_frame {
+		frame * constrain_axis_by_limit_type(frame.conjugate() * dir, Vec3::Y, limit)
+	} else {
+		constrain_axis_by_limit_type(dir, rest_axis, limit)
+	};
 	child_pos + constrained_dir.normalize_or_zero() * length
 }
 
@@ -4135,6 +3987,59 @@ fn constrain_axis_by_limit_type(axis: Vec3, rest_axis: Vec3, limit: &UnaDynamics
 		return constrain_axis_angle(axis, limit_axis_y, limit_axis_x, limit.max_angle_x);
 	}
 	axis
+}
+
+/// PhysBone に掛ける角度制限と、その回転。
+fn authored_limit(
+	group: UnaDynamicsGroup<'_>,
+	sampled: Option<&UnaDynamicsLimit>,
+	joint_index: usize,
+) -> Option<(UnaDynamicsLimit, [f32; 3])> {
+	let rotation = *group.limit?.limit_rotation_samples.get(joint_index)?;
+	let mut limit = sampled?.clone();
+	let kind = limit.limit_type.to_ascii_lowercase();
+	if !matches!(kind.as_str(), "hinge" | "polar" | "angle") {
+		return None;
+	}
+	limit.limit_type = format!("authored_{kind}");
+	Some((limit, rotation))
+}
+
+/// PhysBone の制限の座標系。親のひねりに付いて回る。Y が範囲の中心、X と Z が曲げの軸。
+fn authored_limit_frame(target_rotation: Quat, bone_axis: Vec3, rotation: [f32; 3]) -> Quat {
+	let [x, y, z] = rotation.map(f32::to_radians);
+	(target_rotation * Quat::from_rotation_arc(Vec3::Y, bone_axis) * Quat::from_euler(glam::EulerRot::XYZ, x, y, z)).normalize()
+}
+
+/// PhysBone の角度制限 (`authored_hinge` / `authored_polar` / `authored_angle`)。
+///
+/// 置いた姿勢 `rest` が範囲の外なら、Unity と同じく範囲の端まで動かす。
+fn constrain_authored_axis(axis: Vec3, rest: Vec3, frame: Quat, limit: &UnaDynamicsLimit) -> Vec3 {
+	let center = frame * Vec3::Y;
+	let max_x = limit.max_angle_x.clamp(0.0, 179.0).to_radians();
+	match limit.limit_type.as_str() {
+		"authored_hinge" => {
+			let hinge = limit_hinge_axis(frame * Vec3::X, frame * Vec3::Z, rest);
+			let side = hinge.cross(rest);
+			let angle = |v: Vec3| v.dot(side).atan2(v.dot(rest));
+			let middle = angle(center);
+			Quat::from_axis_angle(hinge, angle(axis).clamp(middle - max_x, middle + max_x)) * rest
+		}
+		"authored_polar" => {
+			// X 軸まわりの曲げは Z へ、Z 軸まわりの曲げは X へ動かす。
+			const EDGE: f32 = 1.55;
+			let max_z = limit.max_angle_z.clamp(0.0, 179.0).to_radians();
+			let v = frame.conjugate() * axis;
+			let bends = [v.x.atan2(v.y), v.z.atan2(v.y)];
+			let bound = [bends[0].clamp(-max_z, max_z), bends[1].clamp(-max_x, max_x)];
+			if bound == bends {
+				return axis;
+			}
+			let [x, z] = bound.map(|v| v.clamp(-EDGE, EDGE).tan());
+			frame * Vec3::new(x, 1.0, z).normalize()
+		}
+		_ => constrain_axis_angle(axis, center, frame * Vec3::X, limit.max_angle_x),
+	}
 }
 
 fn limit_frame_bend_degrees(axis: Vec3, rest_axis: Vec3, limit_rotation: [f32; 3]) -> (f32, f32) {
@@ -4227,7 +4132,7 @@ fn constrain_tail_colliders(
 	fallback_axis: Vec3,
 	length: f32,
 	bone_colliders: WorldColliderSelection<'_>,
-	hit_radius: f32,
+	hit_radius: [f32; 2],
 ) -> Vec3 {
 	if bone_colliders.is_empty() {
 		return next_tail;
@@ -4285,23 +4190,6 @@ fn select_group_world_colliders<'a>(
 		}
 		(scratch.as_slice(), &[])
 	}
-}
-
-fn solve_xpbd_rest_constraint(curr_tail: Vec3, target_tail: Vec3, compliance: f32, dt: f32, lambda: &mut f32) -> Vec3 {
-	if dt <= 0.0 {
-		*lambda = 0.0;
-		return curr_tail;
-	}
-	let to_curr = curr_tail - target_tail;
-	let distance = to_curr.length();
-	if distance < 1e-6 {
-		return curr_tail;
-	}
-	let gradient = to_curr / distance;
-	let alpha = compliance.max(0.0) / (dt * dt);
-	let delta_lambda = (-distance - alpha * *lambda) / (1.0 + alpha);
-	*lambda += delta_lambda;
-	curr_tail + gradient * delta_lambda
 }
 
 #[cfg(test)]
@@ -4831,7 +4719,7 @@ mod tests {
 		let path = WorldColliderSelection::new(&colliders, &paths, true, &[]).projected_tail_path(
 			Vec3::new(0.5, 0.0, 0.0),
 			Vec3::new(0.9, 0.0, 0.0),
-			0.0,
+			[0.0; 2],
 		);
 
 		assert_eq!(path, Some("right_col"));
@@ -4886,27 +4774,13 @@ mod tests {
 			invalid_match_regexes: Vec::new(),
 			joints: Vec::new(),
 			params: ResolvedDynamicsPhysicsParams {
-				solver: DynamicsSolver::Verlet,
-				damping_half_life_ms: None,
-				rest_response_override: None,
-				shape_preservation_override: None,
 				bounce_scale: 1.0,
-				source_shape_preservation_scale: 1.0,
-				source_rest_response_scale: 1.0,
-				source_bounce_response_scale: 1.0,
-				shape_preservation: 0.0,
-				rest_response: 0.0,
-				bounce_response: 0.0,
-				xpbd_compliance: 0.0,
 				stretch_range_scale: 1.0,
-				stretch_motion_override: None,
 				gravity_scale: 1.0,
-				gravity_falloff: 0.0,
-				immobile: 0.0,
-				immobile_type: UnaDynamicsImmobileType::default(),
-				motion_coupling_override: None,
 				drag_scale: 1.0,
-				constraint_iterations: 1,
+				swing_time_scale: 1.0,
+				rest_response_scale: 1.0,
+				motion_coupling_scale: 1.0,
 			},
 		})];
 		sim.active_runtime_indices = vec![0];
@@ -4937,7 +4811,7 @@ mod tests {
 			Vec3::X,
 			2.0,
 			WorldColliderSelection::new(&colliders, &[], true, &[]),
-			0.0,
+			[0.0; 2],
 		);
 		assert_eq!(pushed, next_tail);
 	}
@@ -4958,7 +4832,7 @@ mod tests {
 			Vec3::X,
 			2.0,
 			WorldColliderSelection::new(&colliders, &[], true, &[]),
-			0.0,
+			[0.0; 2],
 		);
 		assert_ne!(pushed, next_tail);
 		assert!((pushed - child_pos).length() - 2.0 < 1e-5, "pushed={pushed:?}");
@@ -5307,6 +5181,7 @@ mod tests {
 						stretch_motion: None,
 						max_stretch_samples: Vec::new(),
 						max_squish_samples: Vec::new(),
+						limit_rotation_samples: Vec::new(),
 						stretch_motion_samples: Vec::new(),
 					}),
 					interaction: None,
@@ -5404,140 +5279,6 @@ mod tests {
 		assert_eq!(full_gravity, Vec3::Y * 2.0);
 		assert_eq!(fallen_off, Vec3::ZERO);
 		assert_eq!(perpendicular, Vec3::Y * 2.0);
-	}
-
-	#[test]
-	fn unphysics_response_gain_is_shaped_and_frame_rate_independent() {
-		let low = unphysics_response_gain(0.10, 1.0 / 60.0);
-		let mid = unphysics_response_gain(0.30, 1.0 / 60.0);
-		let high = unphysics_response_gain(0.80, 1.0 / 60.0);
-		assert!(low > 0.0 && low < mid && mid < high);
-		assert!(
-			mid < 0.30,
-			"UNPhysics response should not treat normalized mid-range values as direct per-frame snap: mid={mid}"
-		);
-		let full_step = unphysics_response_gain(0.30, 1.0 / 60.0);
-		let half_step = unphysics_response_gain(0.30, 1.0 / 120.0);
-		let combined_half_steps = 1.0 - (1.0 - half_step) * (1.0 - half_step);
-		assert!((combined_half_steps - full_step).abs() < 1e-5);
-		assert!(unphysics_response_gain(2.0, 1.0 / 60.0) < 1.0);
-	}
-
-	#[test]
-	fn unphysics_rest_response_is_not_treated_as_hz_rate() {
-		let start = Vec3::new(1.0, 0.0, 0.0);
-		let target = Vec3::ZERO;
-		let rest_response = 0.183;
-		let correct_step = start + (target - start) * unphysics_response_gain(rest_response, 1.0 / 60.0);
-		let hz_like_step = start + (target - start) * (rest_response / 60.0);
-		assert!(
-			correct_step.distance(target) < hz_like_step.distance(target),
-			"UNPhysics normalized rest_response should not be damped as a Hz-like authored rate: correct={correct_step:?} hz_like={hz_like_step:?}"
-		);
-	}
-
-	#[test]
-	fn unphysics_displacement_response_boosts_large_deflection_only() {
-		let base = unphysics_response_gain(0.08, 1.0 / 60.0);
-		let small = unphysics_displacement_response_gain(0.08, 1.0 / 60.0, 0.1, 1.0, 0.20, 2);
-		let large = unphysics_displacement_response_gain(0.08, 1.0 / 60.0, 2.0, 1.0, 0.20, 2);
-		assert_eq!(unphysics_displacement_boost(0.1, 1.0, 0.08, 0.20, 2), 0.0);
-		assert!(unphysics_displacement_boost(2.0, 1.0, 0.08, 0.20, 2) > 0.0);
-		assert_eq!(
-			unphysics_displacement_boost(2.0, 1.0, 0.30, 0.20, 2),
-			0.0,
-			"already firm authored response should not receive hidden large-deflection boost"
-		);
-		assert_eq!(
-			unphysics_displacement_boost(2.0, 1.0, 0.08, 0.70, 2),
-			0.0,
-			"firm parent-motion follow should not receive hidden large-deflection boost"
-		);
-		assert!((small - base).abs() < 1e-6, "small deflections should keep authored softness");
-		assert!(
-			large > base * 2.0,
-			"large deflections should get nonlinear UNPhysics recovery: base={base} large={large}"
-		);
-		assert!(large < 1.0);
-	}
-
-	#[test]
-	fn unphysics_long_chain_distributed_deflection_gets_recovery_floor() {
-		let short = unphysics_displacement_boost(0.25, 1.0, 0.08, 0.20, 2);
-		let long = unphysics_displacement_boost(0.25, 1.0, 0.08, 0.20, 12);
-		let firm_long = unphysics_displacement_boost(0.25, 1.0, 0.30, 0.20, 12);
-		let followed_long = unphysics_displacement_boost(0.25, 1.0, 0.08, 0.70, 12);
-		assert_eq!(short, 0.0, "short local sway should not be auto-hardened");
-		assert!(long > 0.0, "long chains need a recovery floor for distributed deflection");
-		assert_eq!(firm_long, 0.0, "firm long chains already have enough rest response");
-		assert_eq!(followed_long, 0.0, "well-followed long chains should not get hidden recovery");
-	}
-
-	#[test]
-	fn unphysics_bounce_retention_never_amplifies_inertia() {
-		let no_bounce = unphysics_inertia_retention(0.12, 0.0);
-		let high_bounce = unphysics_inertia_retention(0.12, 1.0);
-		let near_undamped = unphysics_inertia_retention(0.01, 1.0);
-		assert!(high_bounce > no_bounce, "bounce should preserve more residual motion");
-		assert!(
-			high_bounce < 1.0 && near_undamped < 1.0,
-			"bounce must not create energy by pushing inertia retention over 1: high={high_bounce} near={near_undamped}"
-		);
-	}
-
-	#[test]
-	fn unphysics_authored_drag_and_time_damping_compose_without_discarding_either() {
-		let authored_only = combine_independent_damping(0.4, 0.0);
-		let time_only = combine_independent_damping(0.0, 0.2);
-		let combined = combine_independent_damping(0.4, 0.2);
-		assert!((authored_only - 0.4).abs() < 1e-6);
-		assert!((time_only - 0.2).abs() < 1e-6);
-		assert!((combined - 0.52).abs() < 1e-6);
-		assert!(combined > authored_only && combined > time_only);
-	}
-
-	#[test]
-	fn unphysics_bounce_response_summary_reports_solver_effective_range() {
-		let scene = UnaSceneSnapshot {
-			nodes: vec![node(0.0, Vec3::ZERO, vec![1]), node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![])],
-			roots: vec![0],
-			..Default::default()
-		};
-		let settings = UnaSpringBoneSettings {
-			groups: vec![UnaSpringBoneGroup {
-				interaction_chain_start_index: 0,
-				enabled: true,
-				source_id: "physbone:high-bounce".to_string(),
-				category: "hair".to_string(),
-				pull: 0.2,
-				spring: 2.0,
-				drag_force: 0.2,
-				bone_node_indices: vec![0, 1],
-				..Default::default()
-			}],
-			..Default::default()
-		};
-		let sim = DynamicsSimulator::new_with_config(
-			&scene,
-			&settings,
-			Vec::new(),
-			DynamicsPhysicsConfig {
-				overrides: vec![DynamicsCategoryOverride {
-					category: "hair".to_string(),
-					params: DynamicsPhysicsParams {
-						bounce_scale: Some(2.0),
-						..Default::default()
-					},
-				}],
-				..Default::default()
-			},
-		)
-		.expect("sim");
-		let runtime = sim.runtimes[0].as_ref().expect("runtime");
-		assert_eq!(runtime.joints[0].bounce_response, 1.0);
-		let summary = sim.response_group_summaries().into_iter().next().expect("summary");
-		assert_eq!(summary.average_bounce_response, 1.0);
-		assert_eq!(summary.max_bounce_response, 1.0);
 	}
 
 	#[test]
@@ -5674,249 +5415,6 @@ mod tests {
 	}
 
 	#[test]
-	fn unphysics_motion_coupling_override_changes_head_motion_lag() {
-		fn max_lag_with_motion_coupling(motion_coupling: f32) -> f32 {
-			let mut scene = UnaSceneSnapshot {
-				nodes: vec![
-					node(0.0, Vec3::ZERO, vec![1]),
-					node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![2]),
-					node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![]),
-				],
-				roots: vec![0],
-				..Default::default()
-			};
-			let settings = UnaSpringBoneSettings {
-				groups: vec![UnaSpringBoneGroup {
-					interaction_chain_start_index: 0,
-					source_kind: un_avatar_core::UnaDynamicsSourceKind::VrcPhysBone,
-					enabled: true,
-					source_id: String::new(),
-					comment: "profile-adjustable ears".to_string(),
-					category: "ears".to_string(),
-					stiffness: 0.12,
-					pull: 0.10,
-					spring: 0.65,
-					integration_type: UnaDynamicsIntegrationType::VrcAdvanced,
-					gravity_power: 0.0,
-					gravity_falloff: 0.0,
-					immobile: 0.0,
-					immobile_type: Default::default(),
-					gravity_dir: [0.0, -1.0, 0.0],
-					drag_force: 0.35,
-					center_node: None,
-					hit_radius: 0.0,
-					hit_radius_samples: Vec::new(),
-					stiffness_samples: Vec::new(),
-					pull_samples: Vec::new(),
-					spring_samples: Vec::new(),
-					gravity_power_samples: Vec::new(),
-					gravity_falloff_samples: Vec::new(),
-					immobile_samples: Vec::new(),
-					max_angle_x_samples: Vec::new(),
-					max_angle_z_samples: Vec::new(),
-					writeback_mode: Default::default(),
-					limit: None,
-					interaction: None,
-					bone_node_indices: vec![0, 1, 2],
-				}],
-				..Default::default()
-			};
-			let config = DynamicsPhysicsConfig {
-				overrides: vec![DynamicsCategoryOverride {
-					category: "ears".to_string(),
-					params: DynamicsPhysicsParams {
-						solver: Some(DynamicsSolver::Verlet),
-						rest_response: Some(0.10),
-						bounce_scale: Some(0.6),
-						motion_coupling: Some(motion_coupling),
-						..Default::default()
-					},
-				}],
-				..Default::default()
-			};
-			let mut sim = DynamicsSimulator::new_with_config(&scene, &settings, Vec::new(), config).expect("sim");
-			let mut max_lag = 0.0_f32;
-			for frame in 1..=30 {
-				let angle = std::f32::consts::FRAC_PI_2 * frame as f32 / 30.0;
-				scene.nodes[0].transform = Mat4::from_rotation_z(angle).to_cols_array();
-				sim.step(&mut scene, &settings, 1.0 / 60.0);
-				let tip = world_from_snapshot(&scene)[2].transform_point3(Vec3::ZERO);
-				let rest = Mat4::from_rotation_z(angle).transform_point3(Vec3::new(0.0, 2.0, 0.0));
-				max_lag = max_lag.max(tip.distance(rest));
-			}
-			max_lag
-		}
-
-		let loose = max_lag_with_motion_coupling(0.15);
-		let firm = max_lag_with_motion_coupling(0.90);
-		assert!(
-			loose > firm + 0.10,
-			"lower motion_coupling should visibly increase head-motion lag: loose={loose} firm={firm}"
-		);
-	}
-
-	#[test]
-	fn unphysics_rest_response_override_changes_recovery_speed() {
-		fn remaining_deflection_after_recovery(rest_response: f32) -> f32 {
-			let mut scene = UnaSceneSnapshot {
-				nodes: vec![
-					node(0.0, Vec3::ZERO, vec![1]),
-					node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![2]),
-					node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![]),
-				],
-				roots: vec![0],
-				..Default::default()
-			};
-			let settings = UnaSpringBoneSettings {
-				groups: vec![UnaSpringBoneGroup {
-					interaction_chain_start_index: 0,
-					source_kind: un_avatar_core::UnaDynamicsSourceKind::VrcPhysBone,
-					enabled: true,
-					source_id: String::new(),
-					comment: "profile-adjustable ears".to_string(),
-					category: "ears".to_string(),
-					stiffness: 0.12,
-					pull: 0.10,
-					spring: 0.45,
-					integration_type: UnaDynamicsIntegrationType::VrcAdvanced,
-					gravity_power: 0.0,
-					gravity_falloff: 0.0,
-					immobile: 0.0,
-					immobile_type: Default::default(),
-					gravity_dir: [0.0, -1.0, 0.0],
-					drag_force: 0.35,
-					center_node: None,
-					hit_radius: 0.0,
-					hit_radius_samples: Vec::new(),
-					stiffness_samples: Vec::new(),
-					pull_samples: Vec::new(),
-					spring_samples: Vec::new(),
-					gravity_power_samples: Vec::new(),
-					gravity_falloff_samples: Vec::new(),
-					immobile_samples: Vec::new(),
-					max_angle_x_samples: Vec::new(),
-					max_angle_z_samples: Vec::new(),
-					writeback_mode: Default::default(),
-					limit: None,
-					interaction: None,
-					bone_node_indices: vec![0, 1, 2],
-				}],
-				..Default::default()
-			};
-			let config = DynamicsPhysicsConfig {
-				overrides: vec![DynamicsCategoryOverride {
-					category: "ears".to_string(),
-					params: DynamicsPhysicsParams {
-						solver: Some(DynamicsSolver::Verlet),
-						rest_response: Some(rest_response),
-						bounce_scale: Some(0.4),
-						motion_coupling: Some(0.35),
-						..Default::default()
-					},
-				}],
-				..Default::default()
-			};
-			let mut sim = DynamicsSimulator::new_with_config(&scene, &settings, Vec::new(), config).expect("sim");
-			scene.nodes[0].transform = Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2).to_cols_array();
-			sim.step(&mut scene, &settings, 1.0 / 60.0);
-			let rest_after_turn = Vec3::new(-2.0, 0.0, 0.0);
-			for _ in 0..45 {
-				sim.step(&mut scene, &settings, 1.0 / 60.0);
-			}
-			let tip = world_from_snapshot(&scene)[2].transform_point3(Vec3::ZERO);
-			tip.distance(rest_after_turn)
-		}
-
-		let soft = remaining_deflection_after_recovery(0.02);
-		let firm = remaining_deflection_after_recovery(0.30);
-		assert!(
-			firm < soft * 0.6,
-			"higher rest_response should recover substantially faster: soft={soft} firm={firm}"
-		);
-	}
-
-	#[test]
-	fn unphysics_source_stiffness_does_not_bypass_soft_pull_and_motion_coupling() {
-		fn lag_after_smooth_turn(source_stiffness: f32) -> f32 {
-			let mut scene = UnaSceneSnapshot {
-				nodes: vec![
-					node(0.0, Vec3::ZERO, vec![1]),
-					node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![2]),
-					node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![]),
-				],
-				roots: vec![0],
-				..Default::default()
-			};
-			let settings = UnaSpringBoneSettings {
-				groups: vec![UnaSpringBoneGroup {
-					interaction_chain_start_index: 0,
-					source_kind: un_avatar_core::UnaDynamicsSourceKind::VrcPhysBone,
-					enabled: true,
-					source_id: String::new(),
-					comment: "soft authored pull with high source stiffness".to_string(),
-					category: "ears".to_string(),
-					stiffness: source_stiffness,
-					pull: 0.02,
-					spring: 0.0,
-					integration_type: UnaDynamicsIntegrationType::VrcAdvanced,
-					gravity_power: 0.0,
-					gravity_falloff: 0.0,
-					immobile: 0.0,
-					immobile_type: Default::default(),
-					gravity_dir: [0.0, -1.0, 0.0],
-					drag_force: 0.30,
-					center_node: None,
-					hit_radius: 0.0,
-					hit_radius_samples: Vec::new(),
-					stiffness_samples: Vec::new(),
-					pull_samples: Vec::new(),
-					spring_samples: Vec::new(),
-					gravity_power_samples: Vec::new(),
-					gravity_falloff_samples: Vec::new(),
-					immobile_samples: Vec::new(),
-					max_angle_x_samples: Vec::new(),
-					max_angle_z_samples: Vec::new(),
-					writeback_mode: Default::default(),
-					limit: None,
-					interaction: None,
-					bone_node_indices: vec![0, 1, 2],
-				}],
-				..Default::default()
-			};
-			let config = DynamicsPhysicsConfig {
-				overrides: vec![DynamicsCategoryOverride {
-					category: "ears".to_string(),
-					params: DynamicsPhysicsParams {
-						solver: Some(DynamicsSolver::Verlet),
-						shape_preservation: Some(0.02),
-						motion_coupling: Some(0.15),
-						..Default::default()
-					},
-				}],
-				..Default::default()
-			};
-			let mut sim = DynamicsSimulator::new_with_config(&scene, &settings, Vec::new(), config).expect("sim");
-			let mut max_lag = 0.0_f32;
-			for frame in 1..=30 {
-				let angle = std::f32::consts::FRAC_PI_2 * frame as f32 / 30.0;
-				scene.nodes[0].transform = Mat4::from_rotation_z(angle).to_cols_array();
-				sim.step(&mut scene, &settings, 1.0 / 60.0);
-				let tip = world_from_snapshot(&scene)[2].transform_point3(Vec3::ZERO);
-				let rest = Mat4::from_rotation_z(angle).transform_point3(Vec3::new(0.0, 2.0, 0.0));
-				max_lag = max_lag.max(tip.distance(rest));
-			}
-			max_lag
-		}
-
-		let soft_shape = lag_after_smooth_turn(0.02);
-		let high_source_stiffness = lag_after_smooth_turn(1.0);
-		assert!(
-			(high_source_stiffness - soft_shape).abs() < 0.05,
-			"high source stiffness must not create hidden rigid tracking when pull and motion_coupling are soft: soft={soft_shape} high={high_source_stiffness}"
-		);
-	}
-
-	#[test]
 	fn unphysics_gravity_falloff_reduces_aligned_rest_gravity() {
 		let child = Vec3::ZERO;
 		let axis = Vec3::Y;
@@ -5985,6 +5483,7 @@ mod tests {
 					stretch_motion: None,
 					max_stretch_samples: Vec::new(),
 					max_squish_samples: Vec::new(),
+					limit_rotation_samples: Vec::new(),
 					stretch_motion_samples: Vec::new(),
 				}),
 				interaction: None,
@@ -6056,6 +5555,7 @@ mod tests {
 					stretch_motion: None,
 					max_stretch_samples: Vec::new(),
 					max_squish_samples: Vec::new(),
+					limit_rotation_samples: Vec::new(),
 					stretch_motion_samples: Vec::new(),
 				}),
 				interaction: None,
@@ -6086,6 +5586,72 @@ mod tests {
 			sample.limit_bend_z_deg.abs() <= sample.limit_max_angle_z_deg + 1e-3,
 			"tail should remain inside the authored polar limit: sample={sample:?}"
 		);
+	}
+
+	#[test]
+	fn a_collider_cannot_push_a_joint_past_its_limit() {
+		// 横髪のように、根元が頭の球の中から始まる。
+		let scene = UnaSceneSnapshot {
+			nodes: vec![
+				node(0.0, Vec3::ZERO, vec![1]),
+				node(0.0, Vec3::new(0.078, 0.02, 0.0), vec![2]),
+				node(0.0, Vec3::new(0.01, -0.06, 0.0), vec![]),
+			],
+			roots: vec![0],
+			..Default::default()
+		};
+		let rest = Vec3::new(0.01, -0.06, 0.0).normalize();
+		let settings = UnaSpringBoneSettings {
+			groups: vec![UnaSpringBoneGroup {
+				enabled: true,
+				source_kind: UnaDynamicsSourceKind::VrcPhysBone,
+				category: "hair".to_string(),
+				pull: 0.36,
+				spring: 0.3,
+				hit_radius: 0.006,
+				limit: Some(UnaDynamicsLimit {
+					limit_type: "Angle".to_string(),
+					max_angle_x: 10.0,
+					..Default::default()
+				}),
+				bone_node_indices: vec![0, 1, 2],
+				..Default::default()
+			}],
+			..Default::default()
+		};
+		let colliders = || {
+			vec![RuntimeBoneColliderPrimitive {
+				primitive: BoneColliderPrimitive::LocalSphere {
+					node: 0,
+					center: [0.0; 3],
+					radius: 0.08,
+					inside_bounds: false,
+					bones_as_sphere: false,
+				},
+				source_id: String::new(),
+				collider_path: "head".to_string(),
+			}]
+		};
+		let physics = DynamicsPhysicsConfig {
+			simulation_hz: 60.0,
+			..Default::default()
+		}
+		.normalized();
+		let mut scene = scene;
+		let mut sim = DynamicsSimulator::new_with_runtime_dynamics_collider_sources_and_surface_constraints(
+			&scene,
+			settings.runtime_dynamics(),
+			colliders(),
+			physics,
+			&[],
+		)
+		.expect("sim");
+		for _ in 0..120 {
+			sim.step(&mut scene, &settings, 1.0 / 60.0);
+			let joint = &sim.runtimes[0].as_ref().unwrap().joints[0];
+			let bend = (joint.curr_tail - Vec3::new(0.078, 0.02, 0.0)).angle_between(rest).to_degrees();
+			assert!(bend <= 10.1, "bent {bend} degrees");
+		}
 	}
 
 	#[test]
@@ -6130,6 +5696,7 @@ mod tests {
 					stretch_motion: None,
 					max_stretch_samples: Vec::new(),
 					max_squish_samples: Vec::new(),
+					limit_rotation_samples: Vec::new(),
 					stretch_motion_samples: Vec::new(),
 				}),
 				interaction: None,
@@ -6198,6 +5765,7 @@ mod tests {
 					stretch_motion: None,
 					max_stretch_samples: Vec::new(),
 					max_squish_samples: Vec::new(),
+					limit_rotation_samples: Vec::new(),
 					stretch_motion_samples: Vec::new(),
 				}),
 				interaction: None,
@@ -6220,6 +5788,371 @@ mod tests {
 		);
 	}
 
+	/// Unity で VRCPhysBone 1.1 を動かした記録と比べる。0.1 m の骨 6 本、Pull 0.2、Advanced だけ Stiffness 0.2。
+	/// 付け根を 60〜180 コマ目に 1.3 m/s で進める。重力の行は、鎖を真横に向けて置き、動かさない。
+	#[test]
+	fn a_phys_bone_moves_like_the_one_recorded_in_unity() {
+		// 名前, Advanced, Spring, Immobile, 重力, (コマ, 付け根から見た先の位置)
+		type Row = (&'static str, bool, f32, f32, f32, &'static [(usize, [f32; 3])]);
+		#[rustfmt::skip]
+		let rows: &[Row] = &[
+			("simple_spring0.0", false, 0.0, 0.0, 0.0, &[(61, [0.0, -0.598, -0.021]), (65, [0.0, -0.566, -0.105]), (75, [0.0, -0.393, -0.408]), (100, [0.0, -0.170, -0.551]), (180, [0.0, -0.169, -0.551]), (190, [0.0, -0.173, -0.426]), (205, [0.0, -0.398, -0.265]), (230, [0.0, -0.596, -0.035]), (299, [0.0, -0.600, 0.0])]),
+			("simple_spring0.4", false, 0.4, 0.0, 0.0, &[(61, [0.0, -0.598, -0.022]), (65, [0.0, -0.564, -0.106]), (75, [0.0, -0.380, -0.404]), (100, [0.0, -0.169, -0.551]), (180, [0.0, -0.169, -0.551]), (190, [0.0, -0.165, -0.415]), (205, [0.0, -0.412, -0.237]), (230, [0.0, -0.599, -0.013]), (299, [0.0, -0.600, 0.0])]),
+			("simple_spring0.8", false, 0.8, 0.0, 0.0, &[(61, [0.0, -0.598, -0.022]), (65, [0.0, -0.563, -0.108]), (75, [0.0, -0.370, -0.346]), (100, [0.0, -0.156, -0.548]), (180, [0.0, -0.169, -0.551]), (190, [0.0, -0.168, -0.399]), (205, [0.0, -0.350, -0.097]), (230, [0.0, -0.498, 0.063]), (299, [0.0, -0.600, 0.006])]),
+			("simple_spring1.0", false, 1.0, 0.0, 0.0, &[(61, [0.0, -0.598, -0.022]), (65, [0.0, -0.560, -0.108]), (75, [0.0, -0.408, -0.323]), (100, [0.0, -0.042, -0.592]), (180, [0.0, -0.074, -0.568]), (190, [0.0, -0.078, -0.434]), (205, [0.0, -0.086, -0.285]), (230, [0.0, -0.130, -0.063]), (299, [0.0, -0.294, 0.393])]),
+			("adv_spring0.4", true, 0.4, 0.0, 0.0, &[(61, [0.0, -0.599, -0.022]), (65, [0.0, -0.576, -0.112]), (75, [0.0, -0.426, -0.401]), (100, [0.0, -0.270, -0.500]), (180, [0.0, -0.270, -0.500]), (190, [0.0, -0.321, -0.362]), (205, [0.0, -0.545, -0.148]), (230, [0.0, -0.600, -0.003]), (299, [0.0, -0.600, 0.0])]),
+			("adv_spring0.8", true, 0.8, 0.0, 0.0, &[(61, [0.0, -0.599, -0.022]), (65, [0.0, -0.577, -0.117]), (75, [0.0, -0.425, -0.350]), (100, [0.0, -0.499, -0.301]), (180, [0.0, -0.499, -0.301]), (190, [0.0, -0.574, -0.024]), (205, [0.0, -0.599, -0.020]), (230, [0.0, -0.600, 0.0]), (299, [0.0, -0.600, 0.0])]),
+			("immobile_all", false, 0.2, 0.5, 0.0, &[(61, [0.0, -0.600, -0.011]), (65, [0.0, -0.590, -0.051]), (75, [0.0, -0.522, -0.209]), (100, [0.0, -0.319, -0.473]), (180, [0.0, -0.311, -0.475]), (190, [0.0, -0.312, -0.385]), (205, [0.0, -0.474, -0.216]), (230, [0.0, -0.599, -0.017]), (299, [0.0, -0.600, 0.0])]),
+			("gravity_falloff0", false, 0.2, 0.0, 0.5, &[(1, [0.599, -0.014, 0.0]), (2, [0.597, -0.030, 0.0]), (5, [0.581, -0.083, 0.0]), (10, [0.539, -0.172, 0.0]), (20, [0.422, -0.366, 0.0]), (40, [0.194, -0.553, 0.0]), (300, [0.146, -0.560, 0.0])]),
+		];
+		// 60 Hz 以外でも、ほぼ同じ動きになる。長さと角度の拘束は刻みごとに掛かるので、その分だけずれる。
+		let rates = [(60.0, 1, 0.003), (30.0, 1, 0.03), (120.0, 2, 0.03), (240.0, 4, 0.04)];
+		for (&(name, advanced, spring, immobile, gravity, expected), (hz, parts, tolerance)) in
+			rows.iter().flat_map(|row| rates.map(|rate| (row, rate)))
+		{
+			let way = if gravity > 0.0 { Vec3::X } else { Vec3::NEG_Y };
+			let mut scene = UnaSceneSnapshot {
+				nodes: (0..8)
+					.map(|i| node(0.0, if i < 2 { Vec3::ZERO } else { way * 0.1 }, if i < 7 { vec![i + 1] } else { vec![] }))
+					.collect(),
+				roots: vec![0],
+				..Default::default()
+			};
+			let settings = UnaSpringBoneSettings {
+				groups: vec![UnaSpringBoneGroup {
+					source_kind: un_avatar_core::UnaDynamicsSourceKind::VrcPhysBone,
+					enabled: true,
+					integration_type: if advanced {
+						UnaDynamicsIntegrationType::VrcAdvanced
+					} else {
+						UnaDynamicsIntegrationType::VrcSimplified
+					},
+					pull: 0.2,
+					stiffness: if advanced { 0.2 } else { 0.0 },
+					spring,
+					immobile,
+					gravity_power: gravity,
+					gravity_dir: [0.0, -1.0, 0.0],
+					bone_node_indices: (0..8).collect(),
+					..Default::default()
+				}],
+				..Default::default()
+			};
+			let config = DynamicsPhysicsConfig {
+				simulation_hz: hz,
+				..Default::default()
+			};
+			let mut sim = DynamicsSimulator::new_with_config(&scene, &settings, Vec::new(), config).unwrap();
+			for part in 1..=300 * parts {
+				let frame = part as f32 / parts as f32;
+				let root = if gravity > 0.0 {
+					Vec3::ZERO
+				} else {
+					Vec3::Z * 1.3 * ((frame - 60.0) / 60.0).clamp(0.0, 2.0)
+				};
+				scene.nodes[0].transform = Mat4::from_translation(root).to_cols_array();
+				sim.step(&mut scene, &settings, 1.0 / (60 * parts) as f32);
+				let tip = world_from_snapshot(&scene)[7].transform_point3(Vec3::ZERO) - root;
+				if let Some((_, unity)) = expected.iter().find(|(f, _)| *f as f32 == frame && (hz > 30.0 || f % 2 == 0)) {
+					let off = tip.distance(Vec3::from_array(*unity));
+					assert!(off < tolerance, "{name} {hz} Hz {frame}: {tip:?} {unity:?} {off}");
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn a_phys_bone_swings_from_its_root_and_preserves_endpoint_rotation() {
+		let mut scene = UnaSceneSnapshot {
+			nodes: vec![
+				node(0.0, Vec3::ZERO, vec![1]),
+				node(0.0, Vec3::Y, vec![2]),
+				node(0.0, Vec3::Y, vec![3]),
+				node(0.0, Vec3::Y, vec![]),
+			],
+			roots: vec![0],
+			..Default::default()
+		};
+		let settings = UnaSpringBoneSettings {
+			groups: vec![UnaSpringBoneGroup {
+				enabled: true,
+				integration_type: UnaDynamicsIntegrationType::VrcAdvanced,
+				pull: 0.2,
+				stiffness: 0.13,
+				spring: 0.53,
+				bone_node_indices: vec![0, 1, 2, 3],
+				..Default::default()
+			}],
+			..Default::default()
+		};
+		let mut sim = DynamicsSimulator::new(&scene, &settings).unwrap();
+		for frame in 0..60 {
+			let shift = (frame.min(15) as f32) * 0.1;
+			scene.nodes[0].transform = Mat4::from_translation(Vec3::X * shift).to_cols_array();
+			sim.step(&mut scene, &settings, 1.0 / 60.0);
+			let world = world_from_snapshot(&scene);
+			let tip = world[3].transform_point3(Vec3::ZERO);
+			assert!(tip.is_finite());
+			let local = Mat4::from_cols_array(&scene.nodes[3].transform);
+			assert!(local.transform_vector3(Vec3::Y).distance(Vec3::Y) < 1e-5);
+			if frame == 15 {
+				assert!(world[2].transform_point3(Vec3::ZERO).x < shift - 0.05);
+			}
+			if frame == 59 {
+				assert!(tip.distance(Vec3::new(shift, 3.0, 0.0)) < 0.001);
+			}
+		}
+	}
+
+	/// The SpringBone update published with VRM 1.0, for a chain whose rest pose points along +Y.
+	fn vrm_reference_step(root: Vec3, tails: &mut [(Vec3, Vec3)], stiffness: f32, gravity: Vec3, drag: f32, ball: (Vec3, f32), dt: f32) {
+		let mut head = root;
+		let mut rotation = Quat::IDENTITY;
+		for (curr, prev) in tails {
+			let axis = rotation * Vec3::Y;
+			let mut next = *curr + (*curr - *prev) * (1.0 - drag) + axis * stiffness * dt + gravity * dt;
+			next = head + (next - head).normalize();
+			if next.distance(ball.0) < ball.1 {
+				next = ball.0 + (next - ball.0).normalize() * ball.1;
+				next = head + (next - head).normalize();
+			}
+			(*prev, *curr) = (*curr, next);
+			rotation = Quat::from_rotation_arc(axis, (next - head).normalize()) * rotation;
+			head = next;
+		}
+	}
+
+	#[test]
+	fn vrm_springs_move_like_the_reference_code() {
+		use un_avatar_core::{UnaDynamicsCollider, UnaDynamicsColliderShape};
+		let run = |hz: f32, colliding: bool, integration_type| {
+			let mut scene = UnaSceneSnapshot {
+				nodes: vec![
+					node(0.0, Vec3::ZERO, vec![1]),
+					node(0.0, Vec3::ZERO, vec![2]),
+					node(0.0, Vec3::Y, vec![3]),
+					node(0.0, Vec3::Y, vec![]),
+				],
+				roots: vec![0],
+				..Default::default()
+			};
+			let settings = UnaSpringBoneSettings {
+				groups: vec![UnaSpringBoneGroup {
+					enabled: true,
+					source_id: "spring".into(),
+					integration_type,
+					pull: 1.5,
+					gravity_power: 0.4,
+					gravity_dir: [0.0, 0.0, 1.0],
+					drag_force: 0.3,
+					hit_radius: 0.05,
+					bone_node_indices: vec![0, 1, 2, 3],
+					..Default::default()
+				}],
+				colliders: colliding
+					.then(|| UnaDynamicsCollider {
+						source_id: "spring".into(),
+						shape: UnaDynamicsColliderShape::Sphere,
+						radius: 0.45,
+						position: [-0.7, 1.9, 0.0],
+						..Default::default()
+					})
+					.into_iter()
+					.collect(),
+				..Default::default()
+			};
+			let physics = DynamicsPhysicsConfig {
+				simulation_hz: hz,
+				substeps: 1,
+				..Default::default()
+			};
+			let colliders =
+				crate::build_dynamics_bone_colliders_with_sources(&scene, None, Default::default(), settings.runtime_dynamics());
+			let mut sim =
+				DynamicsSimulator::new_with_runtime_dynamics_and_collider_sources(&scene, settings.runtime_dynamics(), colliders, physics)
+					.unwrap();
+			let mut tails = [(Vec3::Y, Vec3::Y), (Vec3::Y * 2.0, Vec3::Y * 2.0)];
+			let mut worst = 0.0_f32;
+			for frame in 0..120 {
+				let root = Vec3::X * (frame.min(20) as f32) * 0.05;
+				scene.nodes[0].transform = Mat4::from_translation(root).to_cols_array();
+				sim.step(&mut scene, &settings, 1.0 / 60.0);
+				// The ball rides on the moving root, like a collider on the chest.
+				let ball = (root + Vec3::new(-0.7, 1.9, 0.0), if colliding { 0.5 } else { 0.0 });
+				vrm_reference_step(root, &mut tails, 1.5, Vec3::Z * 0.4, 0.3, ball, 1.0 / 60.0);
+				let world = world_from_snapshot(&scene);
+				let at = |node: usize| world[node].transform_point3(Vec3::ZERO);
+				worst = worst.max(at(2).distance(tails[0].0)).max(at(3).distance(tails[1].0));
+			}
+			assert!(
+				tails[0].0.distance(Vec3::new(1.0, 1.0, 0.0)) > 0.05,
+				"gravity bends the resting chain"
+			);
+			worst
+		};
+		let vrm1 = UnaDynamicsIntegrationType::Vrm1Spring;
+		assert!(run(60.0, false, vrm1) < 2e-3);
+		assert!(run(60.0, true, vrm1) < 2e-2);
+		assert!(run(60.0, false, UnaDynamicsIntegrationType::Vrm0Spring) < 2e-3);
+		// Other step lengths keep the same swing.
+		assert!(run(120.0, false, vrm1) < 0.06);
+	}
+
+	#[test]
+	fn vrm_end_bones_sway_only_in_vrm0() {
+		let run = |integration_type| {
+			let mut scene = UnaSceneSnapshot {
+				nodes: vec![
+					node(0.0, Vec3::ZERO, vec![1]),
+					node(0.0, Vec3::Y, vec![2]),
+					node(0.0, Vec3::Y, vec![]),
+				],
+				roots: vec![0],
+				..Default::default()
+			};
+			let settings = UnaSpringBoneSettings {
+				groups: vec![UnaSpringBoneGroup {
+					enabled: true,
+					integration_type,
+					pull: 0.1,
+					gravity_power: 1.0,
+					gravity_dir: [1.0, 0.0, 0.0],
+					drag_force: 0.5,
+					bone_node_indices: vec![0, 1, 2],
+					..Default::default()
+				}],
+				..Default::default()
+			};
+			let mut sim = DynamicsSimulator::new(&scene, &settings).unwrap();
+			for _ in 0..60 {
+				sim.step(&mut scene, &settings, 1.0 / 60.0);
+			}
+			[1, 2].map(|n| {
+				Mat4::from_cols_array(&scene.nodes[n].transform)
+					.transform_vector3(Vec3::Y)
+					.distance(Vec3::Y)
+			})
+		};
+		let [root, end] = run(UnaDynamicsIntegrationType::Vrm1Spring);
+		assert!(root > 0.5 && end < 1e-6);
+		let [root, end] = run(UnaDynamicsIntegrationType::Vrm0Spring);
+		assert!(root > 0.5 && end > 1e-3);
+	}
+
+	#[test]
+	fn local_hinge_follows_twist_around_rest_axis() {
+		let limit = UnaDynamicsLimit {
+			limit_type: "local_hinge".into(),
+			max_angle_x: 45.0,
+			..Default::default()
+		};
+		let dir = (Vec3::Y + Vec3::X * 0.4).normalize();
+		let solve = |frame| constrain_tail_limit(dir, Vec3::ZERO, Vec3::Y, 1.0, Some(&limit), Some(frame));
+		assert!(solve(Quat::IDENTITY).distance(Vec3::Y) < 1e-5);
+		assert!(solve(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2)).distance(dir) < 1e-5);
+	}
+
+	fn authored_test_limit(kind: &str, x: f32, z: f32) -> UnaDynamicsLimit {
+		UnaDynamicsLimit {
+			limit_type: format!("authored_{kind}"),
+			max_angle_x: x,
+			max_angle_z: z,
+			..Default::default()
+		}
+	}
+
+	#[test]
+	fn a_rest_pose_outside_its_limit_moves_to_the_edge() {
+		let bend = |deg: f32| Quat::from_rotation_x(deg.to_radians()) * Vec3::Y;
+		for kind in ["hinge", "polar", "angle"] {
+			let frame = authored_limit_frame(Quat::IDENTITY, Vec3::Y, [-30.0, 0.0, 0.0]);
+			let held = constrain_authored_axis(Vec3::Y, Vec3::Y, frame, &authored_test_limit(kind, 10.0, 10.0));
+			assert!(held.angle_between(bend(-20.0)) < 0.002, "{kind} {held:?}");
+			let kept = constrain_authored_axis(Vec3::Y, Vec3::Y, frame, &authored_test_limit(kind, 40.0, 40.0));
+			assert!(kept.angle_between(Vec3::Y) < 0.002, "{kind} {kept:?}");
+		}
+	}
+
+	#[test]
+	fn an_authored_limit_turns_with_the_body() {
+		let bend = |axis: Vec3, deg: f32| Quat::from_axis_angle(axis, deg.to_radians()) * Vec3::Y;
+		for yaw in [0.0, 1.3, std::f32::consts::PI] {
+			let body = Quat::from_rotation_y(yaw);
+			let held = |kind: &str, rotation: [f32; 3], axis: Vec3, deg: f32| {
+				let frame = authored_limit_frame(body, Vec3::Y, rotation);
+				let held = constrain_authored_axis(body * bend(axis, deg), body * Vec3::Y, frame, &authored_test_limit(kind, 54.0, 3.0));
+				held.angle_between(body * Vec3::Y).to_degrees()
+			};
+			// 前後へは 54°、左右へは 3° まで。
+			assert!((held("polar", [0.0; 3], Vec3::X, 80.0) - 54.0).abs() < 0.1);
+			assert!((held("polar", [0.0; 3], Vec3::Z, 80.0) - 3.0).abs() < 0.1);
+			assert!((held("polar", [0.0; 3], Vec3::X, 40.0) - 40.0).abs() < 0.1);
+			// 範囲を 90° 回すと、入れ替わる。
+			assert!((held("polar", [0.0, 90.0, 0.0], Vec3::Z, 80.0) - 54.0).abs() < 0.1);
+			// 中心を傾けると、片側へ広く、反対側へ狭い。
+			assert!((held("hinge", [-30.0, 0.0, 0.0], Vec3::X, -89.0) - 84.0).abs() < 0.1);
+			assert!((held("hinge", [-30.0, 0.0, 0.0], Vec3::X, 80.0) - 24.0).abs() < 0.1);
+			assert!(held("hinge", [0.0; 3], Vec3::Z, 60.0) < 0.1);
+			assert!((held("angle", [0.0; 3], Vec3::Z, 80.0) - 54.0).abs() < 0.1);
+		}
+	}
+
+	#[test]
+	fn a_coat_stays_down_and_within_its_limit_while_walking() {
+		let scene = UnaSceneSnapshot {
+			nodes: (0..8)
+				.map(|i| node(0.0, if i == 0 { Vec3::Y } else { Vec3::NEG_Y * 0.1 }, if i < 7 { vec![i + 1] } else { vec![] }))
+				.collect(),
+			roots: vec![0],
+			..Default::default()
+		};
+		let settings = UnaSpringBoneSettings {
+			groups: vec![UnaSpringBoneGroup {
+				source_kind: un_avatar_core::UnaDynamicsSourceKind::VrcPhysBone,
+				enabled: true,
+				source_id: "physbone:coat".into(),
+				category: "cloth".into(),
+				integration_type: UnaDynamicsIntegrationType::VrcAdvanced,
+				pull: 0.109,
+				drag_force: 0.4,
+				stiffness: 0.2,
+				gravity_power: 0.35,
+				gravity_falloff: 0.7,
+				gravity_dir: [0.0, -1.0, 0.0],
+				immobile: 0.8,
+				limit: Some(UnaDynamicsLimit {
+					limit_type: "Polar".into(),
+					max_angle_x: 54.0,
+					max_angle_z: 3.0,
+					limit_rotation_samples: vec![[0.0; 3]; 7],
+					..Default::default()
+				}),
+				bone_node_indices: (0..8).collect(),
+				..Default::default()
+			}],
+			..Default::default()
+		};
+		// 1.3 m/s で 2 秒歩く間に、裾が一番上がった高さ。
+		let rise = |way: Vec3| {
+			let mut scene = scene.clone();
+			let mut sim = DynamicsSimulator::new(&scene, &settings).unwrap();
+			let mut rise = 0.0f32;
+			for frame in 0..120 {
+				let step = Mat4::from_translation(way * 1.3 / 60.0);
+				scene.nodes[0].transform = (step * Mat4::from_cols_array(&scene.nodes[0].transform)).to_cols_array();
+				sim.step(&mut scene, &settings, 1.0 / 60.0);
+				let samples = sim.tail_samples();
+				assert!(samples.iter().all(|s| s.limit_excess_deg < 0.1), "{way:?} {frame}");
+				rise = rise.max(samples.last().unwrap().curr_tail[1] - 0.3);
+			}
+			rise
+		};
+		let (forward, side) = (rise(Vec3::Z), rise(Vec3::X));
+		// 0.7 m の裾が水平まで上がれば 0.7。
+		assert!((0.02..0.25).contains(&forward), "{forward}");
+		assert!(side < 0.05, "{side}");
+	}
+
 	#[test]
 	fn dynamics_hinge_limit_rotation_preserves_rest_axis() {
 		let limit = UnaDynamicsLimit {
@@ -6232,6 +6165,7 @@ mod tests {
 			stretch_motion: None,
 			max_stretch_samples: Vec::new(),
 			max_squish_samples: Vec::new(),
+			limit_rotation_samples: Vec::new(),
 			stretch_motion_samples: Vec::new(),
 		};
 		let rest_axis = Vec3::new(0.011671454, -0.764903, 0.6440398).normalize();
@@ -6254,6 +6188,7 @@ mod tests {
 			stretch_motion: None,
 			max_stretch_samples: Vec::new(),
 			max_squish_samples: Vec::new(),
+			limit_rotation_samples: Vec::new(),
 			stretch_motion_samples: Vec::new(),
 		};
 		let constrained = constrain_axis_by_limit_type(Vec3::Y, Vec3::Y, &limit);
@@ -6275,6 +6210,7 @@ mod tests {
 			stretch_motion: None,
 			max_stretch_samples: Vec::new(),
 			max_squish_samples: Vec::new(),
+			limit_rotation_samples: Vec::new(),
 			stretch_motion_samples: Vec::new(),
 		};
 		let x_constrained = constrain_axis_by_limit_type((Vec3::X * 10.0 + Vec3::Y).normalize(), Vec3::Y, &limit);
@@ -6303,6 +6239,7 @@ mod tests {
 			stretch_motion: Some(0.5),
 			max_stretch_samples: vec![0.2],
 			max_squish_samples: vec![0.1],
+			limit_rotation_samples: Vec::new(),
 			stretch_motion_samples: vec![0.5],
 		};
 		apply_dynamics_limit_category_adjustments(&mut cloth_limit, "cloth");
@@ -6349,6 +6286,7 @@ mod tests {
 					stretch_motion: None,
 					max_stretch_samples: Vec::new(),
 					max_squish_samples: Vec::new(),
+					limit_rotation_samples: Vec::new(),
 					stretch_motion_samples: Vec::new(),
 				}),
 				..Default::default()
@@ -6359,7 +6297,10 @@ mod tests {
 		scene.nodes[0].transform = Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2).to_cols_array();
 		sim.step(&mut scene, &settings, 1.0 / 60.0);
 		let joint = &sim.runtimes[0].as_ref().expect("runtime").joints[0];
-		let projected_velocity = joint.curr_tail.distance(joint.prev_tail);
+		let projected = joint.curr_tail;
+		sim.step(&mut scene, &settings, 1.0 / 60.0);
+		let joint = &sim.runtimes[0].as_ref().expect("runtime").joints[0];
+		let projected_velocity = joint.curr_tail.distance(projected);
 		assert!(
 			projected_velocity < 1e-4,
 			"constraint projection should not be stored as inertia for the next frame: prev={:?} curr={:?} velocity={projected_velocity}",
@@ -6439,6 +6380,7 @@ mod tests {
 			nodes: vec![
 				node(0.0, Vec3::ZERO, vec![1]),
 				node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![2]),
+				node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![3]),
 				node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![]),
 			],
 			roots: vec![0],
@@ -6476,7 +6418,7 @@ mod tests {
 				writeback_mode: Default::default(),
 				limit: None,
 				interaction: None,
-				bone_node_indices: vec![0, 1, 2],
+				bone_node_indices: vec![0, 1, 2, 3],
 			}],
 			colliders: Vec::new(),
 			..Default::default()
@@ -6496,8 +6438,8 @@ mod tests {
 		assert!((runtime.joints[1].gravity_power - 0.6).abs() < 1e-6);
 		assert!((runtime.joints[0].gravity_falloff - 0.7).abs() < 1e-6);
 		assert!((runtime.joints[1].gravity_falloff - 0.8).abs() < 1e-6);
-		assert!((runtime.joints[0].parent_motion_follow - 0.835).abs() < 1e-6);
-		assert!((runtime.joints[1].parent_motion_follow - 0.9).abs() < 1e-6);
+		assert!((runtime.joints[0].parent_motion_follow - 0.9).abs() < 1e-6);
+		assert!((runtime.joints[1].parent_motion_follow - 1.0).abs() < 1e-6);
 	}
 
 	#[test]
@@ -6585,9 +6527,9 @@ mod tests {
 		assert_eq!(hair.category, "hair");
 		assert_eq!(cloth.category, "cloth");
 		for runtime in [hair, cloth] {
-			assert!((runtime.params.rest_response - 0.4).abs() < 1e-6);
-			assert!((runtime.params.shape_preservation - 0.5).abs() < 1e-6);
-			assert!((runtime.params.bounce_response - 0.3).abs() < 1e-6);
+			assert!((runtime.joints[0].rest_response - 0.4).abs() < 1e-6);
+			assert!((runtime.joints[0].shape_preservation - 0.5).abs() < 1e-6);
+			assert!((runtime.joints[0].bounce_response - 0.3).abs() < 1e-6);
 		}
 	}
 
@@ -6649,9 +6591,6 @@ mod tests {
 		let cloth = sim.runtimes[1].as_ref().expect("cloth runtime");
 		assert_eq!(hair.category, "hair");
 		assert_eq!(cloth.category, "cloth");
-		assert_eq!(hair.params.rest_response, cloth.params.rest_response);
-		assert_eq!(hair.params.shape_preservation, cloth.params.shape_preservation);
-		assert_eq!(hair.params.bounce_response, cloth.params.bounce_response);
 		for (hair_joint, cloth_joint) in hair.joints.iter().zip(&cloth.joints) {
 			assert_eq!(hair_joint.rest_response, cloth_joint.rest_response);
 			assert_eq!(hair_joint.shape_preservation, cloth_joint.shape_preservation);
@@ -6707,355 +6646,11 @@ mod tests {
 		let runtime = sim.runtimes[0].as_ref().expect("runtime");
 		let joint = &runtime.joints[0];
 		assert_eq!(runtime.category, "cloth");
-		assert!((joint.parent_motion_follow - 0.575).abs() < 1e-6);
+		assert!((joint.parent_motion_follow - 0.5).abs() < 1e-6);
 	}
 
 	#[test]
-	fn unphysics_cloth_profile_softness_changes_solver_output() {
-		fn cloth_tip_lag(rest_response: f32, shape_preservation: f32, motion_coupling: f32, damping_half_life_ms: f32) -> f32 {
-			let mut scene = UnaSceneSnapshot {
-				nodes: vec![
-					node(0.0, Vec3::ZERO, vec![1]),
-					node(0.0, Vec3::new(0.0, 0.75, 0.0), vec![2]),
-					node(0.0, Vec3::new(0.0, 0.75, 0.0), vec![3]),
-					node(0.0, Vec3::new(0.0, 0.75, 0.0), vec![]),
-				],
-				roots: vec![0],
-				..Default::default()
-			};
-			let settings = UnaSpringBoneSettings {
-				groups: vec![UnaSpringBoneGroup {
-					interaction_chain_start_index: 0,
-					source_kind: un_avatar_core::UnaDynamicsSourceKind::VrcPhysBone,
-					enabled: true,
-					source_id: "physbone:test/cloth-panel".to_string(),
-					comment: "Cloth panel".to_string(),
-					category: "cloth".to_string(),
-					stiffness: 0.20,
-					pull: 0.22,
-					spring: 0.25,
-					integration_type: UnaDynamicsIntegrationType::VrcAdvanced,
-					gravity_power: 0.0,
-					gravity_falloff: 0.0,
-					immobile: 0.5,
-					immobile_type: UnaDynamicsImmobileType::AllMotion,
-					gravity_dir: [0.0, -1.0, 0.0],
-					drag_force: 0.30,
-					center_node: None,
-					hit_radius: 0.0,
-					hit_radius_samples: Vec::new(),
-					stiffness_samples: Vec::new(),
-					pull_samples: Vec::new(),
-					spring_samples: Vec::new(),
-					gravity_power_samples: Vec::new(),
-					gravity_falloff_samples: Vec::new(),
-					immobile_samples: Vec::new(),
-					max_angle_x_samples: Vec::new(),
-					max_angle_z_samples: Vec::new(),
-					writeback_mode: Default::default(),
-					limit: None,
-					interaction: None,
-					bone_node_indices: vec![0, 1, 2, 3],
-				}],
-				..Default::default()
-			};
-			let config = DynamicsPhysicsConfig {
-				overrides: vec![DynamicsCategoryOverride {
-					category: "cloth".to_string(),
-					params: DynamicsPhysicsParams {
-						solver: Some(DynamicsSolver::Verlet),
-						rest_response: Some(rest_response),
-						shape_preservation: Some(shape_preservation),
-						motion_coupling: Some(motion_coupling),
-						bounce_scale: Some(0.35),
-						damping_half_life_ms: Some(damping_half_life_ms),
-						..Default::default()
-					},
-				}],
-				..Default::default()
-			};
-			let mut sim = DynamicsSimulator::new_with_config(&scene, &settings, Vec::new(), config).expect("sim");
-			let mut max_lag = 0.0_f32;
-			for frame in 1..=36 {
-				let angle = std::f32::consts::FRAC_PI_2 * frame as f32 / 36.0;
-				scene.nodes[0].transform = Mat4::from_rotation_z(angle).to_cols_array();
-				sim.step(&mut scene, &settings, 1.0 / 60.0);
-				let tip = world_from_snapshot(&scene)[3].transform_point3(Vec3::ZERO);
-				let rest = Mat4::from_rotation_z(angle).transform_point3(Vec3::new(0.0, 2.25, 0.0));
-				max_lag = max_lag.max(tip.distance(rest));
-			}
-			max_lag
-		}
-
-		let soft = cloth_tip_lag(0.035, 0.01, 0.10, 260.0);
-		let firm = cloth_tip_lag(0.30, 0.20, 0.85, 70.0);
-		assert!(
-			soft > firm + 0.20,
-			"cloth profile softness should visibly change solver output: soft={soft} firm={firm}"
-		);
-	}
-
-	#[test]
-	fn unphysics_ears_preset_intent_changes_lag_recovery_and_residual_motion() {
-		#[derive(Clone, Copy)]
-		struct Preset {
-			rest_response: f32,
-			shape_preservation: f32,
-			motion_coupling: f32,
-			damping_half_life_ms: f32,
-			bounce_scale: f32,
-		}
-
-		#[derive(Clone, Copy)]
-		struct Metrics {
-			max_lag: f32,
-			recovered_deflection: f32,
-			residual_velocity: f32,
-		}
-
-		fn metrics_for_preset(preset: Preset) -> Metrics {
-			let mut scene = UnaSceneSnapshot {
-				nodes: vec![
-					node(0.0, Vec3::ZERO, vec![1]),
-					node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![2]),
-					node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![]),
-				],
-				roots: vec![0],
-				..Default::default()
-			};
-			let settings = UnaSpringBoneSettings {
-				groups: vec![UnaSpringBoneGroup {
-					interaction_chain_start_index: 0,
-					source_kind: un_avatar_core::UnaDynamicsSourceKind::VrcPhysBone,
-					enabled: true,
-					source_id: "physbone:test/ears".to_string(),
-					comment: "ears".to_string(),
-					category: "ears".to_string(),
-					stiffness: 0.12,
-					pull: 0.10,
-					spring: 0.75,
-					integration_type: UnaDynamicsIntegrationType::VrcAdvanced,
-					gravity_power: 0.0,
-					gravity_falloff: 0.0,
-					immobile: 0.0,
-					immobile_type: Default::default(),
-					gravity_dir: [0.0, -1.0, 0.0],
-					drag_force: 0.25,
-					center_node: None,
-					hit_radius: 0.0,
-					hit_radius_samples: Vec::new(),
-					stiffness_samples: Vec::new(),
-					pull_samples: Vec::new(),
-					spring_samples: Vec::new(),
-					gravity_power_samples: Vec::new(),
-					gravity_falloff_samples: Vec::new(),
-					immobile_samples: Vec::new(),
-					max_angle_x_samples: Vec::new(),
-					max_angle_z_samples: Vec::new(),
-					writeback_mode: Default::default(),
-					limit: None,
-					interaction: None,
-					bone_node_indices: vec![0, 1, 2],
-				}],
-				..Default::default()
-			};
-			let config = DynamicsPhysicsConfig {
-				overrides: vec![DynamicsCategoryOverride {
-					category: "ears".to_string(),
-					params: DynamicsPhysicsParams {
-						solver: Some(DynamicsSolver::Verlet),
-						rest_response: Some(preset.rest_response),
-						shape_preservation: Some(preset.shape_preservation),
-						motion_coupling: Some(preset.motion_coupling),
-						damping_half_life_ms: Some(preset.damping_half_life_ms),
-						bounce_scale: Some(preset.bounce_scale),
-						..Default::default()
-					},
-				}],
-				..Default::default()
-			};
-			let mut sim = DynamicsSimulator::new_with_config(&scene, &settings, Vec::new(), config).expect("sim");
-			let mut max_lag = 0.0_f32;
-			for frame in 1..=30 {
-				let angle = std::f32::consts::FRAC_PI_2 * frame as f32 / 30.0;
-				scene.nodes[0].transform = Mat4::from_rotation_z(angle).to_cols_array();
-				sim.step(&mut scene, &settings, 1.0 / 60.0);
-				let tip = world_from_snapshot(&scene)[2].transform_point3(Vec3::ZERO);
-				let rest = Mat4::from_rotation_z(angle).transform_point3(Vec3::new(0.0, 2.0, 0.0));
-				max_lag = max_lag.max(tip.distance(rest));
-			}
-			let rest_after_turn = Vec3::new(-2.0, 0.0, 0.0);
-			for _ in 0..45 {
-				sim.step(&mut scene, &settings, 1.0 / 60.0);
-			}
-			let tip = world_from_snapshot(&scene)[2].transform_point3(Vec3::ZERO);
-			let recovered_deflection = tip.distance(rest_after_turn);
-			let residual_velocity = sim.runtimes[0]
-				.as_ref()
-				.expect("runtime")
-				.joints
-				.last()
-				.expect("joint")
-				.prev_velocity
-				.length();
-			Metrics {
-				max_lag,
-				recovered_deflection,
-				residual_velocity,
-			}
-		}
-
-		let soft = metrics_for_preset(Preset {
-			rest_response: 0.02,
-			shape_preservation: 0.015,
-			motion_coupling: 0.30,
-			damping_half_life_ms: 160.0,
-			bounce_scale: 0.45,
-		});
-		let natural = metrics_for_preset(Preset {
-			rest_response: 0.08,
-			shape_preservation: 0.06,
-			motion_coupling: 0.50,
-			damping_half_life_ms: 95.0,
-			bounce_scale: 0.70,
-		});
-		let snappy = metrics_for_preset(Preset {
-			rest_response: 0.18,
-			shape_preservation: 0.15,
-			motion_coupling: 0.75,
-			damping_half_life_ms: 55.0,
-			bounce_scale: 0.50,
-		});
-
-		assert!(
-			soft.max_lag > natural.max_lag && natural.max_lag > snappy.max_lag,
-			"UNPhysics ears presets should monotonically reduce head-motion lag: soft={:?} natural={:?} snappy={:?}",
-			(soft.max_lag, soft.recovered_deflection, soft.residual_velocity),
-			(natural.max_lag, natural.recovered_deflection, natural.residual_velocity),
-			(snappy.max_lag, snappy.recovered_deflection, snappy.residual_velocity)
-		);
-		assert!(
-			natural.recovered_deflection < 0.01 && snappy.recovered_deflection <= soft.recovered_deflection * 1.1,
-			"UNPhysics ears presets should recover close to rest while bounce remains bounded: soft={:?} natural={:?} snappy={:?}",
-			(soft.max_lag, soft.recovered_deflection, soft.residual_velocity),
-			(natural.max_lag, natural.recovered_deflection, natural.residual_velocity),
-			(snappy.max_lag, snappy.recovered_deflection, snappy.residual_velocity)
-		);
-		assert!(
-			soft.residual_velocity > 0.0 && snappy.residual_velocity < natural.residual_velocity,
-			"ears presets should keep soft motion alive while snappy settles faster than natural: soft={:?} natural={:?} snappy={:?}",
-			(soft.max_lag, soft.recovered_deflection, soft.residual_velocity),
-			(natural.max_lag, natural.recovered_deflection, natural.residual_velocity),
-			(snappy.max_lag, snappy.recovered_deflection, snappy.residual_velocity)
-		);
-	}
-
-	#[test]
-	fn unphysics_long_chain_source_intent_keeps_authored_immobile_without_scaling_profile_override() {
-		let scene = UnaSceneSnapshot {
-			nodes: vec![
-				node(0.0, Vec3::ZERO, vec![1, 8]),
-				node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![2]),
-				node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![3]),
-				node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![4]),
-				node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![5]),
-				node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![6]),
-				node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![7]),
-				node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![]),
-				node(0.0, Vec3::new(1.0, 0.0, 0.0), vec![9]),
-				node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![]),
-			],
-			roots: vec![0],
-			..Default::default()
-		};
-		let cloth_group = |source_id: &str, chain: Vec<usize>| UnaSpringBoneGroup {
-			interaction_chain_start_index: 0,
-			source_kind: un_avatar_core::UnaDynamicsSourceKind::VrcPhysBone,
-			enabled: true,
-			source_id: source_id.to_string(),
-			comment: "cloth".to_string(),
-			category: "cloth".to_string(),
-			stiffness: 0.40,
-			pull: 0.40,
-			spring: 0.40,
-			integration_type: UnaDynamicsIntegrationType::VrcAdvanced,
-			gravity_power: 0.0,
-			gravity_falloff: 0.0,
-			immobile: 0.5,
-			immobile_type: UnaDynamicsImmobileType::AllMotion,
-			gravity_dir: [0.0, -1.0, 0.0],
-			drag_force: 0.4,
-			center_node: None,
-			hit_radius: 0.0,
-			hit_radius_samples: Vec::new(),
-			stiffness_samples: Vec::new(),
-			pull_samples: Vec::new(),
-			spring_samples: Vec::new(),
-			gravity_power_samples: Vec::new(),
-			gravity_falloff_samples: Vec::new(),
-			immobile_samples: Vec::new(),
-			max_angle_x_samples: Vec::new(),
-			max_angle_z_samples: Vec::new(),
-			writeback_mode: Default::default(),
-			limit: None,
-			interaction: None,
-			bone_node_indices: chain,
-		};
-		let settings = UnaSpringBoneSettings {
-			groups: vec![
-				cloth_group("physbone:long-cloth", vec![0, 1, 2, 3, 4, 5, 6, 7]),
-				cloth_group("physbone:short-cloth", vec![8, 9]),
-			],
-			..Default::default()
-		};
-		let sim = DynamicsSimulator::new(&scene, &settings).expect("sim");
-		let long_runtime = sim.runtimes[0].as_ref().expect("long runtime");
-		let short_runtime = sim.runtimes[1].as_ref().expect("short runtime");
-		assert!(
-			long_runtime.params.rest_response < short_runtime.params.rest_response * 0.9,
-			"long cloth source pull should be softened: long={} short={}",
-			long_runtime.params.rest_response,
-			short_runtime.params.rest_response
-		);
-		assert!(
-			long_runtime.params.rest_response > short_runtime.params.rest_response * 0.65,
-			"long cloth source pull should retain a recovery floor: long={} short={}",
-			long_runtime.params.rest_response,
-			short_runtime.params.rest_response
-		);
-		assert!(
-			long_runtime.params.shape_preservation < short_runtime.params.shape_preservation * 0.85,
-			"long cloth source shape should be softened: long={} short={}",
-			long_runtime.params.shape_preservation,
-			short_runtime.params.shape_preservation
-		);
-		assert!((long_runtime.joints[0].parent_motion_follow - 0.575).abs() < 1e-6);
-		assert!((short_runtime.joints[0].parent_motion_follow - 0.575).abs() < 1e-6);
-
-		let config = DynamicsPhysicsConfig {
-			overrides: vec![DynamicsCategoryOverride {
-				category: "cloth".to_string(),
-				params: DynamicsPhysicsParams {
-					rest_response: Some(0.22),
-					shape_preservation: Some(0.11),
-					motion_coupling: Some(0.33),
-					..Default::default()
-				},
-			}],
-			..Default::default()
-		};
-		let sim = DynamicsSimulator::new_with_config(&scene, &settings, Vec::new(), config).expect("sim");
-		let long_runtime = sim.runtimes[0].as_ref().expect("long runtime");
-		let short_runtime = sim.runtimes[1].as_ref().expect("short runtime");
-		for runtime in [long_runtime, short_runtime] {
-			assert!((runtime.params.rest_response - 0.22).abs() < 1e-6);
-			assert!((runtime.params.shape_preservation - 0.11).abs() < 1e-6);
-			assert!((runtime.joints[0].parent_motion_follow - 0.33).abs() < 1e-6);
-		}
-	}
-
-	#[test]
-	fn unphysics_long_cloth_without_curves_keeps_authored_immobile_distribution() {
+	fn a_long_phys_bone_without_curves_moves_every_joint_by_the_authored_fractions() {
 		let scene = UnaSceneSnapshot {
 			nodes: vec![
 				node(0.0, Vec3::ZERO, vec![1]),
@@ -7107,92 +6702,10 @@ mod tests {
 		let runtime = sim.runtimes[0].as_ref().expect("runtime");
 		let root = runtime.joints.first().expect("root joint");
 		let tip = runtime.joints.last().expect("tip joint");
-		assert!(
-			tip.rest_response < root.rest_response,
-			"long cloth tip should restore more softly than root: root={} tip={}",
-			root.rest_response,
-			tip.rest_response
-		);
-		assert!(
-			tip.shape_preservation < root.shape_preservation,
-			"long cloth tip should preserve less shape than root: root={} tip={}",
-			root.shape_preservation,
-			tip.shape_preservation
-		);
-		assert!((root.parent_motion_follow - 0.575).abs() < 1e-6);
-		assert!((tip.parent_motion_follow - 0.575).abs() < 1e-6);
-		assert!(
-			tip.bounce_response > root.bounce_response,
-			"long cloth tip should retain more residual motion than root: root={} tip={}",
-			root.bounce_response,
-			tip.bounce_response
-		);
-	}
-
-	#[test]
-	fn unphysics_category_does_not_scale_profile_override() {
-		let scene = UnaSceneSnapshot {
-			nodes: vec![node(0.0, Vec3::ZERO, vec![1]), node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![])],
-			roots: vec![0],
-			..Default::default()
-		};
-		let settings = UnaSpringBoneSettings {
-			groups: vec![UnaSpringBoneGroup {
-				interaction_chain_start_index: 0,
-				source_kind: Default::default(),
-				enabled: true,
-				source_id: String::new(),
-				comment: "Cloth panel".to_string(),
-				category: String::new(),
-				stiffness: 0.5,
-				pull: 0.4,
-				spring: 0.3,
-				integration_type: Default::default(),
-				gravity_power: 0.0,
-				gravity_falloff: 0.0,
-				immobile: 0.0,
-				immobile_type: Default::default(),
-				gravity_dir: [0.0, -1.0, 0.0],
-				drag_force: 0.4,
-				center_node: None,
-				hit_radius: 0.0,
-				hit_radius_samples: Vec::new(),
-				stiffness_samples: Vec::new(),
-				pull_samples: Vec::new(),
-				spring_samples: Vec::new(),
-				gravity_power_samples: Vec::new(),
-				gravity_falloff_samples: Vec::new(),
-				immobile_samples: Vec::new(),
-				max_angle_x_samples: Vec::new(),
-				max_angle_z_samples: Vec::new(),
-				writeback_mode: Default::default(),
-				limit: None,
-				interaction: None,
-				bone_node_indices: vec![0, 1],
-			}],
-			colliders: Vec::new(),
-			..Default::default()
-		};
-		let config = DynamicsPhysicsConfig {
-			overrides: vec![DynamicsCategoryOverride {
-				category: "cloth".to_string(),
-				params: DynamicsPhysicsParams {
-					rest_response: Some(0.12),
-					shape_preservation: Some(0.10),
-					bounce_scale: Some(0.5),
-					motion_coupling: Some(0.25),
-					..Default::default()
-				},
-			}],
-			..Default::default()
-		};
-		let sim = DynamicsSimulator::new_with_config(&scene, &settings, Vec::new(), config).expect("sim");
-		let runtime = sim.runtimes[0].as_ref().expect("runtime");
-		assert_eq!(runtime.category, "cloth");
-		assert!((runtime.params.rest_response - 0.12).abs() < 1e-6);
-		assert!((runtime.params.shape_preservation - 0.10).abs() < 1e-6);
-		assert!((runtime.params.bounce_response - 0.15).abs() < 1e-6);
-		assert!((runtime.joints[0].parent_motion_follow - 0.25).abs() < 1e-6);
+		for joint in [root, tip] {
+			assert_eq!((joint.rest_response, joint.shape_preservation), (0.35, 0.4));
+			assert_eq!((joint.bounce_response, joint.parent_motion_follow), (0.25, 0.5));
+		}
 	}
 
 	#[test]
@@ -7213,7 +6726,7 @@ mod tests {
 				stiffness: 0.0,
 				pull: 0.8,
 				spring: 0.0,
-				integration_type: Default::default(),
+				integration_type: UnaDynamicsIntegrationType::Vrm0Spring,
 				gravity_power: 0.0,
 				gravity_falloff: 0.0,
 				immobile: 0.0,
@@ -7241,8 +6754,7 @@ mod tests {
 		let sim = DynamicsSimulator::new(&scene, &settings).expect("sim");
 		let runtime = sim.runtimes[0].as_ref().expect("runtime");
 		assert_eq!(runtime.category, "hair");
-		assert!((runtime.params.rest_response - 0.8).abs() < 1e-6);
-		assert_eq!(runtime.params.shape_preservation, 0.0);
+		assert!((runtime.joints[0].rest_response - 0.8).abs() < 1e-6);
 		assert_eq!(runtime.joints[0].shape_preservation, 0.0);
 	}
 
@@ -7268,7 +6780,7 @@ mod tests {
 				stiffness: 0.0,
 				pull: 0.5,
 				spring: 0.0,
-				integration_type: Default::default(),
+				integration_type: UnaDynamicsIntegrationType::Vrm0Spring,
 				gravity_power: 0.0,
 				gravity_falloff: 0.0,
 				immobile: 0.0,
@@ -7303,11 +6815,12 @@ mod tests {
 	}
 
 	#[test]
-	fn unphysics_profile_override_applies_after_per_joint_source_samples() {
+	fn profile_scales_multiply_the_values_of_each_joint() {
 		let scene = UnaSceneSnapshot {
 			nodes: vec![
 				node(0.0, Vec3::ZERO, vec![1]),
 				node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![2]),
+				node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![3]),
 				node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![]),
 			],
 			roots: vec![0],
@@ -7345,7 +6858,7 @@ mod tests {
 				writeback_mode: Default::default(),
 				limit: None,
 				interaction: None,
-				bone_node_indices: vec![0, 1, 2],
+				bone_node_indices: vec![0, 1, 2, 3],
 			}],
 			colliders: Vec::new(),
 			..Default::default()
@@ -7354,13 +6867,9 @@ mod tests {
 			overrides: vec![DynamicsCategoryOverride {
 				category: "ears".to_string(),
 				params: DynamicsPhysicsParams {
-					solver: Some(DynamicsSolver::Verlet),
-					damping_half_life_ms: Some(120.0),
-					rest_response: Some(0.25),
-					shape_preservation: Some(0.18),
+					rest_response_scale: Some(0.5),
 					bounce_scale: Some(0.5),
-					motion_coupling: Some(0.3),
-					drag_scale: Some(0.25),
+					motion_coupling_scale: Some(1.5),
 					..Default::default()
 				},
 			}],
@@ -7369,42 +6878,155 @@ mod tests {
 		let sim = DynamicsSimulator::new_with_config(&scene, &settings, Vec::new(), config).expect("sim");
 		let runtime = sim.runtimes[0].as_ref().expect("runtime");
 		assert_eq!(runtime.joints.len(), 2);
-		assert!((runtime.joints[0].shape_preservation - 0.18).abs() < 1e-6);
-		assert!((runtime.joints[1].shape_preservation - 0.18).abs() < 1e-6);
-		assert!((runtime.joints[0].rest_response - 0.25).abs() < 1e-6);
-		assert!((runtime.joints[1].rest_response - 0.25).abs() < 1e-6);
-		assert!((runtime.joints[0].bounce_response - 0.15).abs() < 1e-6);
-		assert!((runtime.joints[1].bounce_response - 0.20).abs() < 1e-6);
-		assert_eq!(runtime.joints[0].damping_half_life_ms, Some(120.0));
-		assert_eq!(runtime.joints[1].damping_half_life_ms, Some(120.0));
-		assert!((runtime.joints[0].drag_force - 0.1).abs() < 1e-6);
-		assert!((runtime.joints[1].drag_force - 0.1).abs() < 1e-6);
-		assert!((runtime.joints[0].parent_motion_follow - 0.3).abs() < 1e-6);
-		assert!((runtime.joints[1].parent_motion_follow - 0.3).abs() < 1e-6);
+		let close = |actual: f32, expected: f32| assert!((actual - expected).abs() < 1e-6, "{actual} {expected}");
+		for (joint, [pull, stiffness, spring, follow]) in runtime.joints.iter().zip([[0.05, 0.7, 0.15, 0.3], [0.1, 0.8, 0.2, 0.6]]) {
+			close(joint.rest_response, pull);
+			close(joint.shape_preservation, stiffness);
+			close(joint.bounce_response, spring);
+			close(joint.parent_motion_follow, follow);
+		}
 		let summaries = sim.response_category_summaries();
 		assert_eq!(summaries.len(), 1);
 		assert_eq!(summaries[0].category, "ears");
-		assert_eq!(summaries[0].group_count, 1);
-		assert_eq!(summaries[0].joint_count, 2);
-		assert!((summaries[0].average_stiffness - 0.18).abs() < 1e-6);
-		assert!((summaries[0].average_pull - 0.25).abs() < 1e-6);
-		assert!((summaries[0].average_shape_preservation - 0.18).abs() < 1e-6);
-		assert!((summaries[0].average_spring - 0.175).abs() < 1e-6);
-		assert!((summaries[0].average_drag_force - 0.1).abs() < 1e-6);
-		assert!((summaries[0].average_damping_half_life_ms.unwrap_or_default() - 120.0).abs() < 1e-6);
-		assert!((summaries[0].average_parent_motion_follow - 0.3).abs() < 1e-6);
-		assert!((summaries[0].average_orientation_follow - 0.054).abs() < 1e-6);
-		let group_summaries = sim.response_group_summaries();
-		assert_eq!(group_summaries.len(), 1);
-		assert_eq!(group_summaries[0].source_id, "physbone:test-ears");
-		assert_eq!(group_summaries[0].category, "ears");
-		assert_eq!(group_summaries[0].joint_count, 2);
-		assert_eq!(group_summaries[0].solver, DynamicsSolver::Verlet);
-		assert!((group_summaries[0].average_stiffness - 0.18).abs() < 1e-6);
-		assert!((group_summaries[0].average_pull - 0.25).abs() < 1e-6);
-		assert!((group_summaries[0].average_shape_preservation - 0.18).abs() < 1e-6);
-		assert!((group_summaries[0].average_damping_half_life_ms.unwrap_or_default() - 120.0).abs() < 1e-6);
-		assert!((group_summaries[0].average_orientation_follow - 0.054).abs() < 1e-6);
+		assert_eq!((summaries[0].group_count, summaries[0].joint_count), (1, 2));
+		close(summaries[0].average_pull, 0.075);
+		close(summaries[0].average_shape_preservation, 0.75);
+		close(summaries[0].average_spring, 0.175);
+		close(summaries[0].average_parent_motion_follow, 0.45);
+		let groups = sim.response_group_summaries();
+		assert_eq!(groups.len(), 1);
+		assert_eq!((groups[0].source_id.as_str(), groups[0].joint_count), ("physbone:test-ears", 2));
+		close(groups[0].average_pull, 0.075);
+	}
+
+	#[test]
+	fn relative_tuning_changes_the_swing_and_keeps_authored_differences() {
+		use std::collections::BTreeMap as Map;
+		let scene = UnaSceneSnapshot {
+			nodes: vec![
+				node(0.0, Vec3::ZERO, vec![1]),
+				node(0.0, Vec3::new(0.0, -0.1, 0.0), vec![2]),
+				node(0.0, Vec3::new(0.0, -0.1, 0.0), vec![3]),
+				node(0.0, Vec3::new(0.0, -0.1, 0.0), vec![]),
+			],
+			roots: vec![0],
+			..Default::default()
+		};
+		let settings = UnaSpringBoneSettings {
+			groups: vec![UnaSpringBoneGroup {
+				enabled: true,
+				category: "hair".to_string(),
+				pull: 0.1,
+				spring: 0.8,
+				drag_force: 0.1,
+				immobile: 0.2,
+				gravity_dir: [0.0, -1.0, 0.0],
+				pull_samples: vec![0.1, 0.05],
+				bone_node_indices: vec![0, 1, 2, 3],
+				..Default::default()
+			}],
+			..Default::default()
+		};
+		let sim = |params: DynamicsPhysicsParams| {
+			let config = DynamicsPhysicsConfig {
+				overrides: vec![DynamicsCategoryOverride { category: "hair".to_string(), params }],
+				..Default::default()
+			};
+			DynamicsSimulator::new_with_config(&scene, &settings, Vec::new(), config.normalized()).expect("sim")
+		};
+		// Push once, then measure how far the tip swings and how far it travels before it rests.
+		let swing = |params: DynamicsPhysicsParams| {
+			let (mut sim, mut scene) = (sim(params), scene.clone());
+			for _ in 0..12 {
+				sim.push([14.0, 0.0, 0.0], 1.0 / 60.0);
+				sim.step(&mut scene, &settings, 1.0 / 60.0);
+			}
+			let mut widths = Vec::new();
+			for _ in 0..240 {
+				sim.step(&mut scene, &settings, 1.0 / 60.0);
+				let tip = sim.runtimes[0].as_ref().unwrap().joints.last().unwrap();
+				widths.push((tip.curr_tail.x).abs());
+			}
+			let widest = widths.iter().copied().fold(0.0, f32::max);
+			(widest, widths.windows(2).map(|w| (w[1] - w[0]).abs()).sum::<f32>())
+		};
+		let scaled = |swing_time: f32, rest: f32, coupling: f32| DynamicsPhysicsParams {
+			swing_time_scale: Some(swing_time),
+			rest_response_scale: Some(rest),
+			motion_coupling_scale: Some(coupling),
+			..Default::default()
+		};
+		let authored = swing(DynamicsPhysicsParams::default());
+		assert_eq!(swing(scaled(1.0, 1.0, 1.0)), authored);
+		assert!(authored.0 > 0.01);
+		let report: Map<&str, _> = [("long", swing(scaled(3.0, 1.0, 1.0))), ("short", swing(scaled(0.3, 1.0, 1.0))), ("strong", swing(scaled(1.0, 2.5, 1.0))), ("loose", swing(scaled(1.0, 0.4, 1.0)))].into();
+		assert!(report["long"].1 > authored.1 && report["short"].1 < authored.1, "{authored:?} {report:?}");
+		assert!(report["strong"].0 < authored.0 && report["loose"].0 > authored.0, "{authored:?} {report:?}");
+		let joints = |sim: &DynamicsSimulator| sim.runtimes[0].as_ref().unwrap().joints.iter().map(|j| (j.rest_response, j.parent_motion_follow)).collect::<Vec<_>>();
+		let (plain, tuned) = (joints(&sim(DynamicsPhysicsParams::default())), joints(&sim(scaled(1.0, 2.0, 0.5))));
+		assert!(plain[0].0 > plain[1].0);
+		for (a, b) in plain.iter().zip(&tuned) {
+			assert!((b.0 - a.0 * 2.0).abs() < 1e-6 && (b.1 - a.1 * 0.5).abs() < 1e-6);
+		}
+	}
+
+	#[test]
+	fn unnamed_ears_are_found_by_their_shape() {
+		let named = |name: &str, at: [f32; 3], children: Vec<usize>| {
+			let mut made = node(0.0, Vec3::from_array(at), children);
+			made.name = Some(name.to_string());
+			made
+		};
+		let scene = UnaSceneSnapshot {
+			nodes: vec![
+				named("Hips", [0.0, 1.0, 0.0], vec![1]),
+				named("J_Bip_C_Head", [0.0, 0.4, 0.0], vec![2, 4, 6]),
+				named("Bone", [0.05, 0.1, 0.0], vec![3]),
+				named("Bone.002", [0.03, 0.15, 0.0], vec![]),
+				named("Bone.010", [0.05, 0.1, 0.0], vec![5]),
+				named("Bone.011", [0.0, -0.15, 0.0], vec![]),
+				named("Bone.020", [0.002, 0.1, 0.0], vec![7]),
+				named("Bone.021", [0.0, 0.12, 0.0], vec![]),
+			],
+			roots: vec![0],
+			..Default::default()
+		};
+		assert!(looks_like_animal_ear(&scene, &[2, 3]));
+		assert!(looks_like_animal_ear(&scene, &[1, 2, 3]), "anchored to the head");
+		assert!(!looks_like_animal_ear(&scene, &[4, 5]), "hanging hair");
+		assert!(!looks_like_animal_ear(&scene, &[6, 7]), "an ahoge in the middle");
+		assert!(!looks_like_animal_ear(&scene, &[0, 1]), "not on the head");
+	}
+
+	#[test]
+	fn new_settings_take_over_a_running_swing() {
+		let scene = UnaSceneSnapshot {
+			nodes: vec![
+				node(0.0, Vec3::ZERO, vec![1]),
+				node(0.0, Vec3::new(0.0, -0.1, 0.0), vec![2]),
+				node(0.0, Vec3::new(0.0, -0.1, 0.0), vec![]),
+			],
+			roots: vec![0],
+			..Default::default()
+		};
+		let settings = UnaSpringBoneSettings {
+			groups: vec![UnaSpringBoneGroup { enabled: true, pull: 0.1, spring: 0.3, bone_node_indices: vec![0, 1, 2], ..Default::default() }],
+			..Default::default()
+		};
+		let make = || DynamicsSimulator::new_with_config(&scene, &settings, Vec::new(), DynamicsPhysicsConfig::default()).expect("sim");
+		let (mut running, mut posed) = (make(), scene.clone());
+		for _ in 0..10 {
+			running.push([14.0, 0.0, 0.0], 1.0 / 60.0);
+			running.step(&mut posed, &settings, 1.0 / 60.0);
+		}
+		let mut next = make();
+		next.carry_motion_from(&running);
+		let mut same = posed.clone();
+		running.step(&mut posed, &settings, 1.0 / 60.0);
+		next.step(&mut same, &settings, 1.0 / 60.0);
+		let tail = |sim: &DynamicsSimulator| sim.runtimes[0].as_ref().unwrap().joints[0].curr_tail;
+		assert!(tail(&running).x.abs() > 0.001);
+		assert_eq!(tail(&running), tail(&next));
 	}
 
 	#[test]
@@ -7433,7 +7055,7 @@ mod tests {
 				stiffness: 1.0,
 				pull: 1.0,
 				spring: 0.0,
-				integration_type: Default::default(),
+				integration_type: UnaDynamicsIntegrationType::Vrm0Spring,
 				gravity_power: 0.0,
 				gravity_falloff: 0.0,
 				immobile: 0.0,
@@ -7489,7 +7111,7 @@ mod tests {
 				stiffness: 1.0,
 				pull: 1.0,
 				spring: 0.0,
-				integration_type: Default::default(),
+				integration_type: UnaDynamicsIntegrationType::Vrm0Spring,
 				gravity_power: 0.0,
 				gravity_falloff: 0.0,
 				immobile: 0.0,
@@ -7820,6 +7442,7 @@ mod tests {
 					stretch_motion: None,
 					max_stretch_samples: vec![0.1, 0.5],
 					max_squish_samples: vec![0.2, 0.4],
+					limit_rotation_samples: Vec::new(),
 					stretch_motion_samples: vec![0.25, 0.75],
 				}),
 				interaction: None,
@@ -7841,46 +7464,33 @@ mod tests {
 	}
 
 	#[test]
-	fn dynamics_stretch_override_scales_range_and_replaces_motion() {
+	fn dynamics_stretch_scale_multiplies_the_authored_range() {
 		let mut limit = UnaDynamicsLimit {
 			max_stretch: 0.25,
 			max_squish: 0.1,
 			stretch_motion: Some(0.0),
 			max_stretch_samples: vec![0.2],
 			max_squish_samples: vec![0.05],
+			limit_rotation_samples: Vec::new(),
 			stretch_motion_samples: vec![0.0],
 			..Default::default()
 		};
 		let params = ResolvedDynamicsPhysicsParams {
-			solver: DynamicsSolver::Verlet,
-			damping_half_life_ms: None,
-			rest_response_override: None,
-			shape_preservation_override: None,
 			bounce_scale: 1.0,
-			source_shape_preservation_scale: 1.0,
-			source_rest_response_scale: 1.0,
-			source_bounce_response_scale: 1.0,
-			shape_preservation: 0.0,
-			rest_response: 0.0,
-			bounce_response: 0.0,
-			xpbd_compliance: 0.0,
 			stretch_range_scale: 2.0,
-			stretch_motion_override: Some(0.5),
 			gravity_scale: 1.0,
-			gravity_falloff: 0.0,
-			immobile: 0.0,
-			immobile_type: Default::default(),
-			motion_coupling_override: None,
 			drag_scale: 1.0,
-			constraint_iterations: 1,
+			swing_time_scale: 1.0,
+			rest_response_scale: 1.0,
+			motion_coupling_scale: 1.0,
 		};
 		apply_dynamics_limit_overrides(&mut limit, &params);
 		assert_eq!(limit.max_stretch, 0.5);
 		assert_eq!(limit.max_squish, 0.2);
 		assert_eq!(limit.max_stretch_samples, vec![0.4]);
 		assert_eq!(limit.max_squish_samples, vec![0.1]);
-		assert_eq!(limit.stretch_motion, Some(0.5));
-		assert!(limit.stretch_motion_samples.is_empty());
+		assert_eq!(limit.stretch_motion, Some(0.0));
+		assert_eq!(limit.stretch_motion_samples, vec![0.0]);
 	}
 
 	#[test]
@@ -8133,14 +7743,7 @@ mod tests {
 			overrides: vec![DynamicsCategoryOverride {
 				category: "ears".to_string(),
 				params: DynamicsPhysicsParams {
-					solver: Some(DynamicsSolver::Xpbd),
-					damping_half_life_ms: Some(90.0),
-					rest_response: Some(0.5),
-					bounce_scale: None,
-					xpbd_compliance: Some(0.025),
-					gravity_scale: None,
-					drag_scale: None,
-					constraint_iterations: Some(8),
+					rest_response_scale: Some(0.5),
 					..Default::default()
 				},
 			}],
@@ -8148,11 +7751,8 @@ mod tests {
 		};
 		let sim = DynamicsSimulator::new_with_config(&scene, &settings, Vec::new(), config).expect("sim");
 		let rt = sim.runtimes[0].as_ref().expect("runtime");
-		assert_eq!(rt.params.solver, DynamicsSolver::Xpbd);
-		assert_eq!(rt.params.damping_half_life_ms, Some(90.0));
-		assert_eq!(rt.params.rest_response, 0.5);
-		assert_eq!(rt.params.xpbd_compliance, 0.025);
-		assert_eq!(rt.params.constraint_iterations, 8);
+		assert_eq!(rt.params.rest_response_scale, 0.5);
+		assert!((rt.joints[0].rest_response - 0.05).abs() < 1e-6);
 	}
 
 	#[test]
@@ -8696,8 +8296,8 @@ mod tests {
 		let sim = DynamicsSimulator::new(&scene, &settings).expect("sim");
 		let runtime = sim.runtimes[0].as_ref().expect("runtime");
 		assert_eq!(runtime.category, "soft_body");
-		assert!((runtime.joints[0].parent_motion_follow - 0.77).abs() < 1e-6);
-		assert!((runtime.joints.last().expect("tip").parent_motion_follow - 0.77).abs() < 1e-6);
+		assert!((runtime.joints[0].parent_motion_follow - 0.8).abs() < 1e-6);
+		assert!((runtime.joints.last().expect("tip").parent_motion_follow - 0.8).abs() < 1e-6);
 		assert!(
 			runtime.joints.last().expect("tip").bounce_response < 0.60,
 			"soft body should keep bounce below a saturated inertia-retention response: bounce={}",
@@ -8818,7 +8418,7 @@ mod tests {
 			overrides: vec![DynamicsCategoryOverride {
 				category: "ears".to_string(),
 				params: DynamicsPhysicsParams {
-					rest_response: Some(0.45),
+					rest_response_scale: Some(0.45),
 					bounce_scale: Some(0.8),
 					..Default::default()
 				},
@@ -8828,9 +8428,9 @@ mod tests {
 					name: "all ear test groups".to_string(),
 					source_id_contains: vec!["ear".to_string()],
 					params: DynamicsPhysicsParams {
-						rest_response: Some(0.22),
-						shape_preservation: Some(0.11),
-						motion_coupling: Some(0.33),
+						rest_response_scale: Some(0.22),
+						gravity_scale: Some(0.11),
+						motion_coupling_scale: Some(0.33),
 						..Default::default()
 					},
 					..Default::default()
@@ -8839,7 +8439,7 @@ mod tests {
 					name: "left later override".to_string(),
 					source_id_regex: vec![r"left-.+$".to_string()],
 					params: DynamicsPhysicsParams {
-						rest_response: Some(0.18),
+						rest_response_scale: Some(0.18),
 						bounce_scale: Some(0.5),
 						..Default::default()
 					},
@@ -8849,7 +8449,7 @@ mod tests {
 					name: "right regex".to_string(),
 					source_id_regex: vec![r"right-.+$".to_string()],
 					params: DynamicsPhysicsParams {
-						rest_response: Some(0.19),
+						rest_response_scale: Some(0.19),
 						bounce_scale: Some(0.6),
 						..Default::default()
 					},
@@ -8859,7 +8459,7 @@ mod tests {
 					name: "broken regex".to_string(),
 					source_id_regex: vec!["(".to_string()],
 					params: DynamicsPhysicsParams {
-						motion_coupling: Some(0.01),
+						motion_coupling_scale: Some(0.01),
 						..Default::default()
 					},
 					..Default::default()
@@ -8868,7 +8468,7 @@ mod tests {
 					name: "missing cape".to_string(),
 					source_id_contains: vec!["cape".to_string()],
 					params: DynamicsPhysicsParams {
-						rest_response: Some(0.01),
+						rest_response_scale: Some(0.01),
 						..Default::default()
 					},
 					..Default::default()
@@ -8878,17 +8478,16 @@ mod tests {
 				DynamicsGroupOverride {
 					source_id: "physbone:right-ear".to_string(),
 					params: DynamicsPhysicsParams {
-						solver: Some(DynamicsSolver::Xpbd),
-						rest_response: Some(0.08),
+						rest_response_scale: Some(0.08),
 						bounce_scale: Some(0.25),
-						motion_coupling: Some(0.2),
+						motion_coupling_scale: Some(0.2),
 						..Default::default()
 					},
 				},
 				DynamicsGroupOverride {
 					source_id: "physbone:missing".to_string(),
 					params: DynamicsPhysicsParams {
-						rest_response: Some(0.99),
+						rest_response_scale: Some(0.99),
 						..Default::default()
 					},
 				},
@@ -8898,15 +8497,14 @@ mod tests {
 		let sim = DynamicsSimulator::new_with_config(&scene, &settings, Vec::new(), config).expect("sim");
 		let left = sim.runtimes[0].as_ref().expect("left");
 		let right = sim.runtimes[1].as_ref().expect("right");
-		assert_eq!(left.params.solver, DynamicsSolver::Verlet);
-		assert_eq!(left.params.rest_response, 0.18);
-		assert_eq!(left.params.shape_preservation, 0.11);
-		assert!((left.params.bounce_response - 0.4 * 0.5).abs() < 1e-6);
-		assert_eq!(left.joints[0].parent_motion_follow, 0.33);
-		assert_eq!(right.params.solver, DynamicsSolver::Xpbd);
-		assert_eq!(right.params.rest_response, 0.08);
-		assert!((right.params.bounce_response - 0.4 * 0.25).abs() < 1e-6);
-		assert_eq!(right.joints[0].parent_motion_follow, 0.2);
+		assert_eq!(left.params.rest_response_scale, 0.18);
+		assert_eq!(left.params.gravity_scale, 0.11);
+		assert_eq!(left.params.bounce_scale, 0.5);
+		assert_eq!(left.params.motion_coupling_scale, 0.33);
+		assert_eq!(right.params.rest_response_scale, 0.08);
+		assert_eq!(right.params.bounce_scale, 0.25);
+		assert_eq!(right.params.motion_coupling_scale, 0.2);
+		assert!((right.joints[0].rest_response - 0.2 * 0.08).abs() < 1e-6);
 		let summaries = sim.response_group_summaries();
 		let category_summaries = sim.response_category_summaries();
 		let ears_category = category_summaries
@@ -9017,7 +8615,7 @@ mod tests {
 					name: "chain sleeve".to_string(),
 					source_id_contains: vec!["sleeve".to_string()],
 					params: DynamicsPhysicsParams {
-						rest_response: Some(0.07),
+						rest_response_scale: Some(0.07),
 						..Default::default()
 					},
 					..Default::default()
@@ -9026,7 +8624,7 @@ mod tests {
 					name: "comment cloth panel".to_string(),
 					source_id_regex: vec!["cloth_panel".to_string()],
 					params: DynamicsPhysicsParams {
-						rest_response: Some(0.11),
+						rest_response_scale: Some(0.11),
 						..Default::default()
 					},
 					..Default::default()
@@ -9037,8 +8635,8 @@ mod tests {
 		let sim = DynamicsSimulator::new_with_config(&scene, &settings, Vec::new(), config).expect("sim");
 		let first = sim.runtimes[0].as_ref().expect("first");
 		let second = sim.runtimes[1].as_ref().expect("second");
-		assert_eq!(first.params.rest_response, 0.07);
-		assert_eq!(second.params.rest_response, 0.11);
+		assert_eq!(first.params.rest_response_scale, 0.07);
+		assert_eq!(second.params.rest_response_scale, 0.11);
 		let summaries = sim.response_group_summaries();
 		assert_eq!(
 			summaries
@@ -9059,356 +8657,8 @@ mod tests {
 	}
 
 	#[test]
-	fn unphysics_rest_response_and_shape_preservation_are_independent_terms() {
-		let scene = UnaSceneSnapshot {
-			nodes: vec![node(0.0, Vec3::ZERO, vec![1]), node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![])],
-			roots: vec![0],
-			..Default::default()
-		};
-		let settings = UnaSpringBoneSettings {
-			groups: vec![UnaSpringBoneGroup {
-				interaction_chain_start_index: 0,
-				source_kind: un_avatar_core::UnaDynamicsSourceKind::VrcPhysBone,
-				enabled: true,
-				source_id: String::new(),
-				comment: "ears".to_string(),
-				category: "ears".to_string(),
-				stiffness: 0.228,
-				pull: 0.183,
-				spring: 0.75,
-				integration_type: UnaDynamicsIntegrationType::VrcAdvanced,
-				gravity_power: 0.0,
-				gravity_falloff: 0.0,
-				immobile: 0.0,
-				immobile_type: Default::default(),
-				gravity_dir: [0.0, -1.0, 0.0],
-				drag_force: 0.4,
-				center_node: None,
-				hit_radius: 0.0,
-				hit_radius_samples: Vec::new(),
-				stiffness_samples: Vec::new(),
-				pull_samples: Vec::new(),
-				spring_samples: Vec::new(),
-				gravity_power_samples: Vec::new(),
-				gravity_falloff_samples: Vec::new(),
-				immobile_samples: Vec::new(),
-				max_angle_x_samples: Vec::new(),
-				max_angle_z_samples: Vec::new(),
-				writeback_mode: Default::default(),
-				limit: None,
-				interaction: None,
-				bone_node_indices: vec![0, 1],
-			}],
-			colliders: Vec::new(),
-			..Default::default()
-		};
-		let config = DynamicsPhysicsConfig {
-			overrides: vec![DynamicsCategoryOverride {
-				category: "ears".to_string(),
-				params: DynamicsPhysicsParams {
-					solver: Some(DynamicsSolver::Verlet),
-					damping_half_life_ms: None,
-					stiffness_hz: Some(0.02),
-					shape_preservation: Some(0.03),
-					bounce_scale: Some(0.25),
-					xpbd_compliance: None,
-					gravity_scale: None,
-					drag_scale: None,
-					constraint_iterations: None,
-					..Default::default()
-				},
-			}],
-			..Default::default()
-		};
-		let sim = DynamicsSimulator::new_with_config(&scene, &settings, Vec::new(), config).expect("sim");
-		let rt = sim.runtimes[0].as_ref().expect("runtime");
-		assert!((rt.params.rest_response - 0.02).abs() < 1e-6);
-		assert!((rt.params.shape_preservation - 0.03).abs() < 1e-6);
-		assert!((rt.joints[0].shape_preservation - 0.03).abs() < 1e-6);
-		assert!((rt.params.bounce_response - 0.1875).abs() < 1e-6);
-	}
-
-	#[test]
-	fn unphysics_legacy_stiffness_hz_override_lowers_to_normalized_rest_response() {
-		let scene = UnaSceneSnapshot {
-			nodes: vec![node(0.0, Vec3::ZERO, vec![1]), node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![])],
-			roots: vec![0],
-			..Default::default()
-		};
-		let settings = UnaSpringBoneSettings {
-			groups: vec![UnaSpringBoneGroup {
-				interaction_chain_start_index: 0,
-				source_kind: Default::default(),
-				enabled: true,
-				source_id: String::new(),
-				comment: "hair".to_string(),
-				category: "hair".to_string(),
-				stiffness: 0.05,
-				pull: 0.05,
-				spring: 0.0,
-				integration_type: Default::default(),
-				gravity_power: 0.0,
-				gravity_falloff: 0.0,
-				immobile: 0.0,
-				immobile_type: Default::default(),
-				gravity_dir: [0.0, -1.0, 0.0],
-				drag_force: 0.2,
-				center_node: None,
-				hit_radius: 0.0,
-				hit_radius_samples: Vec::new(),
-				stiffness_samples: Vec::new(),
-				pull_samples: Vec::new(),
-				spring_samples: Vec::new(),
-				gravity_power_samples: Vec::new(),
-				gravity_falloff_samples: Vec::new(),
-				immobile_samples: Vec::new(),
-				max_angle_x_samples: Vec::new(),
-				max_angle_z_samples: Vec::new(),
-				writeback_mode: Default::default(),
-				limit: None,
-				interaction: None,
-				bone_node_indices: vec![0, 1],
-			}],
-			colliders: Vec::new(),
-			..Default::default()
-		};
-		let config = DynamicsPhysicsConfig {
-			overrides: vec![DynamicsCategoryOverride {
-				category: "hair".to_string(),
-				params: DynamicsPhysicsParams {
-					stiffness_hz: Some(12.0),
-					shape_preservation: Some(0.03),
-					..Default::default()
-				},
-			}],
-			..Default::default()
-		};
-		let sim = DynamicsSimulator::new_with_config(&scene, &settings, Vec::new(), config).expect("sim");
-		let rt = sim.runtimes[0].as_ref().expect("runtime");
-
-		assert!((rt.params.rest_response - 0.2).abs() < 1e-6);
-		assert!((rt.params.shape_preservation - 0.03).abs() < 1e-6);
-		assert!((rt.joints[0].rest_response - 0.2).abs() < 1e-6);
-		assert!((rt.joints[0].shape_preservation - 0.03).abs() < 1e-6);
-	}
-
-	#[test]
-	fn unphysics_xpbd_rest_response_override_updates_implicit_compliance() {
-		fn resolved_compliance(rest_response: f32) -> f32 {
-			let scene = UnaSceneSnapshot {
-				nodes: vec![node(0.0, Vec3::ZERO, vec![1]), node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![])],
-				roots: vec![0],
-				..Default::default()
-			};
-			let settings = UnaSpringBoneSettings {
-				groups: vec![UnaSpringBoneGroup {
-					interaction_chain_start_index: 0,
-					source_kind: un_avatar_core::UnaDynamicsSourceKind::VrcPhysBone,
-					enabled: true,
-					source_id: String::new(),
-					comment: "ears".to_string(),
-					category: "ears".to_string(),
-					stiffness: 0.6,
-					pull: 0.6,
-					spring: 0.5,
-					integration_type: UnaDynamicsIntegrationType::VrcAdvanced,
-					gravity_power: 0.0,
-					gravity_falloff: 0.0,
-					immobile: 0.0,
-					immobile_type: Default::default(),
-					gravity_dir: [0.0, -1.0, 0.0],
-					drag_force: 0.2,
-					center_node: None,
-					hit_radius: 0.0,
-					hit_radius_samples: Vec::new(),
-					stiffness_samples: Vec::new(),
-					pull_samples: Vec::new(),
-					spring_samples: Vec::new(),
-					gravity_power_samples: Vec::new(),
-					gravity_falloff_samples: Vec::new(),
-					immobile_samples: Vec::new(),
-					max_angle_x_samples: Vec::new(),
-					max_angle_z_samples: Vec::new(),
-					writeback_mode: Default::default(),
-					limit: None,
-					interaction: None,
-					bone_node_indices: vec![0, 1],
-				}],
-				..Default::default()
-			};
-			let config = DynamicsPhysicsConfig {
-				overrides: vec![DynamicsCategoryOverride {
-					category: "ears".to_string(),
-					params: DynamicsPhysicsParams {
-						solver: Some(DynamicsSolver::Xpbd),
-						rest_response: Some(rest_response),
-						..Default::default()
-					},
-				}],
-				..Default::default()
-			};
-			let sim = DynamicsSimulator::new_with_config(&scene, &settings, Vec::new(), config).expect("sim");
-			sim.runtimes[0].as_ref().expect("runtime").params.xpbd_compliance
-		}
-
-		let soft = resolved_compliance(0.03);
-		let firm = resolved_compliance(0.30);
-		assert!(
-			soft > firm * 10.0,
-			"XPBD implicit compliance must follow UNPhysics rest_response override: soft={soft} firm={firm}"
-		);
-	}
-
-	#[test]
-	fn unphysics_xpbd_rest_response_sets_softness_floor_for_explicit_compliance() {
-		let scene = UnaSceneSnapshot {
-			nodes: vec![node(0.0, Vec3::ZERO, vec![1]), node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![])],
-			roots: vec![0],
-			..Default::default()
-		};
-		let settings = UnaSpringBoneSettings {
-			groups: vec![UnaSpringBoneGroup {
-				interaction_chain_start_index: 0,
-				source_kind: un_avatar_core::UnaDynamicsSourceKind::VrcPhysBone,
-				enabled: true,
-				source_id: String::new(),
-				comment: "ears".to_string(),
-				category: "ears".to_string(),
-				stiffness: 0.6,
-				pull: 0.6,
-				spring: 0.5,
-				integration_type: UnaDynamicsIntegrationType::VrcAdvanced,
-				gravity_power: 0.0,
-				gravity_falloff: 0.0,
-				immobile: 0.0,
-				immobile_type: Default::default(),
-				gravity_dir: [0.0, -1.0, 0.0],
-				drag_force: 0.2,
-				center_node: None,
-				hit_radius: 0.0,
-				hit_radius_samples: Vec::new(),
-				stiffness_samples: Vec::new(),
-				pull_samples: Vec::new(),
-				spring_samples: Vec::new(),
-				gravity_power_samples: Vec::new(),
-				gravity_falloff_samples: Vec::new(),
-				immobile_samples: Vec::new(),
-				max_angle_x_samples: Vec::new(),
-				max_angle_z_samples: Vec::new(),
-				writeback_mode: Default::default(),
-				limit: None,
-				interaction: None,
-				bone_node_indices: vec![0, 1],
-			}],
-			..Default::default()
-		};
-		let rest_response = 0.03;
-		let config = DynamicsPhysicsConfig {
-			overrides: vec![DynamicsCategoryOverride {
-				category: "ears".to_string(),
-				params: DynamicsPhysicsParams {
-					solver: Some(DynamicsSolver::Xpbd),
-					rest_response: Some(rest_response),
-					xpbd_compliance: Some(0.0001),
-					..Default::default()
-				},
-			}],
-			..Default::default()
-		};
-		let sim = DynamicsSimulator::new_with_config(&scene, &settings, Vec::new(), config).expect("sim");
-		let resolved = sim.runtimes[0].as_ref().expect("runtime").params.xpbd_compliance;
-		let floor = convert_unphysics_rest_response_to_xpbd_compliance(rest_response);
-		assert!(
-			(resolved - floor).abs() < 1e-6,
-			"XPBD explicit compliance must not harden past UNPhysics rest_response softness floor: resolved={resolved} floor={floor}"
-		);
-	}
-
-	#[test]
-	fn unphysics_xpbd_rest_response_floor_changes_solver_output_with_hard_explicit_compliance() {
-		fn remaining_deflection_after_recovery(rest_response: f32) -> f32 {
-			let mut scene = UnaSceneSnapshot {
-				nodes: vec![
-					node(0.0, Vec3::ZERO, vec![1]),
-					node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![2]),
-					node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![]),
-				],
-				roots: vec![0],
-				..Default::default()
-			};
-			let settings = UnaSpringBoneSettings {
-				groups: vec![UnaSpringBoneGroup {
-					interaction_chain_start_index: 0,
-					source_kind: un_avatar_core::UnaDynamicsSourceKind::VrcPhysBone,
-					enabled: true,
-					source_id: String::new(),
-					comment: "profile-adjustable xpbd ears".to_string(),
-					category: "ears".to_string(),
-					stiffness: 0.6,
-					pull: 0.6,
-					spring: 0.55,
-					integration_type: UnaDynamicsIntegrationType::VrcAdvanced,
-					gravity_power: 0.0,
-					gravity_falloff: 0.0,
-					immobile: 0.0,
-					immobile_type: Default::default(),
-					gravity_dir: [0.0, -1.0, 0.0],
-					drag_force: 0.25,
-					center_node: None,
-					hit_radius: 0.0,
-					hit_radius_samples: Vec::new(),
-					stiffness_samples: Vec::new(),
-					pull_samples: Vec::new(),
-					spring_samples: Vec::new(),
-					gravity_power_samples: Vec::new(),
-					gravity_falloff_samples: Vec::new(),
-					immobile_samples: Vec::new(),
-					max_angle_x_samples: Vec::new(),
-					max_angle_z_samples: Vec::new(),
-					writeback_mode: Default::default(),
-					limit: None,
-					interaction: None,
-					bone_node_indices: vec![0, 1, 2],
-				}],
-				..Default::default()
-			};
-			let config = DynamicsPhysicsConfig {
-				overrides: vec![DynamicsCategoryOverride {
-					category: "ears".to_string(),
-					params: DynamicsPhysicsParams {
-						solver: Some(DynamicsSolver::Xpbd),
-						rest_response: Some(rest_response),
-						xpbd_compliance: Some(0.0001),
-						bounce_scale: Some(0.4),
-						motion_coupling: Some(0.35),
-						constraint_iterations: Some(6),
-						..Default::default()
-					},
-				}],
-				..Default::default()
-			};
-			let mut sim = DynamicsSimulator::new_with_config(&scene, &settings, Vec::new(), config).expect("sim");
-			scene.nodes[0].transform = Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2).to_cols_array();
-			sim.step(&mut scene, &settings, 1.0 / 60.0);
-			let rest_after_turn = Vec3::new(-2.0, 0.0, 0.0);
-			for _ in 0..45 {
-				sim.step(&mut scene, &settings, 1.0 / 60.0);
-			}
-			let tip = world_from_snapshot(&scene)[2].transform_point3(Vec3::ZERO);
-			tip.distance(rest_after_turn)
-		}
-
-		let soft = remaining_deflection_after_recovery(0.03);
-		let firm = remaining_deflection_after_recovery(0.30);
-		assert!(
-			soft > firm * 1.4,
-			"XPBD solver output must remain profile-adjustable even with hard explicit compliance: soft={soft} firm={firm}"
-		);
-	}
-
-	#[test]
 	fn unphysics_bounce_scale_changes_solver_output() {
-		fn residual_velocity_with_bounce_scale(bounce_scale: f32) -> f32 {
+		fn overshoot_with_bounce_scale(bounce_scale: f32) -> f32 {
 			let mut scene = UnaSceneSnapshot {
 				nodes: vec![
 					node(0.0, Vec3::ZERO, vec![1]),
@@ -9458,8 +8708,6 @@ mod tests {
 				overrides: vec![DynamicsCategoryOverride {
 					category: "ears".to_string(),
 					params: DynamicsPhysicsParams {
-						solver: Some(DynamicsSolver::Verlet),
-						stiffness_hz: Some(0.12),
 						bounce_scale: Some(bounce_scale),
 						..Default::default()
 					},
@@ -9472,113 +8720,21 @@ mod tests {
 				scene.nodes[0].transform = Mat4::from_rotation_z(angle).to_cols_array();
 				sim.step(&mut scene, &settings, 1.0 / 60.0);
 			}
-			for _ in 0..12 {
+			// The chain ends the turn along -X, so it has gone past its rest pose when it is below.
+			let mut overshoot = 0.0_f32;
+			for _ in 0..60 {
 				sim.step(&mut scene, &settings, 1.0 / 60.0);
+				let tail = sim.runtimes[0].as_ref().unwrap().joints.last().unwrap().curr_tail;
+				overshoot = overshoot.max(-tail.y);
 			}
-			sim.runtimes[0]
-				.as_ref()
-				.expect("runtime")
-				.joints
-				.last()
-				.expect("joint")
-				.prev_velocity
-				.length()
+			overshoot
 		}
 
-		let low_bounce = residual_velocity_with_bounce_scale(0.0);
-		let high_bounce = residual_velocity_with_bounce_scale(1.0);
+		let low_bounce = overshoot_with_bounce_scale(0.0);
+		let high_bounce = overshoot_with_bounce_scale(1.0);
 		assert!(
-			high_bounce > low_bounce * 1.2,
+			low_bounce < 1e-3 && high_bounce > 0.05,
 			"UNPhysics bounce_scale should affect solver output: low={low_bounce} high={high_bounce}"
-		);
-	}
-
-	#[test]
-	fn unphysics_damping_half_life_changes_residual_motion() {
-		fn residual_velocity_with_half_life(damping_half_life_ms: f32) -> f32 {
-			let mut scene = UnaSceneSnapshot {
-				nodes: vec![
-					node(0.0, Vec3::ZERO, vec![1]),
-					node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![2]),
-					node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![]),
-				],
-				roots: vec![0],
-				..Default::default()
-			};
-			let settings = UnaSpringBoneSettings {
-				groups: vec![UnaSpringBoneGroup {
-					interaction_chain_start_index: 0,
-					source_kind: Default::default(),
-					enabled: true,
-					source_id: String::new(),
-					comment: "cloth".to_string(),
-					category: "cloth".to_string(),
-					stiffness: 0.12,
-					pull: 0.10,
-					spring: 0.8,
-					integration_type: Default::default(),
-					gravity_power: 0.0,
-					gravity_falloff: 0.0,
-					immobile: 0.0,
-					immobile_type: Default::default(),
-					gravity_dir: [0.0, -1.0, 0.0],
-					drag_force: 0.02,
-					center_node: None,
-					hit_radius: 0.0,
-					hit_radius_samples: Vec::new(),
-					stiffness_samples: Vec::new(),
-					pull_samples: Vec::new(),
-					spring_samples: Vec::new(),
-					gravity_power_samples: Vec::new(),
-					gravity_falloff_samples: Vec::new(),
-					immobile_samples: Vec::new(),
-					max_angle_x_samples: Vec::new(),
-					max_angle_z_samples: Vec::new(),
-					writeback_mode: Default::default(),
-					limit: None,
-					interaction: None,
-					bone_node_indices: vec![0, 1, 2],
-				}],
-				..Default::default()
-			};
-			let config = DynamicsPhysicsConfig {
-				overrides: vec![DynamicsCategoryOverride {
-					category: "cloth".to_string(),
-					params: DynamicsPhysicsParams {
-						solver: Some(DynamicsSolver::Verlet),
-						damping_half_life_ms: Some(damping_half_life_ms),
-						rest_response: Some(0.10),
-						shape_preservation: Some(0.03),
-						bounce_scale: Some(1.0),
-						motion_coupling: Some(0.25),
-						..Default::default()
-					},
-				}],
-				..Default::default()
-			};
-			let mut sim = DynamicsSimulator::new_with_config(&scene, &settings, Vec::new(), config).expect("sim");
-			for frame in 1..=18 {
-				let angle = std::f32::consts::FRAC_PI_2 * frame as f32 / 18.0;
-				scene.nodes[0].transform = Mat4::from_rotation_z(angle).to_cols_array();
-				sim.step(&mut scene, &settings, 1.0 / 60.0);
-			}
-			for _ in 0..45 {
-				sim.step(&mut scene, &settings, 1.0 / 60.0);
-			}
-			sim.runtimes[0]
-				.as_ref()
-				.expect("runtime")
-				.joints
-				.iter()
-				.map(|joint| joint.prev_velocity.length())
-				.sum()
-		}
-
-		let strong_damping = residual_velocity_with_half_life(40.0);
-		let weak_damping = residual_velocity_with_half_life(800.0);
-		assert!(
-			strong_damping < weak_damping * 0.65,
-			"damping half-life should reduce residual motion: strong={strong_damping} weak={weak_damping}"
 		);
 	}
 
@@ -9600,7 +8756,7 @@ mod tests {
 				stiffness: 0.1,
 				pull: 0.1,
 				spring: 0.0,
-				integration_type: Default::default(),
+				integration_type: UnaDynamicsIntegrationType::Vrm0Spring,
 				gravity_power: 1.0,
 				gravity_falloff: 0.0,
 				immobile: 0.0,
@@ -9629,77 +8785,11 @@ mod tests {
 		let sim = DynamicsSimulator::new(&scene, &settings).expect("sim");
 		let rt = sim.runtimes[0].as_ref().expect("runtime");
 		assert_eq!(sim.physics.simulation_hz, 60.0);
-		assert_eq!(rt.params.damping_half_life_ms, None);
-		assert!((rt.params.rest_response - 0.1).abs() < 1e-6);
-		assert_eq!(rt.params.bounce_response, 0.0);
-		assert!((rt.params.xpbd_compliance - convert_unphysics_response_to_xpbd_compliance(0.1)).abs() < 1e-6);
-		assert_eq!(rt.params.gravity_scale, 1.0);
-		assert_eq!(rt.params.gravity_falloff, 0.0);
-		assert_eq!(rt.params.immobile, 0.0);
-		assert_eq!(rt.params.drag_scale, 1.0);
-	}
-
-	#[test]
-	fn vrc_advanced_uses_default_damping_without_overriding_explicit_profile() {
-		let scene = UnaSceneSnapshot {
-			nodes: vec![node(0.0, Vec3::ZERO, vec![1]), node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![])],
-			roots: vec![0],
-			..Default::default()
-		};
-		let settings = UnaSpringBoneSettings {
-			groups: vec![UnaSpringBoneGroup {
-				interaction_chain_start_index: 0,
-				source_kind: un_avatar_core::UnaDynamicsSourceKind::VrcPhysBone,
-				enabled: true,
-				source_id: "physbone:test/advanced".to_string(),
-				comment: String::new(),
-				category: String::new(),
-				stiffness: 0.1,
-				pull: 0.1,
-				spring: 0.0,
-				integration_type: UnaDynamicsIntegrationType::VrcAdvanced,
-				gravity_power: 1.0,
-				gravity_falloff: 0.0,
-				immobile: 0.0,
-				immobile_type: Default::default(),
-				gravity_dir: [0.0, -1.0, 0.0],
-				drag_force: 0.3,
-				center_node: None,
-				hit_radius: 0.0,
-				hit_radius_samples: Vec::new(),
-				stiffness_samples: Vec::new(),
-				pull_samples: Vec::new(),
-				spring_samples: Vec::new(),
-				gravity_power_samples: Vec::new(),
-				gravity_falloff_samples: Vec::new(),
-				immobile_samples: Vec::new(),
-				max_angle_x_samples: Vec::new(),
-				max_angle_z_samples: Vec::new(),
-				writeback_mode: Default::default(),
-				limit: None,
-				interaction: None,
-				bone_node_indices: vec![0, 1],
-			}],
-			..Default::default()
-		};
-
-		let sim = DynamicsSimulator::new(&scene, &settings).expect("sim");
-		let rt = sim.runtimes[0].as_ref().expect("runtime");
-		assert_eq!(rt.joints[0].damping_half_life_ms, Some(80.0));
-
-		let config = DynamicsPhysicsConfig {
-			group_overrides: vec![DynamicsGroupOverride {
-				source_id: "physbone:test/advanced".to_string(),
-				params: DynamicsPhysicsParams {
-					damping_half_life_ms: Some(140.0),
-					..Default::default()
-				},
-			}],
-			..Default::default()
-		};
-		let sim = DynamicsSimulator::new_with_config(&scene, &settings, Vec::new(), config).expect("sim");
-		let rt = sim.runtimes[0].as_ref().expect("runtime");
-		assert_eq!(rt.joints[0].damping_half_life_ms, Some(140.0));
+		assert!((rt.joints[0].rest_response - 0.1).abs() < 1e-6);
+		assert_eq!(rt.joints[0].bounce_response, 0.0);
+		assert_eq!(rt.joints[0].gravity_power, 1.0);
+		assert_eq!(rt.joints[0].drag_force, 0.3);
+		assert_eq!(rt.joints[0].parent_motion_follow, 0.0);
 	}
 
 	#[test]
@@ -9748,186 +8838,10 @@ mod tests {
 		};
 		let sim = DynamicsSimulator::new(&scene, &settings).expect("sim");
 		let rt = sim.runtimes[0].as_ref().expect("runtime");
-		assert!((rt.params.rest_response - 0.25).abs() < 1e-6);
-		assert!((rt.params.bounce_response - 0.15).abs() < 1e-6);
-		assert_eq!(rt.params.gravity_falloff, 0.6);
-		assert_eq!(rt.params.immobile, 0.35);
-	}
-
-	#[test]
-	fn legacy_compat_solver_aliases_deserialize_as_verlet() {
-		assert_eq!(
-			serde_json::from_str::<DynamicsSolver>("\"compat_univrm\"").expect("compat_univrm"),
-			DynamicsSolver::Verlet
-		);
-		assert_eq!(
-			serde_json::from_str::<DynamicsSolver>("\"compat_euler\"").expect("compat_euler"),
-			DynamicsSolver::Verlet
-		);
-	}
-
-	#[test]
-	fn xpbd_compliance_changes_solver_response() {
-		let base_scene = UnaSceneSnapshot {
-			nodes: vec![
-				node(0.0, Vec3::ZERO, vec![1]),
-				node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![2]),
-				node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![]),
-			],
-			roots: vec![0],
-			..Default::default()
-		};
-		let settings = UnaSpringBoneSettings {
-			groups: vec![UnaSpringBoneGroup {
-				interaction_chain_start_index: 0,
-				source_kind: Default::default(),
-				enabled: true,
-				source_id: String::new(),
-				comment: String::new(),
-				category: String::new(),
-				stiffness: 0.8,
-				pull: 0.8,
-				spring: 0.0,
-				integration_type: Default::default(),
-				gravity_power: 1.0,
-				gravity_falloff: 0.0,
-				immobile: 0.0,
-				immobile_type: Default::default(),
-				gravity_dir: [1.0, -1.0, 0.0],
-				drag_force: 0.2,
-				center_node: None,
-				hit_radius: 0.0,
-				hit_radius_samples: Vec::new(),
-				stiffness_samples: Vec::new(),
-				pull_samples: Vec::new(),
-				spring_samples: Vec::new(),
-				gravity_power_samples: Vec::new(),
-				gravity_falloff_samples: Vec::new(),
-				immobile_samples: Vec::new(),
-				max_angle_x_samples: Vec::new(),
-				max_angle_z_samples: Vec::new(),
-				writeback_mode: Default::default(),
-				limit: None,
-				interaction: None,
-				bone_node_indices: vec![0, 1, 2],
-			}],
-			colliders: Vec::new(),
-			..Default::default()
-		};
-		let xpbd_config = |xpbd_compliance| DynamicsPhysicsConfig {
-			overrides: vec![DynamicsCategoryOverride {
-				category: "other".to_string(),
-				params: DynamicsPhysicsParams {
-					solver: Some(DynamicsSolver::Xpbd),
-					bounce_scale: None,
-					xpbd_compliance: Some(xpbd_compliance),
-					constraint_iterations: Some(6),
-					..Default::default()
-				},
-			}],
-			..Default::default()
-		};
-		let mut firm_scene = base_scene.clone();
-		let mut soft_scene = base_scene;
-		let mut firm_xpbd =
-			DynamicsSimulator::new_with_config(&firm_scene, &settings, Vec::new(), xpbd_config(0.005)).expect("firm xpbd sim");
-		let mut soft_xpbd =
-			DynamicsSimulator::new_with_config(&soft_scene, &settings, Vec::new(), xpbd_config(0.2)).expect("soft xpbd sim");
-		for _ in 0..60 {
-			firm_xpbd.step(&mut firm_scene, &settings, 1.0 / 60.0);
-			soft_xpbd.step(&mut soft_scene, &settings, 1.0 / 60.0);
-		}
-		let firm_tip = world_from_snapshot(&firm_scene)[2].transform_point3(Vec3::ZERO);
-		let soft_tip = world_from_snapshot(&soft_scene)[2].transform_point3(Vec3::ZERO);
-		let rest_tip = Vec3::new(0.0, 2.0, 0.0);
-		assert!(firm_tip.is_finite() && soft_tip.is_finite());
-		assert!(
-			(firm_tip - soft_tip).length() > 1e-4,
-			"XPBD compliance should affect the backend response: firm={firm_tip:?} soft={soft_tip:?} rest={rest_tip:?}"
-		);
-	}
-
-	#[test]
-	fn xpbd_solver_backend_differs_from_verlet_under_explicit_config() {
-		let base_scene = UnaSceneSnapshot {
-			nodes: vec![
-				node(0.0, Vec3::ZERO, vec![1]),
-				node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![2]),
-				node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![]),
-			],
-			roots: vec![0],
-			..Default::default()
-		};
-		let settings = UnaSpringBoneSettings {
-			groups: vec![UnaSpringBoneGroup {
-				interaction_chain_start_index: 0,
-				source_kind: Default::default(),
-				enabled: true,
-				source_id: String::new(),
-				comment: String::new(),
-				category: String::new(),
-				stiffness: 0.8,
-				pull: 0.8,
-				spring: 0.0,
-				integration_type: Default::default(),
-				gravity_power: 1.0,
-				gravity_falloff: 0.0,
-				immobile: 0.0,
-				immobile_type: Default::default(),
-				gravity_dir: [1.0, -1.0, 0.0],
-				drag_force: 0.2,
-				center_node: None,
-				hit_radius: 0.0,
-				hit_radius_samples: Vec::new(),
-				stiffness_samples: Vec::new(),
-				pull_samples: Vec::new(),
-				spring_samples: Vec::new(),
-				gravity_power_samples: Vec::new(),
-				gravity_falloff_samples: Vec::new(),
-				immobile_samples: Vec::new(),
-				max_angle_x_samples: Vec::new(),
-				max_angle_z_samples: Vec::new(),
-				writeback_mode: Default::default(),
-				limit: None,
-				interaction: None,
-				bone_node_indices: vec![0, 1, 2],
-			}],
-			colliders: Vec::new(),
-			..Default::default()
-		};
-		let mut xpbd_scene = base_scene.clone();
-		let mut verlet_scene = base_scene;
-		let mut xpbd = DynamicsSimulator::new_with_config(
-			&xpbd_scene,
-			&settings,
-			Vec::new(),
-			DynamicsPhysicsConfig {
-				overrides: vec![DynamicsCategoryOverride {
-					category: "other".to_string(),
-					params: DynamicsPhysicsParams {
-						solver: Some(DynamicsSolver::Xpbd),
-						bounce_scale: None,
-						xpbd_compliance: Some(0.005),
-						constraint_iterations: Some(6),
-						..Default::default()
-					},
-				}],
-				..Default::default()
-			},
-		)
-		.expect("xpbd sim");
-		let mut verlet =
-			DynamicsSimulator::new_with_config(&verlet_scene, &settings, Vec::new(), DynamicsPhysicsConfig::default()).expect("verlet sim");
-		for _ in 0..60 {
-			xpbd.step(&mut xpbd_scene, &settings, 1.0 / 60.0);
-			verlet.step(&mut verlet_scene, &settings, 1.0 / 60.0);
-		}
-		let xpbd_tip = world_from_snapshot(&xpbd_scene)[2].transform_point3(Vec3::ZERO);
-		let verlet_tip = world_from_snapshot(&verlet_scene)[2].transform_point3(Vec3::ZERO);
-		assert!(
-			(xpbd_tip - verlet_tip).length() > 1e-4,
-			"explicit XPBD config should select a distinct backend response: xpbd={xpbd_tip:?} verlet={verlet_tip:?}"
-		);
+		assert!((rt.joints[0].rest_response - 0.25).abs() < 1e-6);
+		assert!((rt.joints[0].bounce_response - 0.15).abs() < 1e-6);
+		assert_eq!(rt.joints[0].gravity_falloff, 0.6);
+		assert_eq!(rt.joints[0].immobile, 0.35);
 	}
 
 	#[test]
@@ -10054,8 +8968,9 @@ mod tests {
 					node(0.0, Vec3::ZERO, vec![1]),
 					node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![2]),
 					node(0.0, Vec3::new(0.0, 1.0, 0.0), vec![]),
+					node(0.0, Vec3::ZERO, vec![0]),
 				],
-				roots: vec![0],
+				roots: vec![3],
 				..Default::default()
 			};
 			let settings = UnaSpringBoneSettings {

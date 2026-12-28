@@ -58,6 +58,25 @@ local_delta = inverse(rest_rotation) * parent_space_delta * rest_rotation
 node_rotation = rest_rotation * local_delta
 ```
 
+## VMC Bone Rotations
+
+VMC senders describe each Humanoid bone as a delta from a T-pose whose bones
+have no orientation of their own, so the delta is in body axes. `.unavatar` and
+VRM1 bones may carry a rest orientation. For `CoordinateSpace::Vmc` the
+converted rotation is therefore moved into the bone's own axes, for body, wrist
+and finger bones of every target document:
+
+```text
+local_delta = inverse(rest_world) * converted_rotation * rest_world
+node_rotation = rest_rotation * local_delta
+```
+
+For VRM0, `rest_world` excludes the Y 180 deg root premultiplication, because
+the conversion table is in the axes before it. Bones without a rest orientation
+give the same result as applying the rotation directly. A model whose rest pose
+is not a T-pose keeps that offset. The regression test is
+`vmc_pose_does_not_depend_on_rest_bone_orientation`.
+
 ## Hand And Finger Caveat
 
 Body `LeftHand` / `RightHand` owns the hand bone when present and uses the same
@@ -66,28 +85,53 @@ overwrite it in the same frame. If a frame has no body `LeftHand` / `RightHand`
 sample and the fallback `HandMotion.wrist` path is used, the wrist rotation is
 adapted with the same side-specific hand axis as the body hand bone.
 
-Typed finger joints are intentionally separate from body and wrist conversion.
-VRM0 keeps UNMotion finger rotations direct, matching the 1.0.0
-`model1.vrm` behavior. The previous VRM1-oriented audit made this look wrong,
-but that inverted the four long fingers relative to 1.0.0. `.unavatar`
-therefore must not apply the body/root Unity-to-glTF quaternion conversion to
-`HandFinger`. Instead, `.unavatar` finger joints use a separate rest-axis
-adapter that maps the actual finger child axis, commonly `+Y` in Unity/VRC
-exports, onto the canonical side axis (`left = +X`, `right = -X`), then flips
-the non-thumb Z curl so Unity/VRC exports follow the VRM0/1.0.0 curl direction.
+UNMF 2 writes the body, the wrists and the fingers in the same axes, so typed
+finger joints use the same quaternion conversion as the body on every format.
+UNMF 1 wrote the fingers with x and y negated; `decode_frame_v1` of
+`un-motion-frame-zenoh` puts that right before a frame reaches the retargeter.
+On `.unavatar`, a rest-axis adapter then maps the actual finger child axis,
+commonly `+Y` in Unity/VRC exports, onto the canonical side axis
+(`left = +X`, `right = -X`).
 
 Thumb joints are not the same as the four long fingers. UNMotion typed
 `HandMotion` emits thumb flexion as yaw, and proximal CMC yaw already includes
-the UNMotion rest-open / spread term. The `.unavatar` adapter therefore must
-not remove that rest-open term. `.unavatar` thumb intermediate / distal also do
-not use the long-finger child-axis adapter: live UNMF/Z carries thumb yaw
-directly, and adapting those joints as long fingers turns small open-hand
-residual yaw into visible over-curl. `cargo xtask retarget-audit` compares
-`model1.vrm`, a VRM1 fixture, and `mizuki-split.unavatar` for the same
-`curl=0.0 -> 0.8` UNMF/Z samples. For thumb regression, the audit fails on
-successor-axis disagreement and on reversed thumb-tip / index-finger distance
-direction. Parent joint basis deltas remain diagnostic output because different
-avatar rest thumb poses are not expected to share the same world basis.
+the UNMotion rest-open / spread term. The `.unavatar` adapter must not remove
+that term, and must not bend the thumb onto its child axis, or the small yaw of
+an open hand becomes a visible curl. `cargo xtask retarget-audit` compares
+`model1.vrm`, a VRM1 fixture, and `mizuki-split.unavatar` for the same samples.
+Parent joint basis deltas remain diagnostic output because different avatar
+rest thumb poses are not expected to share the same world basis.
+
+## Root Position
+
+The root is the scene root that holds the hips, or the first root when there are
+no hips. Its position is written in scene axes: the avatar faces +Z and its right
+is -X for VRM 0, VRM 1 and `.unavatar` alike.
+
+A root position in `ShoulderWidth` is an offset from the usual seat, sent by
+U.N. Motion. It always moves the avatar, scaled by the distance between the upper
+arm joints. Positions in other units move the root only with
+`apply_vmc_root_translation`. When the offset stops arriving for 0.3 s, it returns
+to 0 in 1 s, and it is followed again in 0.3 s (`lean.rs`).
+
+## Several Senders
+
+Each part (body, expressions, `face.head`, eyes, each hand, each kind of mouth)
+follows one sender: the first that measured it, until it has been silent for a
+second. Streams with the same `sender_id` are one sender and are layered. The
+renderer applies this in `senders.rs` before playback, so joints and
+expressions never alternate between two senders. A head or hand bone of the
+body goes before `face.head` and `HandMotion.wrist`.
+
+## Eyes
+
+`gaze.rs` lets one source move each eye: `eyes`, else the eye bone, else the
+`eyeLook` expressions. The angle in `eyes` is that of the person's eye. It is
+scaled to the `lookAt` range of a VRM, or to 15 degrees sideways and 10 up and
+down at a 30 degree look when the avatar does not say. A VRM whose `lookAt` type
+is `expression` gets `lookLeft` / `lookRight` / `lookUp` / `lookDown` instead of
+turned bones. `overrideLookAt` of a VRM 1.0 expression stops the bones as well
+as those expressions.
 
 ## Runtime Cache Boundary
 

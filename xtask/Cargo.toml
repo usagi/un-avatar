@@ -13,6 +13,8 @@ publish = false
 workspace = true
 
 [dependencies]
+anyhow = "1"
+semver = "1"
 tempfile = "3.27"
 glam = { version = "0.32", features = ["bytemuck"] }
 serde_json = { workspace = true }
@@ -27,6 +29,7 @@ un-avatar-types = { path = "../crates/un-avatar-types" }
 un-avatar-zenoh = { path = "../crates/un-avatar-zenoh" }
 un-motion-frame = { workspace = true }
 un-motion-frame-zenoh = { workspace = true }
+unpm-build = { workspace = true }
 zip = { version = "2.3", default-features = false, features = ["deflate"] }
 
 [[bin]]

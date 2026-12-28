@@ -5,6 +5,12 @@
 #![forbid(unsafe_code)]
 #![recursion_limit = "256"]
 
+mod accessory_loop;
+mod animator_toggle;
+mod props;
+
+pub use props::{DialHand, UnavatarDial, UnavatarProp, UnavatarProps, apply_unavatar_props, set_unavatar_dial, set_unavatar_prop, unavatar_props};
+
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
@@ -206,7 +212,22 @@ type GltfSliceImport = (
 fn import_gltf_slice_parallel_images(slice: &[u8], decode_image_indices: Option<&BTreeSet<usize>>) -> Result<GltfSliceImport, ImportError> {
 	let parse_started = Instant::now();
 	let gltf = gltf::Gltf::from_slice(slice).map_err(|e| ImportError::Message(e.to_string()))?;
+	import_gltf_parallel_images(gltf, parse_started.elapsed().as_millis(), decode_image_indices)
+}
+
+/// 読んだファイルをそのまま中身として使う。何 GB にもなるアバターで、同じ物を2つ抱えないため。
+fn import_glb_parallel_images(mut bytes: Vec<u8>, bin: Range<usize>, decode_image_indices: Option<&BTreeSet<usize>>) -> Result<GltfSliceImport, ImportError> {
+	let parse_started = Instant::now();
+	let json = glb_json_range(&bytes)?;
+	let mut gltf = gltf::Gltf::from_slice(&bytes[json]).map_err(|e| ImportError::Message(e.to_string()))?;
 	let parse_ms = parse_started.elapsed().as_millis();
+	bytes.truncate(bin.end);
+	bytes.drain(..bin.start);
+	gltf.blob = Some(bytes);
+	import_gltf_parallel_images(gltf, parse_ms, decode_image_indices)
+}
+
+fn import_gltf_parallel_images(gltf: gltf::Gltf, parse_ms: u128, decode_image_indices: Option<&BTreeSet<usize>>) -> Result<GltfSliceImport, ImportError> {
 	let document = gltf.document;
 	let buffers_started = Instant::now();
 	let buffers = gltf::import_buffers(&document, None, gltf.blob).map_err(|e| ImportError::Message(e.to_string()))?;
@@ -857,7 +878,7 @@ fn append_unavatar_texture_assets_from_file(
 	scene: &mut UnaSceneSnapshot,
 	root: &Value,
 	source_file_path: &Path,
-	bin_offset: u64,
+	bin: &Range<usize>,
 	report: &mut ImportReport,
 ) -> BTreeMap<String, usize> {
 	let started = Instant::now();
@@ -882,14 +903,14 @@ fn append_unavatar_texture_assets_from_file(
 		if id.is_empty() {
 			continue;
 		}
-		let Some(range) = texture_asset_bin_range(root, asset) else {
+		let Some(range) = texture_asset_bin_range(root, asset).filter(|range| range.end <= bin.len()) else {
 			report.lost_features.push(un_avatar_core::LostFeature {
 				feature: format!("UN_avatar.textureAssets[{id}]"),
 				detail: Some("missing or invalid bufferView".to_string()),
 			});
 			continue;
 		};
-		let byte_offset = bin_offset + range.start as u64;
+		let byte_offset = (bin.start + range.start) as u64;
 		let mut bytes = vec![0; range.len()];
 		if let Err(error) = file.seek(SeekFrom::Start(byte_offset)).and_then(|_| file.read_exact(&mut bytes)) {
 			report.lost_features.push(un_avatar_core::LostFeature {
@@ -1628,6 +1649,18 @@ struct GltfBufferViewBytes {
 	target: Option<Value>,
 }
 
+/// 先頭にある JSON の場所。余りは空白か 0 で埋まっている。
+fn glb_json_range(bytes: &[u8]) -> Result<Range<usize>, ImportError> {
+	let length = read_glb_u32(bytes, 12)? as usize;
+	if read_glb_u32(bytes, 16)? != JSON_CHUNK_TYPE {
+		return Err(ImportError::Message("GLB JSON chunk is missing".to_string()));
+	}
+	let chunk = bytes
+		.get(20..20 + length)
+		.ok_or_else(|| ImportError::Message("GLB chunk exceeds file length".to_string()))?;
+	Ok(20..20 + chunk.iter().position(|b| *b == 0).unwrap_or(length))
+}
+
 fn read_glb_json_and_bin(bytes: &[u8]) -> Result<(Value, Vec<u8>), ImportError> {
 	let (json, bin_range) = read_glb_json_and_bin_range(bytes)?;
 	Ok((json, bytes[bin_range].to_vec()))
@@ -1676,11 +1709,12 @@ fn extract_glb_buffer_views(root: &Value, bin: &[u8]) -> Result<Vec<GltfBufferVi
 			.get("byteLength")
 			.and_then(Value::as_u64)
 			.ok_or_else(|| ImportError::Message("bufferView without byteLength".to_string()))? as usize;
-		if byte_offset + byte_length > bin.len() {
-			return Err(ImportError::Message("bufferView exceeds BIN chunk".to_string()));
-		}
+		let bytes = byte_offset
+			.checked_add(byte_length)
+			.and_then(|end| bin.get(byte_offset..end))
+			.ok_or_else(|| ImportError::Message("bufferView exceeds BIN chunk".to_string()))?;
 		views.push(GltfBufferViewBytes {
-			bytes: bin[byte_offset..byte_offset + byte_length].to_vec(),
+			bytes: bytes.to_vec(),
 			target: view.get("target").cloned(),
 		});
 	}
@@ -1749,9 +1783,23 @@ fn align_to_4(bytes: &mut Vec<u8>, padding: u8) {
 }
 
 fn unavatar_extension_from_root(root: &Value) -> Option<UnaUnavatarExtension> {
-	let ext = root.get("extensions")?.as_object()?.get(UN_AVATAR_EXTENSION_NAME)?.clone();
+	let mut ext = root.get("extensions")?.as_object()?.get(UN_AVATAR_EXTENSION_NAME)?.clone();
+	name_fx_controller(&mut ext);
 	let spec_version = ext.get("specVersion").and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
 	Some(UnaUnavatarExtension { spec_version, source: ext })
+}
+
+/// 3.0 より前の書き出しでは、FX と同じ制御器が Animator にも付いていると、FX の印が消えていた。
+fn name_fx_controller(source: &mut Value) {
+	let Some(list) = source["animator"]["controllers"].as_array_mut() else { return };
+	let described = list.iter().any(|c| c["source"] == "vrcDescriptor");
+	if !described || list.iter().any(|c| c["vrcLayerType"] == "FX") {
+		return;
+	}
+	if let Some(fx) = list.iter_mut().find(|c| c["source"] == "rootAnimator") {
+		fx["source"] = "vrcDescriptor".into();
+		fx["vrcLayerType"] = "FX".into();
+	}
 }
 
 fn unavatar_scene_lighting(unavatar: &UnaUnavatarExtension) -> Option<UnaSceneLighting> {
@@ -2345,16 +2393,6 @@ fn unavatar_dynamics_multi_child_ignore(value: &Value) -> bool {
 	value.eq_ignore_ascii_case("ignore") || value.eq_ignore_ascii_case("ignored")
 }
 
-fn unavatar_dynamics_has_multi_child_hint(value: &Value) -> bool {
-	value
-		.get("multiChildType")
-		.or_else(|| value.get("multi_child_type"))
-		.or_else(|| value.get("multiChild"))
-		.or_else(|| value.get("multi_child"))
-		.and_then(Value::as_str)
-		.is_some_and(|value| !value.trim().is_empty())
-}
-
 fn unavatar_dynamics_collider_shape(value: &Value) -> UnaDynamicsColliderShape {
 	let shape_value = value
 		.get("shapeType")
@@ -2402,7 +2440,11 @@ fn unavatar_dynamics_colliders(
 	normalized_paths: &BTreeMap<String, Vec<usize>>,
 ) -> Vec<UnaDynamicsCollider> {
 	let source_params = unavatar_dynamics_source_params(value);
-	if unavatar_dynamics_source_value(value, source_params, "allowCollision", "allow_collision").and_then(Value::as_bool) == Some(false) {
+	// VRChat Allow Collision controls external contacts. Explicit PhysBone
+	// colliders still apply even when that permission is disabled.
+	if source_kind != UnaDynamicsSourceKind::VrcPhysBone
+		&& unavatar_dynamics_source_value(value, source_params, "allowCollision", "allow_collision").and_then(Value::as_bool) == Some(false)
+	{
 		return Vec::new();
 	}
 	let colliders = unavatar_dynamics_source_value(value, source_params, "colliders", "colliders").and_then(Value::as_array);
@@ -2661,6 +2703,63 @@ fn unavatar_node_constraint_source(
 	})
 }
 
+fn parent_offset_degrees(rotation: Quat) -> [f32; 3] {
+	let (x, y, z) = rotation.normalize().to_euler(glam::EulerRot::XYZ);
+	[x, y, z].map(f32::to_degrees)
+}
+
+/// The exporter stores raw Unity Euler angles (Z, X, Y) and vectors.
+fn offsets_from_unity(sources: &mut [UnaNodeConstraintSource]) {
+	for source in sources {
+		let [x, y, z] = source.rotation_offset.map(f32::to_radians);
+		source.rotation_offset = parent_offset_degrees(Quat::from_euler(glam::EulerRot::YXZ, -y, x, -z));
+		source.translation_offset = unity_vec3_to_unavatar_runtime(source.translation_offset);
+	}
+}
+
+/// VRChat solves a constraint after those that move what it looks at, wherever they are in the hierarchy.
+fn order_vrchat_constraints(scene: &mut UnaSceneSnapshot) {
+	let slots: Vec<usize> = (0..scene.node_constraints.len())
+		.filter(|&i| matches!(scene.node_constraints[i].kind, UnaNodeConstraintKind::Vrchat(_)))
+		.collect();
+	if slots.len() < 2 {
+		return;
+	}
+	let parents = scene_parent_indices(scene);
+	let parent = |node: usize| parents.get(node).copied().flatten();
+	let mut by_target = BTreeMap::<usize, Vec<usize>>::new();
+	for (i, &slot) in slots.iter().enumerate() {
+		by_target.entry(scene.node_constraints[slot].target_node).or_default().push(i);
+	}
+	let waits: Vec<BTreeSet<usize>> = slots
+		.iter()
+		.map(|&slot| {
+			let c = &scene.node_constraints[slot];
+			let up = c.kind.clone().world_up_node_mut().copied();
+			let read = c.sources.iter().map(|s| s.source_node).chain(up).chain(parent(c.target_node));
+			read.flat_map(|node| std::iter::successors(Some(node), |&n| parent(n)))
+				.filter(|&node| node != c.target_node)
+				.filter_map(|node| by_target.get(&node))
+				.flatten()
+				.copied()
+				.collect()
+		})
+		.collect();
+	let mut left: Vec<usize> = (0..slots.len()).collect();
+	let mut done = BTreeSet::new();
+	let mut ordered = Vec::with_capacity(slots.len());
+	while !left.is_empty() {
+		// Those that wait for each other keep the order they came in.
+		let next = left.iter().position(|&i| waits[i].is_subset(&done)).unwrap_or(0);
+		let i = left.remove(next);
+		done.insert(i);
+		ordered.push(scene.node_constraints[slots[i]].clone());
+	}
+	for (slot, constraint) in slots.into_iter().zip(ordered) {
+		scene.node_constraints[slot] = constraint;
+	}
+}
+
 fn unavatar_node_constraints(
 	unavatar: &UnaUnavatarExtension,
 	node_ids: &BTreeMap<String, usize>,
@@ -2685,13 +2784,15 @@ fn unavatar_node_constraints(
 	let mut aim_count = 0usize;
 	let mut rotation_count = 0usize;
 	let mut position_count = 0usize;
+	let mut scale_count = 0usize;
+	let mut vrchat_count = 0usize;
 	for constraint in constraints {
 		let kind_text = constraint
 			.get("kind")
 			.or_else(|| constraint.get("type"))
 			.and_then(Value::as_str)
 			.unwrap_or("");
-		if !matches!(kind_text, "parent" | "unity_aim" | "unity_rotation" | "unity_position") {
+		if !matches!(kind_text, "parent" | "unity_aim" | "unity_look_at" | "unity_rotation" | "unity_position" | "unity_scale" | "vrchat") {
 			unsupported += 1;
 			*unsupported_kinds.entry(kind_text.to_string()).or_default() += 1;
 			continue;
@@ -2731,20 +2832,36 @@ fn unavatar_node_constraints(
 				}
 			}
 		}
-		let Some(primary_source) = sources.first().map(|source| source.source_node) else {
+		// One that is frozen to the world stands by itself.
+		let frozen = kind_text == "vrchat" && json_bool_or(constraint.get("freezeToWorld"), false);
+		let Some(primary_source) = sources.first().map(|source| source.source_node).or(frozen.then_some(target_node)) else {
 			missing += 1;
 			continue;
 		};
+		let axis = |name: &str, alias: &str| json_bool_or(constraint.get(name).or_else(|| constraint.get(alias)), true);
 		let kind = match kind_text {
+			"parent"
+				if constraint["source"] == "unity_parent_constraint"
+					&& axis("translateX", "translate_x")
+					&& axis("translateY", "translate_y")
+					&& axis("translateZ", "translate_z")
+					&& axis("rotateX", "rotate_x")
+					&& axis("rotateY", "rotate_y")
+					&& axis("rotateZ", "rotate_z") =>
+			{
+				parent_count += 1;
+				offsets_from_unity(&mut sources);
+				UnaNodeConstraintKind::UnityParent
+			}
 			"parent" => {
 				parent_count += 1;
 				UnaNodeConstraintKind::Parent {
-					translate_x: json_bool_or(constraint.get("translateX").or_else(|| constraint.get("translate_x")), true),
-					translate_y: json_bool_or(constraint.get("translateY").or_else(|| constraint.get("translate_y")), true),
-					translate_z: json_bool_or(constraint.get("translateZ").or_else(|| constraint.get("translate_z")), true),
-					rotate_x: json_bool_or(constraint.get("rotateX").or_else(|| constraint.get("rotate_x")), true),
-					rotate_y: json_bool_or(constraint.get("rotateY").or_else(|| constraint.get("rotate_y")), true),
-					rotate_z: json_bool_or(constraint.get("rotateZ").or_else(|| constraint.get("rotate_z")), true),
+					translate_x: axis("translateX", "translate_x"),
+					translate_y: axis("translateY", "translate_y"),
+					translate_z: axis("translateZ", "translate_z"),
+					rotate_x: axis("rotateX", "rotate_x"),
+					rotate_y: axis("rotateY", "rotate_y"),
+					rotate_z: axis("rotateZ", "rotate_z"),
 					translation_at_rest: json_vec3(
 						constraint
 							.get("translationAtRest")
@@ -2798,6 +2915,66 @@ fn unavatar_node_constraints(
 							.or_else(|| constraint.get("rotation_offset_quaternion")),
 					)
 					.unwrap_or([0.0, 0.0, 0.0, 1.0]),
+				}
+			}
+			// Looks along +Z with +Y up, which the mirrored x axis leaves as they are.
+			"unity_look_at" => {
+				let use_up = json_bool_or(constraint.get("useUpObject"), false);
+				let up_ref = constraint.get("worldUpObject").filter(|_| use_up);
+				let world_up_node =
+					up_ref.and_then(|node_ref| unavatar_node_ref_index(node_ref, node_ids, registry_paths, paths, normalized_paths));
+				if up_ref.is_some() && world_up_node.is_none() {
+					missing += 1;
+					continue;
+				}
+				aim_count += 1;
+				// Unity rolls about the line of sight before the offset, and only without an up object.
+				let roll = json_f32(constraint.get("roll")).filter(|_| !use_up).unwrap_or(0.0);
+				let offset = Quat::from_array(json_vec4(constraint.get("rotationOffsetQuaternion")).unwrap_or([0.0, 0.0, 0.0, 1.0]));
+				UnaNodeConstraintKind::UnityAim {
+					aim_vector: [0.0, 0.0, 1.0],
+					up_vector: [0.0, 1.0, 0.0],
+					world_up_vector: [0.0, 1.0, 0.0],
+					world_up_type: if use_up {
+						UnaUnityConstraintWorldUpType::ObjectUp
+					} else {
+						UnaUnityConstraintWorldUpType::SceneUp
+					},
+					world_up_node,
+					rotate_x: true,
+					rotate_y: true,
+					rotate_z: true,
+					rotation_at_rest: json_vec4(constraint.get("rotationAtRestQuaternion")).unwrap_or([0.0, 0.0, 0.0, 1.0]),
+					rotation_offset: (Quat::from_rotation_z(roll.to_radians()) * offset).to_array(),
+				}
+			}
+			"vrchat" => {
+				let Ok(mut settings) = serde_json::from_value::<un_avatar_core::UnaVrchatConstraint>(constraint.clone()) else {
+					unsupported += 1;
+					*unsupported_kinds.entry(kind_text.to_string()).or_default() += 1;
+					continue;
+				};
+				let up_ref = constraint.get("worldUpObject");
+				let up = up_ref.and_then(|up| unavatar_node_ref_index(up, node_ids, registry_paths, paths, normalized_paths));
+				if up_ref.is_some() && up.is_none() {
+					missing += 1;
+					continue;
+				}
+				if let Some(aim) = &mut settings.aim {
+					aim.world_up_node = up;
+				}
+				vrchat_count += 1;
+				offsets_from_unity(&mut sources);
+				UnaNodeConstraintKind::Vrchat(settings)
+			}
+			"unity_scale" => {
+				scale_count += 1;
+				UnaNodeConstraintKind::UnityScale {
+					scale_x: axis("scaleX", "scale_x"),
+					scale_y: axis("scaleY", "scale_y"),
+					scale_z: axis("scaleZ", "scale_z"),
+					scale_at_rest: json_vec3(constraint.get("scaleAtRest")).unwrap_or([1.0; 3]),
+					scale_offset: json_vec3(constraint.get("scaleOffset")).unwrap_or([1.0; 3]),
 				}
 			}
 			"unity_rotation" => {
@@ -2857,8 +3034,8 @@ fn unavatar_node_constraints(
 	}
 	if !out.is_empty() || missing > 0 || unsupported > 0 {
 		report.push_info(format!(
-			".unavatar node_constraints: parent={}, unity_aim={}, unity_rotation={}, unity_position={}, missing={}, unsupported={}",
-			parent_count, aim_count, rotation_count, position_count, missing, unsupported
+			".unavatar node_constraints: parent={}, unity_aim={}, unity_rotation={}, unity_position={}, unity_scale={}, vrchat={}, missing={}, unsupported={}",
+			parent_count, aim_count, rotation_count, position_count, scale_count, vrchat_count, missing, unsupported
 		));
 	}
 	out
@@ -2981,6 +3158,39 @@ fn collect_scene_child_chains(scene: &UnaSceneSnapshot, root_idx: usize, ignored
 		}
 	}
 	chains
+}
+
+/// 鎖を枝分かれの所で切り、付け根からの深さと一緒に返す。Multi-Child Type が Ignore なら枝分かれの骨は回らず、
+/// 切った鎖では両端の骨が回らないので、どの骨もちょうど一度だけ回る。
+fn split_chains_at_forks(
+	scene: &UnaSceneSnapshot,
+	chains: &[Vec<usize>],
+	ignored_nodes: &BTreeSet<usize>,
+) -> Vec<(usize, Vec<usize>)> {
+	let forks = |node: usize| {
+		scene.nodes[node]
+			.children
+			.iter()
+			.filter(|child| **child < scene.nodes.len() && !ignored_nodes.contains(child))
+			.nth(1)
+			.is_some()
+	};
+	let mut parts = BTreeSet::new();
+	for chain in chains {
+		let mut start = 0;
+		for end in 1..chain.len() {
+			let last = end + 1 == chain.len();
+			if last || forks(chain[end]) {
+				// 枝分かれが続くと、間に回る骨は無い。
+				if last || end > start + 1 || start == 0 {
+					parts.insert((start, chain[start..=end].to_vec()));
+				}
+				start = end;
+			}
+		}
+	}
+	// 付け根に近い鎖から解く。
+	parts.into_iter().collect()
 }
 
 fn unavatar_dynamics_gravity(value: &Value) -> (f32, [f32; 3]) {
@@ -3142,6 +3352,7 @@ fn unavatar_dynamics_limit(value: &Value) -> Option<UnaDynamicsLimit> {
 			stretch_motion,
 			max_stretch_samples: Vec::new(),
 			max_squish_samples: Vec::new(),
+			limit_rotation_samples: Vec::new(),
 			stretch_motion_samples: Vec::new(),
 		})
 	}
@@ -3166,19 +3377,16 @@ fn unavatar_dynamics_interaction(value: &Value) -> Option<UnaDynamicsInteraction
 	}
 }
 
-fn unavatar_dynamics_curve_samples(value: &Value, base_value: f32, joint_count: usize, camel_key: &str, snake_key: &str) -> Vec<f32> {
-	if joint_count == 0 {
-		return Vec::new();
-	}
+fn unavatar_dynamics_curve_samples(value: &Value, base_value: f32, positions: &[f32], camel_key: &str, snake_key: &str) -> Vec<f32> {
 	let source_params = unavatar_dynamics_source_params(value);
 	let curve = unavatar_dynamics_source_value(value, source_params, camel_key, snake_key);
 	let Some(_) = animation_curve_evaluate(curve, 1.0) else {
 		return Vec::new();
 	};
 	let base_value = base_value.max(0.0);
-	(0..joint_count)
-		.map(|index| {
-			let input = (index + 1) as f32 / joint_count as f32;
+	positions
+		.iter()
+		.map(|&input| {
 			animation_curve_evaluate(curve, input)
 				.map(|scale| base_value * scale)
 				.filter(|value| value.is_finite())
@@ -3188,8 +3396,40 @@ fn unavatar_dynamics_curve_samples(value: &Value, base_value: f32, joint_count: 
 		.collect()
 }
 
-fn unavatar_dynamics_radius_samples(value: &Value, hit_radius: f32, joint_count: usize) -> Vec<f32> {
-	unavatar_dynamics_curve_samples(value, hit_radius, joint_count, "radiusCurve", "radius_curve")
+fn unavatar_dynamics_radius_samples(value: &Value, hit_radius: f32, positions: &[f32]) -> Vec<f32> {
+	unavatar_dynamics_curve_samples(value, hit_radius, positions, "radiusCurve", "radius_curve")
+}
+
+/// Unity の Limit Rotation (YXZ、左手系) を、こちらの骨の座標系へ直す。
+fn physbone_limit_rotation([x, y, z]: [f32; 3]) -> [f32; 3] {
+	parent_offset_degrees(Quat::from_euler(
+		glam::EulerRot::YXZ,
+		-y.to_radians(),
+		x.to_radians(),
+		-z.to_radians(),
+	))
+}
+
+/// 関節ごとの Limit Rotation。曲線の読み方は、ほかの曲線 (`unavatar_dynamics_curve_samples`) と同じ。
+fn physbone_limit_rotations(value: &Value, positions: &[f32]) -> Vec<[f32; 3]> {
+	let source_params = unavatar_dynamics_source_params(value);
+	let base = unavatar_dynamics_source_value(value, source_params, "limitRotation", "limit_rotation")
+		.and_then(|v| json_vec3(Some(v)))
+		.unwrap_or_default();
+	let curves = [
+		("limitRotationXCurve", "limit_rotation_x_curve"),
+		("limitRotationYCurve", "limit_rotation_y_curve"),
+		("limitRotationZCurve", "limit_rotation_z_curve"),
+	]
+	.map(|(camel, snake)| unavatar_dynamics_source_value(value, source_params, camel, snake));
+	positions
+		.iter()
+		.map(|&t| {
+			physbone_limit_rotation(std::array::from_fn(|axis| {
+				base[axis] * animation_curve_evaluate(curves[axis], t).filter(|v| v.is_finite()).unwrap_or(1.0)
+			}))
+		})
+		.collect()
 }
 
 fn unavatar_dynamics_settings(
@@ -3250,16 +3490,12 @@ fn unavatar_dynamics_settings(
 		let pull = unavatar_dynamics_source_value(item, source_params, "pull", "pull")
 			.and_then(|value| json_f32(Some(value)))
 			.unwrap_or_else(|| json_f32(item.get("stiffness").or_else(|| item.get("spring"))).unwrap_or(1.0));
-		let raw_spring = unavatar_dynamics_source_value(item, source_params, "spring", "spring")
+		let spring = unavatar_dynamics_source_value(item, source_params, "spring", "spring")
 			.and_then(|value| json_f32(Some(value)))
 			.unwrap_or(0.0);
 		let raw_stiffness = unavatar_dynamics_source_value(item, source_params, "stiffness", "stiffness")
 			.and_then(|value| json_f32(Some(value)))
 			.unwrap_or(pull);
-		let raw_momentum = unavatar_dynamics_source_value(item, source_params, "momentum", "momentum")
-			.and_then(|value| json_f32(Some(value)))
-			.unwrap_or(raw_spring)
-			.max(0.0);
 		let is_advanced_physbone = source_kind == UnaDynamicsSourceKind::VrcPhysBone && integration_type.eq_ignore_ascii_case("advanced");
 		let integration_type = if source_kind == UnaDynamicsSourceKind::VrcPhysBone {
 			if is_advanced_physbone {
@@ -3267,10 +3503,11 @@ fn unavatar_dynamics_settings(
 			} else {
 				UnaDynamicsIntegrationType::VrcSimplified
 			}
+		} else if source_kind == UnaDynamicsSourceKind::VrmSpringBone {
+			UnaDynamicsIntegrationType::Vrm0Spring
 		} else {
 			UnaDynamicsIntegrationType::Standard
 		};
-		let spring = if is_advanced_physbone { raw_momentum } else { raw_spring };
 		let stiffness = if source_kind == UnaDynamicsSourceKind::VrmSpringBone
 			|| (source_kind == UnaDynamicsSourceKind::VrcPhysBone && !is_advanced_physbone)
 		{
@@ -3316,7 +3553,6 @@ fn unavatar_dynamics_settings(
 		);
 		ignored_transform_count += ignored_nodes.len();
 		let multi_child_ignore = unavatar_dynamics_multi_child_ignore(item);
-		let has_multi_child_hint = unavatar_dynamics_has_multi_child_hint(item);
 		if multi_child_ignore {
 			multi_child_ignore_count += 1;
 		}
@@ -3370,10 +3606,35 @@ fn unavatar_dynamics_settings(
 				.iter()
 				.filter(|child| **child < scene.nodes.len() && !root_ignored_nodes.contains(child))
 				.count();
-			for mut chain in collect_scene_child_chains(scene, root_idx, &root_ignored_nodes) {
+			let chains = collect_scene_child_chains(scene, root_idx, &root_ignored_nodes);
+			let deepest = chains.iter().map(|chain| chain.len().saturating_sub(1)).max().unwrap_or(0).max(1);
+			// 曲線は、付け根を 0、一番長い鎖で最後に回る骨を 1 として読む。先端は回らないので数えない。
+			let last_turning = (deepest - 1).max(1);
+			let chains = if source_kind == UnaDynamicsSourceKind::VrcPhysBone && multi_child_ignore {
+				split_chains_at_forks(scene, &chains, &root_ignored_nodes)
+			} else {
+				chains.into_iter().map(|chain| (0, chain)).collect()
+			};
+			// 枝から先の鎖も、枝の骨でなく PhysBone の付け根の動きに付いて行く。付け根が自分で回る時は、その親を基準にする。
+			let motion_root = if non_ignored_child_count == 1 {
+				parents.get(root_idx).copied().flatten().unwrap_or(root_idx)
+			} else {
+				root_idx
+			};
+			for (start_depth, mut chain) in chains {
+				// Coincident transforms define an anchor, not a segment with an arbitrary axis.
+				let has_length = chain.get(1).is_none_or(|&child| {
+					Mat4::from_cols_array(&scene.nodes[child].transform)
+						.w_axis
+						.truncate()
+						.length_squared()
+						> 1e-12
+				});
+				// Multi-Child Type は枝分かれだけの決まり。枝の無い付け根は、骨そのものも回る。
 				let prepended_parent_anchor = if source_kind == UnaDynamicsSourceKind::VrcPhysBone
-					&& !has_multi_child_hint
 					&& non_ignored_child_count == 1
+					&& start_depth == 0
+					&& has_length
 					&& parents
 						.get(root_idx)
 						.and_then(|parent| *parent)
@@ -3385,65 +3646,79 @@ fn unavatar_dynamics_settings(
 				} else {
 					false
 				};
+				// 付け根と枝分かれだけの鎖に、回る骨は無い。
+				if multi_child_ignore && start_depth == 0 && chain.len() == 2 && !scene.nodes[chain[1]].children.is_empty() {
+					continue;
+				}
 				if chain.len() < 2 {
 					short_chains += 1;
 					continue;
 				}
 				let joint_count = chain.len() - 1;
-				let hit_radius_samples = unavatar_dynamics_radius_samples(item, hit_radius, joint_count);
-				let stiffness_samples = unavatar_dynamics_curve_samples(item, stiffness, joint_count, "stiffnessCurve", "stiffness_curve");
-				let pull_samples = unavatar_dynamics_curve_samples(item, pull, joint_count, "pullCurve", "pull_curve");
-				let spring_samples = if is_advanced_physbone {
-					let momentum_samples = unavatar_dynamics_curve_samples(item, spring, joint_count, "momentumCurve", "momentum_curve");
-					if momentum_samples.is_empty() {
-						unavatar_dynamics_curve_samples(item, spring, joint_count, "springCurve", "spring_curve")
-					} else {
-						momentum_samples
-					}
-				} else {
-					unavatar_dynamics_curve_samples(item, spring, joint_count, "springCurve", "spring_curve")
-				};
+				// (曲線を読む位置, 太さの曲線を読む位置)。太さだけは、その骨の先の位置で読む。
+				let (positions, tip_positions): (Vec<f32>, Vec<f32>) = (0..joint_count)
+					.map(|index| {
+						if source_kind != UnaDynamicsSourceKind::VrcPhysBone {
+							let position = (index + 1) as f32 / joint_count as f32;
+							return (position, position);
+						}
+						let depth = if prepended_parent_anchor { index } else { index + 1 + start_depth };
+						(
+							(depth as f32 / last_turning as f32).min(1.0),
+							((depth + 1) as f32 / deepest as f32).min(1.0),
+						)
+					})
+					.unzip();
+				let hit_radius_samples = unavatar_dynamics_radius_samples(item, hit_radius, &tip_positions);
+				let stiffness_samples = unavatar_dynamics_curve_samples(item, stiffness, &positions, "stiffnessCurve", "stiffness_curve");
+				let pull_samples = unavatar_dynamics_curve_samples(item, pull, &positions, "pullCurve", "pull_curve");
+				let spring_samples = unavatar_dynamics_curve_samples(item, spring, &positions, "springCurve", "spring_curve");
 				let gravity_power_samples =
-					unavatar_dynamics_curve_samples(item, gravity_power, joint_count, "gravityCurve", "gravity_curve");
+					unavatar_dynamics_curve_samples(item, gravity_power, &positions, "gravityCurve", "gravity_curve");
 				let gravity_falloff_samples =
-					unavatar_dynamics_curve_samples(item, gravity_falloff, joint_count, "gravityFalloffCurve", "gravity_falloff_curve");
-				let immobile_samples = unavatar_dynamics_curve_samples(item, immobile, joint_count, "immobileCurve", "immobile_curve");
+					unavatar_dynamics_curve_samples(item, gravity_falloff, &positions, "gravityFalloffCurve", "gravity_falloff_curve");
+				let immobile_samples = unavatar_dynamics_curve_samples(item, immobile, &positions, "immobileCurve", "immobile_curve");
 				let max_angle_x_samples = unavatar_dynamics_curve_samples(
 					item,
 					limit.as_ref().map(|limit| limit.max_angle_x).unwrap_or(0.0),
-					joint_count,
+					&positions,
 					"maxAngleXCurve",
 					"max_angle_x_curve",
 				);
 				let max_angle_z_samples = unavatar_dynamics_curve_samples(
 					item,
 					limit.as_ref().map(|limit| limit.max_angle_z).unwrap_or(0.0),
-					joint_count,
+					&positions,
 					"maxAngleZCurve",
 					"max_angle_z_curve",
 				);
 				let max_stretch_samples = unavatar_dynamics_curve_samples(
 					item,
 					limit.as_ref().map(|limit| limit.max_stretch).unwrap_or(0.0),
-					joint_count,
+					&positions,
 					"maxStretchCurve",
 					"max_stretch_curve",
 				);
 				let max_squish_samples = unavatar_dynamics_curve_samples(
 					item,
 					limit.as_ref().map(|limit| limit.max_squish).unwrap_or(0.0),
-					joint_count,
+					&positions,
 					"maxSquishCurve",
 					"max_squish_curve",
 				);
 				let stretch_motion_samples = unavatar_dynamics_curve_samples(
 					item,
 					limit.as_ref().and_then(|limit| limit.stretch_motion).unwrap_or(1.0),
-					joint_count,
+					&positions,
 					"stretchMotionCurve",
 					"stretch_motion_curve",
 				);
 				let mut chain_limit = limit.clone();
+				if source_kind == UnaDynamicsSourceKind::VrcPhysBone
+					&& let Some(l) = &mut chain_limit
+				{
+					l.limit_rotation_samples = physbone_limit_rotations(item, &positions);
+				}
 				if !max_stretch_samples.is_empty() || !max_squish_samples.is_empty() || !stretch_motion_samples.is_empty() {
 					let limit = chain_limit.get_or_insert_with(UnaDynamicsLimit::default);
 					limit.max_stretch_samples = max_stretch_samples;
@@ -3466,7 +3741,7 @@ fn unavatar_dynamics_settings(
 					immobile_type,
 					gravity_dir,
 					drag_force,
-					center_node: None,
+					center_node: (start_depth > 0 && immobile_type == UnaDynamicsImmobileType::AllMotion).then_some(motion_root),
 					hit_radius,
 					hit_radius_samples,
 					stiffness_samples,
@@ -3594,6 +3869,105 @@ fn ensure_unique_mesh_for_node(scene: &mut UnaSceneSnapshot, node_idx: usize) ->
 	Some(cloned_idx)
 }
 
+// Profile changes can enable FX expressions after mesh preparation. Bind the
+// declared facial channels ahead of time, without activating any action.
+fn bind_profile_face_curves(catalog: &mut UnaExpressionCatalog, scene: &UnaSceneSnapshot, source: &Value) {
+	let Some(controllers) = source["animator"]["controllers"].as_array() else {
+		return;
+	};
+	let inferred = source.get("faceInputs").is_none();
+	let faces: BTreeSet<_> = source["faceInputs"]
+		.as_object()
+		.into_iter()
+		.flat_map(|inputs| inputs.values())
+		.filter_map(|input| input["path"].as_str())
+		.filter(|p| !p.is_empty())
+		.collect();
+	if !inferred && faces.is_empty() {
+		return;
+	}
+	// Older exports omit faceInputs. Require all three tracking channels
+	// on one mesh, and keep the FX path check even for this mesh.
+	let legacy_face = if inferred {
+		let mut candidates = scene.meshes.iter().enumerate().filter(|(_, primitives)| {
+			["jawopen", "eyeblinkleft", "eyeblinkright"].iter().all(|key| {
+				primitives.iter().any(|p| p.morph_target_names.iter().take(p.morph_targets.len())
+					.any(|name| normalize_expression_match_key(name) == *key))
+			})
+		});
+		let Some((index, _)) = candidates.next() else { return };
+		if candidates.next().is_some() {
+			return;
+		}
+		Some(index)
+	} else {
+		None
+	};
+	let mut channels = BTreeSet::new();
+	// Some descriptors export visemes but no eyelid binding. Only expose
+	// the conventional bilateral morph on the identified face mesh.
+	if source["faceInputs"].get("blink").is_none()
+		&& let Some(path) = source["faceInputs"]["viseme10"]["path"].as_str().filter(|p| !p.is_empty())
+	{
+		channels.insert((path, "vrc.Blink"));
+	}
+	for controller in controllers {
+		if controller["source"] != "vrcDescriptor" || controller["vrcLayerType"] != "FX" {
+			continue;
+		}
+		for layer in controller["layers"].as_array().into_iter().flatten() {
+			let targets: BTreeSet<_> = layer["anyStateTransitions"]
+				.as_array()
+				.into_iter()
+				.flatten()
+				.filter(|edge| unavatar_animator_transition_parameter_trigger(edge).is_some())
+				.filter_map(|edge| edge["destinationState"].as_str())
+				.collect();
+			for state in layer["states"].as_array().into_iter().flatten() {
+				if !state["name"].as_str().is_some_and(|name| targets.contains(name)) {
+					continue;
+				}
+				for curve in state["motion"]["curveBindings"].as_array().into_iter().flatten() {
+					let Some(path) = curve["path"].as_str().filter(|p| !p.is_empty() && (inferred || faces.contains(p))) else {
+						continue;
+					};
+					let Some(name) = curve["propertyName"].as_str().and_then(|p| p.strip_prefix("blendShape.")) else {
+						continue;
+					};
+					// Legacy gesture clips often zero hundreds of unrelated setup morphs.
+					if !name.is_empty() && unavatar_animator_binding_value(curve).is_some_and(|v| !inferred || v > 0.0) {
+						channels.insert((path, name));
+					}
+				}
+			}
+		}
+	}
+	if channels.is_empty() {
+		return;
+	}
+	let nodes = scene_node_paths_all(scene);
+	for (path, name) in channels {
+		let Some(&[index]) = nodes.get(path).map(Vec::as_slice) else {
+			continue;
+		};
+		let Some(mesh) = scene.nodes[index].mesh else { continue };
+		if legacy_face.is_some_and(|face| face != mesh) {
+			continue;
+		}
+		let Some(primitives) = scene.meshes.get(mesh) else { continue };
+		for (prim, primitive) in primitives.iter().enumerate() {
+			if let Some(target) = primitive
+				.morph_target_names
+				.iter()
+				.take(primitive.morph_targets.len())
+				.position(|n| n == name)
+			{
+				add_expression_catalog_bind(catalog, name, mesh, prim, target, 1.0);
+			}
+		}
+	}
+}
+
 fn expression_catalog_from_morph_target_names(
 	scene: &UnaSceneSnapshot,
 	allowed_names: Option<&BTreeSet<String>>,
@@ -3627,7 +4001,11 @@ fn expression_catalog_from_morph_target_names(
 	Some(UnaExpressionCatalog {
 		presets: binds_by_name
 			.into_iter()
-			.map(|(name, binds)| UnaExpressionPreset { name, binds })
+			.map(|(name, binds)| UnaExpressionPreset {
+				name,
+				binds,
+				..Default::default()
+			})
 			.collect(),
 	})
 }
@@ -3687,6 +4065,52 @@ const ARKIT_PERFECT_SYNC_EXPRESSION_NAMES: &[&str] = &[
 	"tongueOut",
 ];
 
+// VRoid face channels can be driven directly even when no FX clip
+// references them. Keep setup morphs (including Fcl_HA_* teeth) opt-in.
+const VROID_FACE_EXPRESSION_NAMES: &[&str] = &[
+	"Fcl_ALL_Angry",
+	"Fcl_ALL_Fun",
+	"Fcl_ALL_Joy",
+	"Fcl_ALL_Sorrow",
+	"Fcl_ALL_Surprised",
+	"Fcl_BRW_Angry",
+	"Fcl_BRW_Fun",
+	"Fcl_BRW_Joy",
+	"Fcl_BRW_Sorrow",
+	"Fcl_BRW_Surprised",
+	"Fcl_EYE_Angry",
+	"Fcl_EYE_Fun",
+	"Fcl_EYE_Joy",
+	"Fcl_EYE_Sorrow",
+	"Fcl_EYE_Surprised",
+	"Fcl_EYE_Natural",
+	"Fcl_EYE_Close",
+	"Fcl_EYE_Joy_R",
+	"Fcl_EYE_Joy_L",
+	"Fcl_EYE_Spread",
+	"Fcl_EYE_Iris_Hide",
+	"Fcl_EYE_Highlight_Hide",
+	"Fcl_MTH_Angry",
+	"Fcl_MTH_Fun",
+	"Fcl_MTH_Joy",
+	"Fcl_MTH_Sorrow",
+	"Fcl_MTH_Surprised",
+	"Fcl_MTH_Close",
+	"Fcl_MTH_Up",
+	"Fcl_MTH_Down",
+	"Fcl_MTH_Small",
+	"Fcl_MTH_Large",
+	"Fcl_MTH_Neutral",
+	"Fcl_MTH_SkinFung",
+	"Fcl_MTH_SkinFung_R",
+	"Fcl_MTH_SkinFung_L",
+	"Fcl_MTH_A",
+	"Fcl_MTH_I",
+	"Fcl_MTH_U",
+	"Fcl_MTH_E",
+	"Fcl_MTH_O",
+];
+
 fn normalize_expression_match_key(name: &str) -> String {
 	name.chars()
 		.filter(|c| c.is_ascii_alphanumeric())
@@ -3694,9 +4118,10 @@ fn normalize_expression_match_key(name: &str) -> String {
 		.collect()
 }
 
-fn arkit_perfect_sync_expression_name_set() -> BTreeSet<String> {
+fn direct_face_expression_name_set() -> BTreeSet<String> {
 	ARKIT_PERFECT_SYNC_EXPRESSION_NAMES
 		.iter()
+		.chain(VROID_FACE_EXPRESSION_NAMES)
 		.map(|name| normalize_expression_match_key(name))
 		.collect()
 }
@@ -4500,6 +4925,154 @@ fn unavatar_runtime_action_set(
 		}
 	}
 	(!actions.is_empty()).then_some(UnaRuntimeActionSet { actions })
+}
+
+#[test]
+fn pose_timing_requires_explicit_supported_transition_metadata() {
+	let mut doc = UnaDocument {
+		unavatar: Some(UnaUnavatarExtension {
+			spec_version: "0.1-preview".into(),
+			source: serde_json::json!({"animator":{"controllers":[{"layers":[{
+				"defaultWeight":1,
+				"states":[{"name":"Joy","transitionCount":0,"motion":{
+					"objectReferenceBindingCount":0,
+					"curveBindings":[{"propertyName":"blendShape.Joy","constantValue":100}]
+				}}],
+				"anyStateTransitions":[{
+					"destinationState":"Joy","conditions":[{"parameter":"Exp","mode":"Equals","threshold":3}],
+					"hasFixedDuration":true,"hasExitTime":false,"interruptionSource":"None",
+					"canTransitionToSelf":true,"duration":0.05,"mute":false,"solo":false
+				}]
+			}]}]}}),
+		}),
+		..Default::default()
+	};
+	let timing = |doc: &UnaDocument| expression_transition_timing(doc, "animator:0:0:joy:0");
+	assert_eq!(timing(&doc), Some((0, 0, 0.05, true)));
+	for key in ["duration", "hasFixedDuration", "interruptionSource", "hasExitTime"] {
+		let source = &mut doc.unavatar.as_mut().unwrap().source;
+		let edge = &mut source["animator"]["controllers"][0]["layers"][0]["anyStateTransitions"][0];
+		let old = edge[key].take();
+		assert_eq!(timing(&doc), None);
+		let source = &mut doc.unavatar.as_mut().unwrap().source;
+		source["animator"]["controllers"][0]["layers"][0]["anyStateTransitions"][0][key] = old;
+	}
+}
+
+/// Fixed-time AnyState switches between constant poses. Only a complete
+/// bank of morph channels can crossfade without a write-defaults policy.
+pub fn expression_transition_timing(doc: &UnaDocument, id: &str) -> Option<(usize, usize, f32, bool)> {
+	let mut fields = id.strip_prefix("animator:")?.split(':');
+	let controller = fields.next()?.parse::<usize>().ok()?;
+	let index = fields.next()?.parse::<usize>().ok()?;
+	let state = fields.next()?;
+	if fields.next()? != "0" || fields.next().is_some() {
+		return None;
+	}
+	let layer = &doc.unavatar.as_ref()?.source["animator"]["controllers"][controller]["layers"][index];
+	let states = layer["states"].as_array()?;
+	let edges = layer["anyStateTransitions"].as_array()?;
+	if edges.len() != states.len() || layer["defaultWeight"].as_f64()? != 1.0 {
+		return None;
+	}
+	let mut channels = None;
+	let mut parameter = None;
+	let mut timing = None;
+	for edge in edges {
+		let [condition] = edge["conditions"].as_array()?.as_slice() else {
+			return None;
+		};
+		let name = condition["parameter"].as_str()?;
+		if condition["mode"] != "Equals"
+			|| parameter.replace(name).is_some_and(|p| p != name)
+			|| edge["hasFixedDuration"] != true
+			|| edge["hasExitTime"] != false
+			|| edge["interruptionSource"] != "None"
+			|| edge["mute"] != false
+			|| edge["solo"] != false
+		{
+			return None;
+		}
+		let dest = edge["destinationState"].as_str()?;
+		let pose = states.iter().find(|s| s["name"] == dest)?;
+		let motion = &pose["motion"];
+		if pose["transitionCount"] != 0 || motion["objectReferenceBindingCount"] != 0 {
+			return None;
+		}
+		let bindings = motion["curveBindings"].as_array()?;
+		let mut set = BTreeSet::new();
+		for b in bindings {
+			b["constantValue"].as_f64()?;
+			if !set.insert(b["propertyName"].as_str()?.strip_prefix("blendShape.")?) {
+				return None;
+			}
+		}
+		if set.is_empty() || channels.as_ref().is_some_and(|prior| prior != &set) {
+			return None;
+		}
+		channels = Some(set);
+		let seconds = edge["duration"].as_f64()? as f32;
+		if !(0.0..=3600.0).contains(&seconds) {
+			return None;
+		}
+		if stable_identifier(pose["path"].as_str().unwrap_or(dest)) == state {
+			if timing.is_some() {
+				return None;
+			}
+			timing = Some((controller, index, seconds, edge["canTransitionToSelf"].as_bool()?));
+		}
+	}
+	timing
+}
+
+/// Refresh only morph actions whose channels are already bound. Other FX
+/// (visibility, materials, etc.) require the full model preparation path.
+pub fn refresh_unavatar_expression_actions(document: &mut UnaDocument, ids: &[String], values: &BTreeMap<String, f32>) {
+	let (Some(ext), Some(catalog)) = (&document.unavatar, &document.expression_catalog) else {
+		return;
+	};
+	let bound = |action: &UnaRuntimeAction| {
+		action.id.starts_with("animator:")
+			&& !action.effects.is_empty()
+			&& action.effects.iter().all(|effect| match effect {
+				UnaRuntimeActionEffect::ExpressionWeight { name, .. } => catalog.presets.iter().any(|p| p.name == *name),
+				_ => false,
+			})
+	};
+	let mut updated = unavatar_animator_runtime_actions(ext, document.scene.as_ref(), ids, values).unwrap_or_default();
+	if let Some(scene) = document.scene.as_ref() {
+		// Author clips can reset obsolete shapes. Only discard a no-op if
+		// the shape is absent from the entire scene, not merely unbound.
+		let mut existing = None;
+		for action in &mut updated {
+			action.effects.retain(|effect| {
+				let UnaRuntimeActionEffect::ExpressionWeight { name, weight } = effect else {
+					return true;
+				};
+				if *weight != 0.0 || catalog.presets.iter().any(|p| p.name == *name) {
+					return true;
+				}
+				existing
+					.get_or_insert_with(|| {
+						scene
+							.meshes
+							.iter()
+							.flatten()
+							.flat_map(|m| &m.morph_target_names)
+							.collect::<BTreeSet<_>>()
+					})
+					.contains(name)
+			});
+		}
+	}
+	let mut actions = document.runtime_actions.take().unwrap_or_default().actions;
+	actions.retain(|a| !bound(a));
+	for action in updated.into_iter().filter(bound) {
+		if !actions.iter().any(|old| old.id == action.id) {
+			actions.push(action);
+		}
+	}
+	document.runtime_actions = (!actions.is_empty()).then_some(UnaRuntimeActionSet { actions });
 }
 
 fn unavatar_animator_runtime_actions(
@@ -5452,6 +6025,7 @@ fn add_expression_catalog_bind(
 				morph_target_index,
 				weight_scale,
 			}],
+			..Default::default()
 		});
 		return true;
 	};
@@ -6218,10 +6792,8 @@ fn remap_scene_node_references(scene: &mut UnaSceneSnapshot, old_node: usize, ne
 		if constraint.target_node == old_node {
 			constraint.target_node = new_node;
 		}
-		if let UnaNodeConstraintKind::UnityAim { world_up_node, .. } = &mut constraint.kind {
-			if *world_up_node == Some(old_node) {
-				*world_up_node = Some(new_node);
-			}
+		if let Some(up) = constraint.kind.world_up_node_mut().filter(|up| **up == old_node) {
+			*up = new_node;
 		}
 	}
 }
@@ -6518,7 +7090,7 @@ fn retarget_merge_armature_skins(scene: &mut UnaSceneSnapshot, mappings: &[(usiz
 	retargeted
 }
 
-fn retarget_merge_armature_dynamics(settings: &mut UnaDynamicsSettings, mappings: &[(usize, usize)]) -> usize {
+fn retarget_merge_armature_dynamics(scene: &UnaSceneSnapshot, settings: &mut UnaDynamicsSettings, mappings: &[(usize, usize)]) -> usize {
 	if mappings.is_empty() {
 		return 0;
 	}
@@ -6547,8 +7119,25 @@ fn retarget_merge_armature_dynamics(settings: &mut UnaDynamicsSettings, mappings
 		}
 		group.interaction_chain_start_index = group.interaction_chain_start_index.min(group.bone_node_indices.len());
 	}
+	let world = settings
+		.colliders
+		.iter()
+		.any(|c| resolved.contains_key(&c.node))
+		.then(|| scene_world_matrices(scene));
 	for collider in &mut settings.colliders {
 		if let Some(&target_node) = resolved.get(&collider.node) {
+			// Keep the volume fixed in bind space, including its capsule axis.
+			if let Some(world) = &world
+				&& let (Some(&old), Some(&new)) = (world.get(collider.node), world.get(target_node))
+			{
+				let local = inverse_finite_or_identity(new) * old;
+				let (_, rotation, _) = local.to_scale_rotation_translation();
+				if !local.is_finite() || !rotation.is_finite() || new.determinant().abs() <= f32::EPSILON {
+					continue;
+				}
+				collider.position = local.transform_point3(Vec3::from_array(collider.position)).to_array();
+				collider.rotation = (rotation.normalize() * Quat::from_array(collider.rotation)).to_array();
+			}
 			collider.node = target_node;
 			retargeted += 1;
 		}
@@ -6587,6 +7176,16 @@ fn retarget_merge_armature_node_constraint_sources(scene: &mut UnaSceneSnapshot,
 	if resolved.is_empty() {
 		return 0;
 	}
+	let keeps_attachment = |kind: &UnaNodeConstraintKind| match kind {
+		UnaNodeConstraintKind::UnityParent => true,
+		UnaNodeConstraintKind::Vrchat(v) => !v.solve_in_local_space,
+		_ => false,
+	};
+	let rest_world = scene
+		.node_constraints
+		.iter()
+		.any(|c| keeps_attachment(&c.kind) && c.sources.iter().any(|s| resolved.contains_key(&s.source_node)))
+		.then(|| scene_world_matrices(scene));
 	let mut retargeted = 0usize;
 	for constraint in &mut scene.node_constraints {
 		if let Some(&target_node) = resolved.get(&constraint.source_node) {
@@ -6595,18 +7194,29 @@ fn retarget_merge_armature_node_constraint_sources(scene: &mut UnaSceneSnapshot,
 		}
 		for source in &mut constraint.sources {
 			if let Some(&target_node) = resolved.get(&source.source_node) {
+				if let Some(world) = &rest_world
+					&& keeps_attachment(&constraint.kind)
+				{
+					// Preserve the attachment in world space when the replacement
+					// humanoid bone has a different rest orientation or origin.
+					let (Some(&old), Some(&new)) = (world.get(source.source_node), world.get(target_node)) else {
+						continue;
+					};
+					let local = inverse_finite_or_identity(new) * old;
+					let [x, y, z] = source.rotation_offset.map(f32::to_radians);
+					let (_, rotation, _) = local.to_scale_rotation_translation();
+					source.rotation_offset = parent_offset_degrees(rotation * Quat::from_euler(glam::EulerRot::XYZ, x, y, z));
+					source.translation_offset = local.transform_point3(Vec3::from_array(source.translation_offset)).to_array();
+				}
 				source.source_node = target_node;
 				retargeted += 1;
 			}
 		}
-		if let UnaNodeConstraintKind::UnityAim {
-			world_up_node: Some(node), ..
-		} = &mut constraint.kind
+		if let Some(node) = constraint.kind.world_up_node_mut()
+			&& let Some(&target_node) = resolved.get(node)
 		{
-			if let Some(&target_node) = resolved.get(node) {
-				*node = target_node;
-				retargeted += 1;
-			}
+			*node = target_node;
+			retargeted += 1;
 		}
 	}
 	retargeted
@@ -7761,7 +8371,8 @@ fn apply_unavatar_shape_changer_sets(
 					};
 					(target, shape_name, value)
 				} else {
-					if !matches!(modular_avatar_shape_change_type(shape), Some("Set" | "set" | "1")) {
+					let deletes = matches!(modular_avatar_shape_change_type(shape), None | Some("Delete" | "delete" | "0"));
+					if deletes && (!visible_components_only || component.get(CUT_MARK).is_some()) {
 						continue;
 					}
 					let Some(shape_name) = modular_avatar_shape_name(shape) else {
@@ -7776,7 +8387,7 @@ fn apply_unavatar_shape_changer_sets(
 						missing += 1;
 						continue;
 					};
-					(target, shape_name, modular_avatar_shape_value(shape))
+					(target, shape_name, if deletes { 100.0 } else { modular_avatar_shape_value(shape) })
 				};
 			if ensure_unique_mesh_for_node(scene, target).is_some() && apply_blend_shape_weight(scene, target, &shape_name, value) {
 				applied += 1;
@@ -8546,7 +9157,7 @@ fn modular_avatar_approximation_detail(short_type: &str, count: usize) -> String
 		"ModularAvatarMeshCutter" => "enabled static vertex-filter deletion only; ReactiveObject dynamic gating is not evaluated",
 		"ModularAvatarMeshSettings" => "renderer metadata subset",
 		"ModularAvatarScaleAdjuster" => "resolver-side transform/scale subset",
-		"ModularAvatarShapeChanger" => "enabled static set/delete payloads only; ReactiveObject dynamic gating is not evaluated",
+		"ModularAvatarShapeChanger" => "enabled static set/delete payloads, gated by wardrobe visibility only; other ReactiveObject gating is not evaluated",
 		_ => "preserved/applied subset only",
 	};
 	format!("{count} active approximate component(s); {scope}")
@@ -8635,7 +9246,12 @@ fn apply_unavatar_modular_avatar_with_context(
 		vertex_filter_unsupported,
 	) = apply_unavatar_vertex_filters_with_texture_assets(
 		scene,
-		components,
+		// Shape Changer の削除は、何が見えるか決まってから行う（`cut_shapes_of_visible_changers`）。
+		&components
+			.iter()
+			.filter(|c| c.get("shortType").and_then(Value::as_str) != Some("ModularAvatarShapeChanger"))
+			.cloned()
+			.collect::<Vec<_>>(),
 		&node_ids,
 		&registry_paths,
 		&paths,
@@ -8844,6 +9460,8 @@ pub fn apply_unavatar_wardrobe_set(document: &mut UnaDocument, set_id: &str) -> 
 	let Some(operations) = unavatar_wardrobe_set_operations(&unavatar, set_id) else {
 		return Err(format!(".unavatar wardrobe set not found: {set_id}"));
 	};
+	// 前の衣装に重ねた小物を外してから着替える。
+	props::restore(document);
 	let base_id = unavatar_base_wardrobe_set(&unavatar).map(|(id, _)| id.to_string());
 	let base_asset_groups = if base_id.as_deref() != Some(set_id) {
 		base_id
@@ -8943,6 +9561,8 @@ pub fn apply_unavatar_wardrobe_set(document: &mut UnaDocument, set_id: &str) -> 
 	};
 	document.runtime_model_mut().set_active_wardrobe_set(Some(set_id.to_string()));
 	document.runtime_model_mut().set_active_asset_groups(active_asset_groups);
+	animator_toggle::apply(document);
+	apply_unavatar_props(document);
 	report.active_asset_groups = document.runtime_model().active_asset_groups().to_vec();
 	let step_started = Instant::now();
 	refresh_wardrobe_apply_report_scoped_assets(document, &mut report);
@@ -8995,6 +9615,56 @@ fn apply_unavatar_base_wardrobe(scene: &mut UnaSceneSnapshot, unavatar: &UnaUnav
 	}
 }
 
+/// もう消した所を、形を縮めて隠し直さないための印。
+const CUT_MARK: &str = "UN_cut";
+
+/// 初めの姿で見えている物の Shape Changer が消す所を、メッシュから取り除く。
+/// 隠れている物の分は残し、それを着た時に形を縮めて隠す。
+fn cut_shapes_of_visible_changers(scene: &mut UnaSceneSnapshot, unavatar: &mut UnaUnavatarExtension, report: &mut ImportReport) {
+	let node_ids = scene_node_ids(scene);
+	let registry_paths = unavatar_node_registry_paths(Some(unavatar));
+	let paths = scene_node_paths(scene);
+	let normalized_paths = scene_node_normalized_paths(scene);
+	let visible = scene.effective_visibility();
+	let source = &mut unavatar.source;
+	let place = if source.get("modularAvatar").is_some() {
+		"/modularAvatar/components"
+	} else {
+		"/source/modularAvatar/components"
+	};
+	let components = source.pointer_mut(place).and_then(Value::as_array_mut);
+	let mut cutting = Vec::new();
+	for component in components.into_iter().flatten() {
+		if component.get("shortType").and_then(Value::as_str) != Some("ModularAvatarShapeChanger") {
+			continue;
+		}
+		let at = modular_avatar_component_target_ref(component)
+			.and_then(|target| modular_avatar_reference_index(target, &node_ids, &registry_paths, &paths, &normalized_paths));
+		// 場所の分からない物は、見えているとみなす。
+		if at.is_none_or(|at| visible.get(at).copied().unwrap_or(false)) {
+			cutting.push(component.clone());
+			component[CUT_MARK] = Value::Bool(true);
+		}
+	}
+	if cutting.is_empty() {
+		return;
+	}
+	let (nodes, _, triangles, missing, skipped, unsupported) = apply_unavatar_vertex_filters_with_texture_assets(
+		scene,
+		&cutting,
+		&node_ids,
+		&registry_paths,
+		&paths,
+		&normalized_paths,
+		&BTreeMap::new(),
+	);
+	if nodes > 0 || missing > 0 || skipped > 0 || unsupported > 0 {
+		report.push_info(format!(
+			".unavatar Modular Avatar: shape_changer_delete_nodes={nodes}, shape_changer_delete_triangles={triangles}, shape_changer_delete_missing={missing}, shape_changer_delete_skipped={skipped}, shape_changer_delete_unsupported={unsupported}"
+		));
+	}
+}
+
 fn apply_visible_unavatar_shape_changer_sets_after_wardrobe(
 	scene: &mut UnaSceneSnapshot,
 	unavatar: &UnaUnavatarExtension,
@@ -9009,7 +9679,10 @@ fn apply_visible_unavatar_shape_changer_sets_after_wardrobe(
 	let registry_paths = unavatar_node_registry_paths(Some(unavatar));
 	let paths = scene_node_paths(scene);
 	let normalized_paths = scene_node_normalized_paths(scene);
-	apply_unavatar_shape_changer_sets(scene, components, &node_ids, &registry_paths, &paths, &normalized_paths, true)
+	let result = apply_unavatar_shape_changer_sets(scene, components, &node_ids, &registry_paths, &paths, &normalized_paths, true);
+	// 着替えで素体の形が決まり直したので、服の形も合わせ直す。
+	apply_unavatar_blendshape_syncs(scene, components, &node_ids, &registry_paths, &paths, &normalized_paths);
+	result
 }
 
 fn reset_scene_visibility(scene: &mut UnaSceneSnapshot) {
@@ -9254,8 +9927,16 @@ fn build_materials(document: &gltf::Document) -> Vec<UnaMaterialPbr> {
 				.and_then(unavatar_material_cull_mode_from_source_params)
 				.unwrap_or(if double_sided { UnaCullMode::Off } else { UnaCullMode::Back });
 			let pbr = m.pbr_metallic_roughness();
-			let factor = pbr.base_color_factor();
-			let tex = pbr.base_color_texture().map(|t| t.texture().source().index());
+			// Files written before Exporter 3.0 may carry the leftover `_BaseColor` / `_BaseMap` in the glTF fields.
+			let lil = extras.as_ref().filter(|extras| unavatar_material_extras_are_liltoon(extras));
+			let factor = lil
+				.and_then(|extras| unavatar_material_color_param_rgba(extras, "_Color"))
+				.unwrap_or_else(|| pbr.base_color_factor());
+			let tex = lil
+				.and_then(|extras| unavatar_material_texture_param_index(extras, "_MainTex"))
+				.and_then(|index| document.textures().nth(index))
+				.or_else(|| pbr.base_color_texture().map(|t| t.texture()))
+				.map(|texture| texture.source().index());
 			let gltf_uv_offset_scale = pbr.base_color_texture().and_then(texture_info_uv_offset_scale);
 			let normal_texture_index = m.normal_texture().map(|t| t.texture().source().index());
 			let normal_texture_scale = m.normal_texture().map(|t| t.scale()).unwrap_or(1.0);
@@ -9264,7 +9945,7 @@ fn build_materials(document: &gltf::Document) -> Vec<UnaMaterialPbr> {
 			let emissive_factor = extras
 				.as_ref()
 				.and_then(unavatar_material_emissive_factor_from_source_params)
-				.unwrap_or_else(|| m.emissive_factor());
+				.unwrap_or_else(|| m.emissive_factor().map(|v| v * m.emissive_strength().unwrap_or(1.0)));
 			let emissive_texture_index = m.emissive_texture().map(|t| t.texture().source().index());
 			let mut unavatar_liltoon_like = extras.as_ref().and_then(unavatar_liltoon_like_from_extras);
 			if let Some(liltoon_like) = unavatar_liltoon_like.as_mut() {
@@ -9326,6 +10007,7 @@ fn build_materials(document: &gltf::Document) -> Vec<UnaMaterialPbr> {
 				uv_offset_scale,
 				mtoon: unavatar_mtoon,
 				liltoon_like: unavatar_liltoon_like,
+				alpha_by_expression: false,
 				unavatar_material: extras,
 			}
 		})
@@ -9588,6 +10270,11 @@ fn unavatar_material_source_is_liltoon(family: &str, source_shader: &str) -> boo
 	family.eq_ignore_ascii_case("liltoon") || source_shader.to_ascii_lowercase().contains("liltoon")
 }
 
+fn unavatar_material_extras_are_liltoon(extras: &Value) -> bool {
+	let text = |key| extras.get(key).and_then(Value::as_str).unwrap_or("");
+	unavatar_material_source_is_liltoon(text("family"), text("sourceShader"))
+}
+
 fn unavatar_material_model_is_untoon(extras: &Value) -> bool {
 	let Some(model) = extras
 		.get("unMaterialModel")
@@ -9722,8 +10409,13 @@ fn unavatar_liltoon_like_from_extras(extras: &Value) -> Option<UnaLilToonLikeMat
 		color_factor_color_space,
 		..Default::default()
 	};
-	if source_shader_lower.contains("transparent") && !source_shader_lower.contains("twopass") {
-		out.blend_state.pre_zwrite_factor = 0.0;
+	if source_is_liltoon {
+		out.blend_state.back_pass = source_shader_lower.contains("twopasstransparent");
+		out.blend_state.zwrite_factor = unavatar_material_float_param(extras, "_ZWrite")
+			.unwrap_or(if source_shader_lower.contains("gem") { 0.0 } else { 1.0 })
+			.clamp(0.0, 1.0);
+		out.blend_state.ztest = unavatar_material_u8_param(extras, "_ZTest", 4);
+		out.blend_state.pre_ztest = unavatar_material_u8_param(extras, "_PreZTest", 4);
 	}
 	out.texture_uv_offset_scales = unavatar_material_uv_offset_scales(extras);
 	out.texture_uv_mode_factors = unavatar_material_uv_mode_factors(extras);
@@ -9734,6 +10426,10 @@ fn unavatar_liltoon_like_from_extras(extras: &Value) -> Option<UnaLilToonLikeMat
 	}
 	if let Some(value) = unavatar_material_vector_param(extras, "_LightDirectionOverride") {
 		out.rendering.light_direction_override_factor = value;
+	}
+	if source_is_liltoon && source_shader_lower.contains("fakeshadow") {
+		out.rendering.fake_shadow_vector_factor =
+			Some(unavatar_material_vector_param(extras, "_FakeShadowVector").unwrap_or([0.0, 0.0, 0.0, 0.05]));
 	}
 	if let Some(value) = untoon.and_then(|m| {
 		json_vec4(
@@ -11158,6 +11854,12 @@ fn unavatar_liltoon_like_from_extras(extras: &Value) -> Option<UnaLilToonLikeMat
 	if let Some(value) = unavatar_material_float_param(extras, "_OutlineZBias") {
 		out.outline.z_bias_factor = value;
 	}
+	if let Some(value) = unavatar_material_float_param(extras, "_OutlineVertexR2Width") {
+		out.outline.vertex_width_mode_factor = value;
+	}
+	if let Some(value) = unavatar_material_vector_param(extras, "_OutlineTexHSVG") {
+		out.outline.texture_hsvg_factor = value;
+	}
 	if unavatar_material_liltoon_alpha_mask_enabled(extras) {
 		if let Some(value) = unavatar_material_float_param(extras, "_AlphaMaskMode") {
 			out.alpha_mask.mode_factor = value.clamp(0.0, 4.0);
@@ -11176,6 +11878,9 @@ fn unavatar_liltoon_like_from_extras(extras: &Value) -> Option<UnaLilToonLikeMat
 	out.fur.enabled_factor = unavatar_material_float_param(extras, "_UseFur")
 		.unwrap_or_else(|| if source_shader_lower.contains("fur") { 1.0 } else { 0.0 })
 		.clamp(0.0, 1.0);
+	if let Some(value) = unavatar_material_float_param(extras, "_FurCull") {
+		out.fur.cull_factor = value.clamp(0.0, 2.0);
+	}
 	if let Some(value) = unavatar_material_float_param(extras, "_FurLayerNum") {
 		out.fur.layer_count_factor = value.clamp(1.0, 3.0);
 	}
@@ -11820,6 +12525,63 @@ fn mesh_buffers_from_vertex_payload(
 	}
 }
 
+/// この primitive が使わない頂点を捨てる。材質ごとに分かれたメッシュは、どの primitive も全体の頂点を持っているため、
+/// そのままでは同じ頂点を材質の数だけ抱えてしまう。捨てた物があれば `true`。
+fn drop_unused_vertices(buffers: &mut UnaMeshBuffers) -> bool {
+	fn keep<T: Copy>(values: &mut Vec<T>, kept: &[usize]) {
+		// 頂点数の合わない値は、読み手が足りない分を補うので触らない。
+		if kept.last().is_some_and(|last| *last < values.len()) {
+			*values = kept.iter().map(|&old| values[old]).collect();
+		}
+	}
+	let count = buffers.positions.len();
+	let Some(indices) = &mut buffers.indices else { return false };
+	let mut used = vec![false; count];
+	for &index in indices.iter() {
+		match used.get_mut(index as usize) {
+			Some(used) => *used = true,
+			None => return false,
+		}
+	}
+	let kept: Vec<usize> = (0..count).filter(|&i| used[i]).collect();
+	if kept.is_empty() || kept.len() == count {
+		return false;
+	}
+	let mut moved = vec![0u32; count];
+	for (new, &old) in kept.iter().enumerate() {
+		moved[old] = new as u32;
+	}
+	for index in indices.iter_mut() {
+		*index = moved[*index as usize];
+	}
+	keep(&mut buffers.positions, &kept);
+	if let Some(normals) = &mut buffers.normals {
+		keep(normals, &kept);
+	}
+	for values in [&mut buffers.tangents, &mut buffers.colors_0, &mut buffers.weights].into_iter().flatten() {
+		keep(values, &kept);
+	}
+	let uvs = [
+		&mut buffers.tex_coords_0,
+		&mut buffers.tex_coords_1,
+		&mut buffers.tex_coords_2,
+		&mut buffers.tex_coords_3,
+	];
+	for values in uvs.into_iter().flatten() {
+		keep(values, &kept);
+	}
+	if let Some(joints) = &mut buffers.joints {
+		keep(joints, &kept);
+	}
+	for target in &mut buffers.morph_targets {
+		keep(&mut target.position_deltas, &kept);
+		for values in [&mut target.normal_deltas, &mut target.tangent_deltas].into_iter().flatten() {
+			keep(values, &kept);
+		}
+	}
+	true
+}
+
 struct PrimitiveReadInput<'a> {
 	prim: gltf::Primitive<'a>,
 	buffers: &'a [gltf::buffer::Data],
@@ -12207,6 +12969,7 @@ fn scene_snapshot_from_gltf_inner(
 		}
 	}
 	let mut vertex_payload_cache = BTreeMap::new();
+	let mut trimmed_payload_ids = BTreeMap::<(u64, Option<usize>), u64>::new();
 	let mut vertex_payload_remaining_counts = vertex_payload_key_counts.clone();
 	let mut mesh_primitive_count = 0usize;
 	let mut mesh_cacheable_primitive_count = 0usize;
@@ -12231,7 +12994,8 @@ fn scene_snapshot_from_gltf_inner(
 			} else {
 				false
 			};
-			if let Some((buf, cache_hit, cacheable, primitive_profile)) = read_primitive(PrimitiveReadInput {
+			let index_accessor = prim.indices().map(|accessor| accessor.index());
+			if let Some((mut buf, cache_hit, cacheable, primitive_profile)) = read_primitive(PrimitiveReadInput {
 				prim,
 				buffers,
 				mesh_weights: mw,
@@ -12248,6 +13012,16 @@ fn scene_snapshot_from_gltf_inner(
 				mesh_primitive_count += 1;
 				mesh_cacheable_primitive_count += usize::from(cacheable);
 				mesh_vertex_payload_cache_hits += usize::from(cache_hit);
+				if drop_unused_vertices(&mut buf)
+					&& let Some(id) = buf.vertex_payload_id
+				{
+					// 同じ頂点を分け合えるのは、同じ面を描く primitive だけになる。
+					let id = *trimmed_payload_ids.entry((id, index_accessor)).or_insert_with(|| {
+						next_vertex_payload_id += 1;
+						next_vertex_payload_id - 1
+					});
+					buf.vertex_payload_id = Some(id);
+				}
 				let vertex_count = buf.positions.len();
 				let index_count = buf.indices.as_ref().map(Vec::len).unwrap_or(0);
 				let morph_count = buf.morph_targets.len();
@@ -12449,18 +13223,7 @@ impl AvatarImporter for GltfImporter {
 						root_json = Some(gltf_root_json_from_bytes(&bytes)?);
 						import_profile_messages.push(format!("glTF import profile: root_json_ms={}", json_started.elapsed().as_millis()));
 					}
-					let normalize_started = Instant::now();
-					let import_bytes = if bytes.starts_with(b"glTF") && root_json.as_ref().is_some_and(|root| !root_has_webp_image(root)) {
-						Cow::Borrowed(bytes.as_slice())
-					} else {
-						normalize_webp_glb_for_gltf_import(&bytes)?
-					};
-					let normalized_owned = matches!(&import_bytes, Cow::Owned(_));
-					import_profile_messages.push(format!(
-						"glTF import profile: webp_normalize_ms={} rebuilt_glb={}",
-						normalize_started.elapsed().as_millis(),
-						normalized_owned
-					));
+					let is_glb = bytes.starts_with(b"glTF");
 					let decode_image_indices = precomputed_decode_image_indices.or_else(|| {
 						initial_image_decode_indices_for_import(
 							root_json.as_ref(),
@@ -12469,8 +13232,22 @@ impl AvatarImporter for GltfImporter {
 							&mut import_profile_messages,
 						)
 					});
+					let normalize_started = Instant::now();
+					let plain_glb = is_glb && root_json.as_ref().is_some_and(|root| !root_has_webp_image(root));
+					let rebuilt = match normalize_webp_glb_for_gltf_import(if plain_glb { &[] } else { &bytes })? {
+						Cow::Owned(rebuilt) => Some(rebuilt),
+						Cow::Borrowed(_) => None,
+					};
+					import_profile_messages.push(format!(
+						"glTF import profile: webp_normalize_ms={} rebuilt_glb={}",
+						normalize_started.elapsed().as_millis(),
+						rebuilt.is_some()
+					));
 					let import_slice_started = Instant::now();
-					let imported = import_gltf_slice_parallel_images(import_bytes.as_ref(), decode_image_indices.as_ref())?;
+					let imported = match (rebuilt, original_glb_bin_range.clone()) {
+						(None, Some(bin)) => import_glb_parallel_images(bytes, bin, decode_image_indices.as_ref())?,
+						(rebuilt, _) => import_gltf_slice_parallel_images(rebuilt.as_ref().unwrap_or(&bytes), decode_image_indices.as_ref())?,
+					};
 					import_profile_messages.push(format!(
 						"glTF import profile: gltf_import_slice_ms={}",
 						import_slice_started.elapsed().as_millis()
@@ -12484,7 +13261,7 @@ impl AvatarImporter for GltfImporter {
 						imported.3.image_count,
 						imported.3.image_decode_workers
 					));
-					if bytes.starts_with(b"glTF") {
+					if is_glb {
 						original_glb_file_path = Some(path.clone());
 					}
 					(Some(path), imported.0, imported.1, imported.2)
@@ -12638,7 +13415,7 @@ impl AvatarImporter for GltfImporter {
 		{
 			let step_started = Instant::now();
 			texture_asset_map =
-				append_unavatar_texture_assets_from_file(&mut scene, root, source_file_path, bin_range.start as u64, &mut report);
+				append_unavatar_texture_assets_from_file(&mut scene, root, source_file_path, bin_range, &mut report);
 			record_gltf_import_profile_step(&mut report, "append_texture_assets", step_started);
 			let step_started = Instant::now();
 			apply_unavatar_material_texture_asset_refs(&mut scene, root, &texture_asset_map);
@@ -12652,7 +13429,7 @@ impl AvatarImporter for GltfImporter {
 			record_gltf_import_profile_step(&mut report, "apply_texture_asset_refs", step_started);
 		}
 		let step_started = Instant::now();
-		let unavatar = root_json.as_ref().and_then(unavatar_extension_from_root);
+		let mut unavatar = root_json.as_ref().and_then(unavatar_extension_from_root);
 		record_gltf_import_profile_step(&mut report, "parse_unavatar_extension", step_started);
 		if let Some(scene_lighting) = unavatar.as_ref().and_then(unavatar_scene_lighting) {
 			scene.lighting = Some(scene_lighting);
@@ -12663,7 +13440,7 @@ impl AvatarImporter for GltfImporter {
 			.and_then(|unavatar| unavatar_humanoid_profile(&scene, unavatar, &mut report));
 		record_gltf_import_profile_step(&mut report, "unavatar_humanoid_profile", step_started);
 		let mut modular_avatar_merge_mapping_pairs = Vec::new();
-		if let Some(unavatar) = &unavatar {
+		if let Some(unavatar) = &mut unavatar {
 			let step_started = Instant::now();
 			report_unavatar_path_diagnostics(&scene, unavatar, &mut report);
 			record_gltf_import_profile_step(&mut report, "path_diagnostics", step_started);
@@ -12714,6 +13491,10 @@ impl AvatarImporter for GltfImporter {
 			let step_started = Instant::now();
 			apply_unavatar_base_wardrobe(&mut scene, unavatar, &mut report);
 			record_gltf_import_profile_step(&mut report, "base_wardrobe", step_started);
+			let step_started = Instant::now();
+			cut_shapes_of_visible_changers(&mut scene, unavatar, &mut report);
+			record_gltf_import_profile_step(&mut report, "shape_changer_delete", step_started);
+			order_vrchat_constraints(&mut scene);
 		}
 		let step_started = Instant::now();
 		let runtime_actions = unavatar.as_ref().and_then(|unavatar| {
@@ -12726,13 +13507,29 @@ impl AvatarImporter for GltfImporter {
 		});
 		record_gltf_import_profile_step(&mut report, "runtime_actions", step_started);
 		let step_started = Instant::now();
-		let runtime_expression_names = expression_weight_names_from_runtime_actions(runtime_actions.as_ref());
-		let arkit_perfect_sync_names = arkit_perfect_sync_expression_name_set();
+		let mut runtime_expression_names = expression_weight_names_from_runtime_actions(runtime_actions.as_ref());
+		if let Some(ext) = &unavatar {
+			for i in 1..=14 {
+				if let Some(shape) = ext.source["faceInputs"][format!("viseme{i}")]["shape"]
+					.as_str()
+					.filter(|s| !s.is_empty())
+				{
+					runtime_expression_names.insert(shape.to_owned());
+				}
+			}
+			for (key, alias) in [("blink", "Blink"), ("mouthOpen", "A")] {
+				if let Some(shape) = ext.source["faceInputs"][key]["shape"].as_str().filter(|s| !s.is_empty()) {
+					runtime_expression_names.insert(shape.to_owned());
+					runtime_expression_names.insert(alias.to_owned());
+				}
+			}
+		}
+		let direct_face_names = direct_face_expression_name_set();
 		let mut expression_catalog = if unavatar.is_some() {
 			expression_catalog_from_morph_target_names(
 				&scene,
 				(!runtime_expression_names.is_empty()).then_some(&runtime_expression_names),
-				Some(&arkit_perfect_sync_names),
+				Some(&direct_face_names),
 			)
 		} else {
 			None
@@ -12740,6 +13537,7 @@ impl AvatarImporter for GltfImporter {
 		record_gltf_import_profile_step(&mut report, "expression_catalog", step_started);
 		if let (Some(unavatar), Some(catalog)) = (unavatar.as_ref(), expression_catalog.as_mut()) {
 			let step_started = Instant::now();
+			bind_profile_face_curves(catalog, &scene, &unavatar.source);
 			apply_unavatar_blendshape_sync_expression_binds(catalog, &scene, unavatar, &mut report);
 			record_gltf_import_profile_step(&mut report, "blendshape_sync_expression_binds", step_started);
 		}
@@ -12748,7 +13546,7 @@ impl AvatarImporter for GltfImporter {
 			.as_ref()
 			.and_then(|unavatar| unavatar_dynamics_settings(&mut scene, unavatar, &mut report));
 		if let Some(settings) = spring_bones.as_mut() {
-			let retargeted = retarget_merge_armature_dynamics(settings, &modular_avatar_merge_mapping_pairs);
+			let retargeted = retarget_merge_armature_dynamics(&scene, settings, &modular_avatar_merge_mapping_pairs);
 			if retargeted > 0 {
 				report.push_info(format!(".unavatar Modular Avatar: merge_armature_dynamics_nodes={retargeted}"));
 			}
@@ -12801,6 +13599,9 @@ impl AvatarImporter for GltfImporter {
 			document.runtime_model_mut().set_active_asset_groups(asset_groups);
 		}
 
+		accessory_loop::initialize(&mut document);
+		animator_toggle::initialize(&mut document);
+		animator_toggle::apply(&mut document);
 		Ok(ImportResult { document, report })
 	}
 }
@@ -12839,6 +13640,27 @@ mod tests {
 			morph_target_names: Vec::new(),
 			default_morph_weights: Vec::new(),
 		}
+	}
+
+	#[test]
+	fn vertices_that_no_face_uses_are_dropped() {
+		let mut buf = test_skin_primitive(vec![[0, 0, 0, 0], [1, 0, 0, 0], [2, 0, 0, 0], [3, 0, 0, 0]], vec![[1.0, 0.0, 0.0, 0.0]; 4]);
+		buf.positions = (0..4).map(|i| [i as f32, 0.0, 0.0]).collect();
+		buf.indices = Some(vec![3, 1, 3]);
+		buf.morph_targets = vec![UnaMorphTargetDeltas {
+			position_deltas: (0..4).map(|i| [0.0, i as f32, 0.0]).collect(),
+			normal_deltas: None,
+			tangent_deltas: None,
+		}];
+		assert!(drop_unused_vertices(&mut buf));
+		assert_eq!(buf.positions, [[1.0, 0.0, 0.0], [3.0, 0.0, 0.0]]);
+		assert_eq!(buf.joints.as_deref(), Some(&[[1, 0, 0, 0], [3, 0, 0, 0]][..]));
+		assert_eq!(buf.morph_targets[0].position_deltas, [[0.0, 1.0, 0.0], [0.0, 3.0, 0.0]]);
+		assert_eq!(buf.indices, Some(vec![1, 0, 1]));
+		assert!(!drop_unused_vertices(&mut buf));
+		// 壊れた番号がある時は、読み手がその面だけを飛ばせるよう、そのまま渡す。
+		buf.indices = Some(vec![0, 0, 9]);
+		assert!(!drop_unused_vertices(&mut buf));
 	}
 
 	fn test_skin_with_joint_count(count: usize) -> UnaSkin {
@@ -12901,6 +13723,21 @@ mod tests {
 		assert_eq!(skins[1].joint_nodes.len(), 560);
 		assert_eq!(meshes[0][0].joints.as_deref(), Some(&[[558, 0, 0, 0]][..]));
 		assert_eq!(meshes[0][0].vertex_payload_id, Some(7));
+	}
+
+	#[test]
+	fn an_effects_controller_written_as_the_animators_gets_its_name_back() {
+		let read = |list: Value| {
+			let root = serde_json::json!({"extensions": {UN_AVATAR_EXTENSION_NAME: {"animator": {"controllers": list}}}});
+			let list = unavatar_extension_from_root(&root).unwrap().source["animator"]["controllers"].take();
+			let kinds = list.as_array().unwrap().iter().map(|c| c["vrcLayerType"].as_str().unwrap().to_string());
+			kinds.collect::<Vec<_>>()
+		};
+		let one = |source: &str, kind: &str| serde_json::json!({"source": source, "vrcLayerType": kind});
+		let (root, base, fx) = (one("rootAnimator", ""), one("vrcDescriptor", "Base"), one("vrcDescriptor", "FX"));
+		assert_eq!(read(serde_json::json!([root, base])), ["FX", "Base"]);
+		assert_eq!(read(serde_json::json!([root, base, fx])), ["", "Base", "FX"]);
+		assert_eq!(read(serde_json::json!([root])), [""], "not a VRChat avatar");
 	}
 
 	#[test]
@@ -13230,14 +14067,14 @@ mod tests {
 		assert_eq!(settings.groups[0].bone_node_indices, vec![0, 1]);
 		assert_eq!(settings.groups[0].integration_type, UnaDynamicsIntegrationType::VrcAdvanced);
 		assert_eq!(settings.groups[0].pull, 0.25);
-		assert_eq!(settings.groups[0].spring, 0.35);
+		assert_eq!(settings.groups[0].spring, 0.15);
 		assert_eq!(settings.groups[0].stiffness, 0.45);
 		assert_eq!(settings.groups[0].gravity_falloff, 0.6);
 		assert_eq!(settings.groups[0].immobile, 0.35);
 		assert_eq!(settings.groups[0].immobile_type, UnaDynamicsImmobileType::World);
 		assert_eq!(settings.groups[0].stiffness_samples, vec![0.1125]);
 		assert_eq!(settings.groups[0].pull_samples, vec![0.125]);
-		assert_eq!(settings.groups[0].spring_samples, vec![0.175]);
+		assert_eq!(settings.groups[0].spring_samples, vec![0.3]);
 		assert_eq!(settings.groups[0].gravity_power_samples, vec![0.2]);
 		assert_eq!(settings.groups[0].gravity_falloff_samples, vec![0.3]);
 		assert_eq!(settings.groups[0].immobile_samples, vec![0.175]);
@@ -13264,7 +14101,9 @@ mod tests {
 		assert_eq!(interaction.allow_grabbing, Some(true));
 		assert_eq!(interaction.allow_posing, Some(false));
 		assert_eq!(interaction.parameter, "HairPB");
-		assert_eq!(settings.colliders.len(), 5);
+		assert_eq!(settings.colliders.len(), 6);
+		assert_eq!(settings.colliders[5].source_id, "no_collision_tail");
+		assert_eq!(settings.colliders[5].radius, 0.4);
 		assert_eq!(settings.colliders[0].source_kind, UnaDynamicsSourceKind::Unknown);
 		assert_eq!(settings.colliders[0].node, 0);
 		assert_eq!(settings.colliders[0].shape, UnaDynamicsColliderShape::Sphere);
@@ -13344,43 +14183,60 @@ mod tests {
 		assert_eq!(settings.groups.len(), 1);
 		assert_eq!(settings.groups[0].integration_type, UnaDynamicsIntegrationType::VrcAdvanced);
 		assert_eq!(settings.groups[0].spring, 0.3);
-		assert_eq!(settings.groups[0].spring_samples, vec![0.15, 0.3]);
+		assert_eq!(settings.groups[0].spring_samples, vec![0.3, 0.3]);
 	}
 
 	#[test]
-	fn advanced_vrc_physbone_zero_momentum_does_not_fall_back_to_spring_scalar() {
+	fn unity_parent_preserves_offset_when_source_joint_is_replaced() {
 		let mut scene = UnaSceneSnapshot {
 			nodes: vec![
-				test_scene_node("node_root", vec![1]),
-				test_scene_node("node_mid", vec![2]),
-				test_scene_node("node_tip", Vec::new()),
+				test_scene_node("old", vec![]),
+				test_scene_node("new", vec![]),
+				test_scene_node("target", vec![]),
 			],
-			roots: vec![0],
+			roots: vec![0, 1, 2],
 			..Default::default()
 		};
-		let unavatar = UnaUnavatarExtension {
-			spec_version: "0.1-preview".to_string(),
+		let old = Mat4::from_rotation_translation(Quat::from_rotation_z(0.9), Vec3::Y);
+		let new = Mat4::from_rotation_translation(Quat::from_rotation_y(-0.6), Vec3::X);
+		scene.nodes[0].transform = old.to_cols_array();
+		scene.nodes[1].transform = new.to_cols_array();
+		let ext = UnaUnavatarExtension {
+			spec_version: "0.1-preview".into(),
 			source: serde_json::json!({
-				"dynamics": [{
-					"id": "advanced_chain",
-					"source": "vrc_physbone",
-					"roots": [{"nodeId": "node_root", "path": "Root"}],
-					"sourceParams": {
-						"integrationType": "Advanced",
-						"pull": 0.3,
-						"spring": 0.7,
-						"momentum": 0.0,
-						"stiffness": 0.3
-					}
-				}]
+				"nodeConstraints":[{"kind":"parent","source":"unity_parent_constraint","target":{"nodeId":"target"},
+					"sources":[{"node":{"nodeId":"old"},"translationOffset":[1,2,3],"rotationOffset":[10,20,30]}]},
+					{"kind":"parent","source":"unity_parent_constraint","target":{"nodeId":"target"},
+					"rotate_y":false,"sources":[{"node":{"nodeId":"old"}}]}]
 			}),
 		};
-		let mut report = ImportReport::default();
-		let settings = unavatar_dynamics_settings(&mut scene, &unavatar, &mut report).expect("dynamics");
-
-		assert_eq!(settings.groups.len(), 1);
-		assert_eq!(settings.groups[0].integration_type, UnaDynamicsIntegrationType::VrcAdvanced);
-		assert_eq!(settings.groups[0].spring, 0.0);
+		scene.node_constraints = unavatar_node_constraints(
+			&ext,
+			&scene_node_ids(&scene),
+			&BTreeMap::new(),
+			&scene_node_paths(&scene),
+			&scene_node_normalized_paths(&scene),
+			&mut ImportReport::default(),
+		);
+		retarget_merge_armature_node_constraint_sources(&mut scene, &[(0, 1)]);
+		assert!(matches!(
+			scene.node_constraints[1].kind,
+			UnaNodeConstraintKind::Parent { rotate_y: false, .. }
+		));
+		let c = &scene.node_constraints[0];
+		assert!(matches!(c.kind, UnaNodeConstraintKind::UnityParent));
+		let s = &c.sources[0];
+		assert_eq!(s.source_node, 1);
+		let [x, y, z] = s.rotation_offset.map(f32::to_radians);
+		let actual = new
+			* Mat4::from_rotation_translation(
+				Quat::from_euler(glam::EulerRot::XYZ, x, y, z),
+				Vec3::from_array(s.translation_offset),
+			);
+		let q = Quat::from_rotation_y(-20f32.to_radians())
+			* Quat::from_rotation_x(10f32.to_radians())
+			* Quat::from_rotation_z(-30f32.to_radians());
+		assert!(actual.abs_diff_eq(old * Mat4::from_rotation_translation(q, Vec3::new(-1.0, 2.0, 3.0)), 1e-5));
 	}
 
 	#[test]
@@ -13429,6 +14285,49 @@ mod tests {
 		assert_eq!(constraints[0].sources[1].source_node, 3);
 		assert!((constraints[0].weight - 0.75).abs() < f32::EPSILON);
 		assert!(matches!(constraints[0].kind, UnaNodeConstraintKind::Parent { .. }));
+	}
+
+	#[test]
+	fn vrchat_constraints_run_after_those_they_follow() {
+		let mut scene = UnaSceneSnapshot {
+			nodes: vec![
+				test_scene_node("root", vec![1, 2, 4]),
+				test_scene_node("late", vec![]),
+				test_scene_node("early", vec![3]),
+				test_scene_node("tip", vec![]),
+				test_scene_node("fixed", vec![]),
+			],
+			roots: vec![0],
+			..Default::default()
+		};
+		let ext = UnaUnavatarExtension {
+			spec_version: "0.1".to_string(),
+			source: serde_json::json!({ "nodeConstraints": [
+				{ "kind": "vrchat", "target": { "nodeId": "late" }, "weight": 1.0, "positionAxes": [true, true, false],
+					"positionAtRest": [1, 2, 3], "sources": [{ "node": { "nodeId": "tip" }, "weight": 0.5, "translationOffset": [1, 2, 3] }],
+					"aim": { "aimVector": [0, 0, 1], "upVector": [0, 1, 0], "worldUpVector": [0, 1, 0], "worldUpType": "object_up" },
+					"worldUpObject": { "nodeId": "root" } },
+				{ "kind": "vrchat", "target": { "nodeId": "early" }, "rotationAxes": [true, true, true], "sources": [{ "node": { "nodeId": "root" } }] },
+				{ "kind": "vrchat", "target": { "nodeId": "fixed" }, "freezeToWorld": true, "sources": [] },
+				{ "kind": "vrchat", "target": { "nodeId": "fixed" }, "sources": [] }
+			] }),
+		};
+		let mut report = ImportReport::default();
+		let (ids, paths) = (scene_node_ids(&scene), scene_node_paths(&scene));
+		let normalized = scene_node_normalized_paths(&scene);
+		scene.node_constraints = unavatar_node_constraints(&ext, &ids, &BTreeMap::new(), &paths, &normalized, &mut report);
+		order_vrchat_constraints(&mut scene);
+		let targets = scene.node_constraints.iter().map(|c| c.target_node).collect::<Vec<_>>();
+		assert_eq!(targets, [2, 1, 4]);
+		let late = &scene.node_constraints[1];
+		assert_eq!(late.sources[0].translation_offset, [-1.0, 2.0, 3.0]);
+		let UnaNodeConstraintKind::Vrchat(settings) = &late.kind else {
+			panic!("{:?}", late.kind);
+		};
+		assert_eq!(settings.position_axes, [true, true, false]);
+		assert_eq!(settings.position_at_rest, [1.0, 2.0, 3.0]);
+		assert_eq!(settings.aim.unwrap().world_up_node, Some(0));
+		assert!(!late.kind.is_parent());
 	}
 
 	#[test]
@@ -13481,6 +14380,29 @@ mod tests {
 					{
 						"kind": "unity_scale",
 						"target": {"nodeId": "node_target"},
+						"scaleY": false,
+						"scaleOffset": [2.0, 1.0, 1.0],
+						"sources": [{"node": {"nodeId": "node_source_a"}, "weight": 1.0}]
+					},
+					{
+						"kind": "unity_look_at",
+						"target": {"nodeId": "node_target"},
+						"roll": 90.0,
+						"useUpObject": false,
+						"worldUpObject": {"nodeId": "node_gone"},
+						"sources": [{"node": {"nodeId": "node_source_a"}, "weight": 1.0}]
+					},
+					{
+						"kind": "unity_look_at",
+						"target": {"nodeId": "node_target"},
+						"roll": 90.0,
+						"useUpObject": true,
+						"worldUpObject": {"nodeId": "node_world_up"},
+						"sources": [{"node": {"nodeId": "node_source_a"}, "weight": 1.0}]
+					},
+					{
+						"kind": "unity_spring",
+						"target": {"nodeId": "node_target"},
 						"sources": [{"node": {"nodeId": "node_source_a"}, "weight": 1.0}]
 					}
 				]
@@ -13494,7 +14416,7 @@ mod tests {
 
 		let constraints = unavatar_node_constraints(&unavatar, &node_ids, &registry_paths, &paths, &normalized_paths, &mut report);
 
-		assert_eq!(constraints.len(), 3);
+		assert_eq!(constraints.len(), 6);
 		assert!(matches!(
 			constraints[0].kind,
 			UnaNodeConstraintKind::UnityAim {
@@ -13513,7 +14435,24 @@ mod tests {
 			}
 		));
 		assert_eq!(report.lost_features.len(), 1);
-		assert_eq!(report.lost_features[0].feature, "node_constraint.unity_scale");
+		assert!(matches!(
+			constraints[3].kind,
+			UnaNodeConstraintKind::UnityScale {
+				scale_x: true,
+				scale_y: false,
+				scale_offset: [2.0, 1.0, 1.0],
+				..
+			}
+		));
+		let look = |i: usize| match constraints[i].kind {
+			UnaNodeConstraintKind::UnityAim { world_up_type, world_up_node, rotation_offset, .. } => (world_up_type, world_up_node, rotation_offset),
+			_ => panic!("{:?}", constraints[i].kind),
+		};
+		let (up, node, [_, _, z, _]) = look(4);
+		assert_eq!((up, node), (UnaUnityConstraintWorldUpType::SceneUp, None));
+		assert!((z - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6, "the roll goes into the offset");
+		assert_eq!(look(5), (UnaUnityConstraintWorldUpType::ObjectUp, Some(4), [0.0, 0.0, 0.0, 1.0]));
+		assert_eq!(report.lost_features[0].feature, "node_constraint.unity_spring");
 	}
 
 	#[test]
@@ -13527,6 +14466,9 @@ mod tests {
 			roots: vec![0],
 			..Default::default()
 		};
+		for node in &mut scene.nodes {
+			node.transform = Mat4::from_translation(Vec3::Y * 0.1).to_cols_array();
+		}
 		let unavatar = UnaUnavatarExtension {
 			spec_version: "0.1-preview".to_string(),
 			source: serde_json::json!({
@@ -13880,6 +14822,258 @@ mod tests {
 			.collect::<Vec<_>>();
 		assert_eq!(chains, vec![vec![1, 2, 3]]);
 		assert!(chains.iter().all(|chain| !chain.starts_with(&[0, 1])));
+	}
+
+	#[test]
+	fn advanced_ignore_keeps_first_fork_as_a_shared_anchor() {
+		let mut scene = UnaSceneSnapshot {
+			nodes: vec![
+				test_scene_node("root", vec![1]),
+				test_scene_node("fork", vec![2, 3]),
+				test_scene_node("cloth", vec![]),
+				test_scene_node("trim", vec![]),
+			],
+			roots: vec![0],
+			..Default::default()
+		};
+		let ext = UnaUnavatarExtension {
+			spec_version: "0.1-preview".into(),
+			source: serde_json::json!({"dynamics":[{
+				"source":"vrc_physbone","roots":[{"nodeId":"root"}],"multiChildType":"Ignore",
+				"sourceParams":{"integrationType":"Advanced"}
+			}]}),
+		};
+		let settings = unavatar_dynamics_settings(&mut scene, &ext, &mut ImportReport::default()).unwrap();
+		let mut chains: Vec<_> = settings.groups.into_iter().map(|g| g.bone_node_indices).collect();
+		chains.sort();
+		assert_eq!(chains, vec![vec![1, 2], vec![1, 3]]);
+	}
+
+	#[test]
+	fn gravity_strands_share_a_fixed_fork_but_not_a_spring() {
+		let mut scene = UnaSceneSnapshot {
+			nodes: vec![
+				test_scene_node("fork", vec![1, 3]),
+				test_scene_node("a", vec![2]),
+				test_scene_node("tip_a", vec![]),
+				test_scene_node("b", vec![4]),
+				test_scene_node("tip_b", vec![]),
+			],
+			roots: vec![0],
+			..Default::default()
+		};
+		let ext = UnaUnavatarExtension {
+			spec_version: "0.1-preview".into(),
+			source: serde_json::json!({"dynamics":[{
+				"source":"vrc_physbone","roots":[{"nodeId":"fork"}],"multiChildType":"Ignore",
+				"gravity":[0,-0.4,0],"sourceParams":{"integrationType":"Simplified","spring":0.3,"limitType":"None"}
+			}]}),
+		};
+		let read = |scene: &mut UnaSceneSnapshot, ext: &UnaUnavatarExtension| {
+			unavatar_dynamics_settings(scene, ext, &mut ImportReport::default()).unwrap().groups
+		};
+		let groups = read(&mut scene, &ext);
+		assert_eq!(groups.len(), 2);
+		for group in groups {
+			assert_eq!(group.bone_node_indices[0], 0);
+			assert_eq!(group.integration_type, UnaDynamicsIntegrationType::VrcSimplified);
+			assert_eq!(group.spring, 0.3);
+		}
+	}
+
+	#[test]
+	fn a_pivot_moves_but_a_zero_length_anchor_does_not() {
+		let mut scene = UnaSceneSnapshot {
+			nodes: vec![
+				test_scene_node("Head", vec![1]),
+				test_scene_node("pivot", vec![2]),
+				test_scene_node("middle", vec![3]),
+				test_scene_node("tip", vec![]),
+			],
+			roots: vec![0],
+			..Default::default()
+		};
+		let ext = UnaUnavatarExtension {
+			spec_version: "0.1-preview".into(),
+			source: serde_json::json!({"dynamics":[{
+				"source":"vrc_physbone","component":{"nodeId":"pivot"},"roots":[{"nodeId":"pivot","path":"Head/pivot"}],
+				"multiChildType":"Ignore","gravity":[0,-0.1,0],"sourceParams":{"integrationType":"Simplified",
+				"spring":0.2,"pull":0.2,"limitType":"Polar","limitRotation":[0,90,0],"maxAngleX":15,"maxAngleZ":10}
+			}]}),
+		};
+		let read = |scene: &mut UnaSceneSnapshot, ext: &UnaUnavatarExtension| {
+			unavatar_dynamics_settings(scene, ext, &mut ImportReport::default())
+				.unwrap()
+				.groups
+				.remove(0)
+		};
+		scene.nodes[3].transform = Mat4::from_translation(Vec3::Y * 0.01).to_cols_array();
+		let anchored = read(&mut scene, &ext);
+		assert_eq!(anchored.bone_node_indices, vec![1, 2, 3]);
+		scene.nodes[2].transform = scene.nodes[3].transform;
+		let pivot = read(&mut scene, &ext);
+		assert_eq!(pivot.bone_node_indices, vec![0, 1, 2, 3]);
+		let limit = pivot.limit.unwrap();
+		assert_eq!(limit.limit_type, "Polar");
+		assert!(limit.limit_rotation_samples.iter().all(|r| (r[1] + 90.0).abs() < 1e-3));
+	}
+
+	/// Unity で、角度制限 40° に 0→1 の直線の曲線を掛けて測った、骨ごとの範囲。
+	#[test]
+	fn physbone_curves_end_at_the_last_bone_that_turns() {
+		// 子の並び, 付け根, (鎖の先端, 回る骨ごとの範囲)
+		type Case = (&'static [&'static [usize]], &'static [(usize, &'static [f32])]);
+		let cases: &[Case] = &[
+			(&[&[1], &[2], &[3], &[]], &[(3, &[0.0, 40.0])]),
+			(&[&[1], &[2], &[3], &[4], &[5], &[6], &[7], &[]], &[(7, &[0.0, 8.0, 16.0, 24.0, 32.0, 40.0])]),
+			// 付け根が枝分かれする。短い枝も、一番長い枝の長さで読む。
+			(&[&[1], &[2, 4], &[3], &[], &[5], &[]], &[(3, &[40.0]), (5, &[40.0])]),
+			(
+				&[&[1], &[2, 4], &[3], &[], &[5], &[6], &[7], &[8], &[]],
+				&[(3, &[10.0]), (8, &[10.0, 20.0, 30.0, 40.0])],
+			),
+			// 2本目で枝分かれする。
+			(&[&[1], &[2], &[3, 5], &[4], &[], &[6], &[]], &[(2, &[0.0]), (4, &[40.0]), (6, &[40.0])]),
+		];
+		for (children, expected) in cases {
+			let mut scene = UnaSceneSnapshot {
+				nodes: children
+					.iter()
+					.enumerate()
+					.map(|(index, children)| test_scene_node(&format!("n{index}"), children.to_vec()))
+					.collect(),
+				roots: vec![0],
+				..Default::default()
+			};
+			for node in &mut scene.nodes {
+				node.transform = Mat4::from_translation(Vec3::Y * 0.1).to_cols_array();
+			}
+			let ext = UnaUnavatarExtension {
+				spec_version: "0.1-preview".into(),
+				source: serde_json::json!({"dynamics":[{
+					"source":"vrc_physbone","roots":[{"nodeId":"n1"}],"multiChildType":"Ignore",
+					"sourceParams":{"integrationType":"Advanced","pull":0.5,"limitType":"Angle","maxAngleX":40,
+					"maxAngleXCurve":{"keys":[{"time":0,"value":0,"inTangent":1,"outTangent":1},{"time":1,"value":1,"inTangent":1,"outTangent":1}]}}
+				}]}),
+			};
+			let groups = unavatar_dynamics_settings(&mut scene, &ext, &mut ImportReport::default())
+				.unwrap()
+				.groups;
+			assert_eq!(groups.len(), expected.len());
+			for (tip, angles) in *expected {
+				let group = groups.iter().find(|g| g.bone_node_indices.last() == Some(tip)).unwrap();
+				// 枝から先の鎖は、付け根の動きに付いて行く。
+				let after_fork = children.len() == 7 && *tip != 2;
+				assert_eq!(group.center_node, after_fork.then_some(0));
+				// 最後の値は、回らない先端の分。
+				let turning = &group.max_angle_x_samples[..group.bone_node_indices.len() - 2];
+				assert_eq!(turning.len(), angles.len(), "{children:?} {tip}");
+				assert!(turning.iter().zip(*angles).all(|(a, b)| (a - b).abs() < 0.01), "{children:?} {tip}: {turning:?}");
+			}
+		}
+	}
+
+	#[test]
+	fn an_advanced_physbone_bounces_by_its_spring_not_by_an_exported_momentum() {
+		let mut scene = UnaSceneSnapshot {
+			nodes: vec![
+				test_scene_node("anchor", vec![1]),
+				test_scene_node("root", vec![2]),
+				test_scene_node("tip", vec![]),
+			],
+			roots: vec![0],
+			..Default::default()
+		};
+		for node in &mut scene.nodes {
+			node.transform = Mat4::from_translation(Vec3::Y * 0.1).to_cols_array();
+		}
+		// VRCPhysBone に momentum は無く、書き出し側は 0 を入れる。
+		let ext = UnaUnavatarExtension {
+			spec_version: "0.1-preview".into(),
+			source: serde_json::json!({"dynamics":[{
+				"source":"vrc_physbone","roots":[{"nodeId":"root"}],"multiChildType":"Ignore",
+				"sourceParams":{"integrationType":"Advanced","momentum":0,"spring":0.75,"pull":0.18,"stiffness":0.22}
+			}]}),
+		};
+		let settings = unavatar_dynamics_settings(&mut scene, &ext, &mut ImportReport::default()).unwrap();
+		let g = &settings.groups[0];
+		assert_eq!(g.integration_type, UnaDynamicsIntegrationType::VrcAdvanced);
+		assert_eq!(g.bone_node_indices, vec![0, 1, 2]);
+		assert_eq!((g.spring, g.pull, g.stiffness), (0.75, 0.18, 0.22));
+	}
+
+	#[test]
+	fn advanced_hinge_samples_root_and_last_moving_joint_in_local_space() {
+		let mut scene = UnaSceneSnapshot {
+			nodes: vec![
+				test_scene_node("anchor", vec![1]),
+				test_scene_node("root", vec![2]),
+				test_scene_node("middle", vec![3]),
+				test_scene_node("tip", vec![]),
+			],
+			roots: vec![0],
+			..Default::default()
+		};
+		for node in &mut scene.nodes {
+			node.transform = Mat4::from_translation(Vec3::Y * 0.1).to_cols_array();
+		}
+		let ext = UnaUnavatarExtension {
+			spec_version: "0.1-preview".into(),
+			source: serde_json::json!({"dynamics":[{
+				"name":"Side_Hair01","source":"vrc_physbone","component":{"nodeId":"root"},"roots":[{"nodeId":"root"}],"multiChildType":"Ignore",
+				"gravity":[0,0,0],"sourceParams":{"integrationType":"Advanced","momentum":0,"pull":0.31,"stiffness":0.32,
+				"limitType":"Hinge","limitRotation":[0,120,0],"maxAngleX":22,
+				"limitRotationYCurve":{"keys":[{"time":0.08,"value":0.25},{"time":0.97,"value":0.5}]}}
+			}]}),
+		};
+		let settings = unavatar_dynamics_settings(&mut scene, &ext, &mut ImportReport::default()).unwrap();
+		let group = &settings.groups[0];
+		assert_eq!(group.bone_node_indices, vec![0, 1, 2, 3]);
+		let limit = group.limit.as_ref().unwrap();
+		assert_eq!(limit.limit_type, "Hinge");
+		assert!((limit.limit_rotation_samples[0][1] + 30.0).abs() < 0.001);
+		assert!((limit.limit_rotation_samples[2][1] + 60.0).abs() < 0.001);
+	}
+
+	#[test]
+	fn physbone_limit_rotation_reaches_every_joint_in_bone_space() {
+		let ext = serde_json::json!({"sourceParams":{"limitRotation":[-30,90,0],
+			"limitRotationXCurve":{"keys":[{"time":0,"value":1,"inTangent":-1,"outTangent":-1},{"time":1,"value":0,"inTangent":-1,"outTangent":-1}]}}});
+		let samples = physbone_limit_rotations(&ext, &[1.0 / 3.0, 2.0 / 3.0, 1.0]);
+		assert_eq!(samples.len(), 3);
+		// 最後の関節では X の傾きが無くなり、左右を写した Y だけが残る。
+		assert!((samples[2][0]).abs() < 1e-3 && (samples[2][1] + 90.0).abs() < 0.1, "{samples:?}");
+		let tilt = |[x, y, z]: [f32; 3]| {
+			let turned = Quat::from_euler(glam::EulerRot::XYZ, x.to_radians(), y.to_radians(), z.to_radians()) * glam::Vec3::Y;
+			turned.angle_between(glam::Vec3::Y).to_degrees()
+		};
+		assert!((tilt(samples[0]) - 20.0).abs() < 0.1 && (tilt(samples[1]) - 10.0).abs() < 0.1, "{samples:?}");
+	}
+
+	#[test]
+	fn direct_offset_cone_drives_first_segment_without_parent_constraint() {
+		let mut scene = UnaSceneSnapshot {
+			nodes: vec![
+				test_scene_node("anchor", vec![1]),
+				test_scene_node("root", vec![2]),
+				test_scene_node("tip", vec![]),
+			],
+			roots: vec![0],
+			..Default::default()
+		};
+		for node in &mut scene.nodes {
+			node.transform = Mat4::from_translation(Vec3::Y * 0.1).to_cols_array();
+		}
+		let ext = UnaUnavatarExtension {
+			spec_version: "0.1-preview".into(),
+			source: serde_json::json!({"dynamics":[{
+				"source":"vrc_physbone","component":{"nodeId":"root"},"roots":[{"nodeId":"root"}],"multiChildType":"Ignore",
+				"gravity":[0,0,0],"sourceParams":{"integrationType":"Simplified","limitType":"Angle","limitRotation":[45,0,0],"maxAngleX":45}
+			}]}),
+		};
+		let settings = unavatar_dynamics_settings(&mut scene, &ext, &mut ImportReport::default()).unwrap();
+		assert_eq!(settings.groups[0].bone_node_indices, vec![0, 1, 2]);
+		assert_eq!(settings.groups[0].limit.as_ref().unwrap().limit_rotation_samples.len(), 2);
 	}
 
 	#[test]
@@ -15573,6 +16767,83 @@ mod tests {
 	}
 
 	#[test]
+	fn accessory_loop_follows_moved_subtree_but_requires_original_parent() {
+		use serde_json::json;
+		let mut doc = UnaDocument {
+			scene: Some(UnaSceneSnapshot {
+				nodes: vec![test_scene_node("proxy", vec![1]), test_scene_node("leaf", vec![])],
+				skins: vec![un_avatar_core::UnaSkin {
+					joint_nodes: vec![1],
+					inverse_bind_matrices: vec![],
+					skeleton_node: None,
+				}],
+				..Default::default()
+			}),
+			unavatar: Some(UnaUnavatarExtension {
+				spec_version: "0.1-preview".into(),
+				source: json!({
+					"nodes":[{"nodeId":"proxy","path":"Dress/Prop"},{"nodeId":"leaf","path":"Dress/Prop/Bone"}],
+					"animator":{"controllers":[{"source":"modularAvatarMergeAnimator","vrcLayerType":"FX","motionBasePath":"Dress",
+						"layers":[{"transformLoop":{"seconds":0.01,"tracks":[
+							{"path":"Prop/Bone","channel":"translation","samples":[[0,0,0],[1,0,0]]},
+							{"path":"Prop/Bone","channel":"rotation","samples":[[0,0,0,0],[0,0,0,1]]}
+						]}}]}]}
+				}),
+			}),
+			..Default::default()
+		};
+		accessory_loop::initialize(&mut doc);
+		assert_eq!(doc.runtime_state.accessory_loops.len(), 1);
+		assert_eq!(doc.runtime_state.accessory_loops[0].ancestors, vec![0]);
+		doc.scene.as_mut().unwrap().nodes[0].children.clear();
+		accessory_loop::initialize(&mut doc);
+		assert!(doc.runtime_state.accessory_loops.is_empty());
+	}
+
+	#[test]
+	fn merged_fx_toggle_uses_entry_and_source_ids_after_reparenting() {
+		use serde_json::json;
+		let state = |name: &str, dest: &str, mode: &str, value: i32| {
+			json!({
+				"name": name, "transitions": [{"destinationState": dest, "conditions": [{"parameter":"Use", "mode":mode}]}],
+				"motion": {"motionType":"AnimationClip","curveBindings":[{
+					"path":"Prop","type":"UnityEngine.GameObject","propertyName":"m_IsActive","constantValue":value
+				}]}
+			})
+		};
+		let mut doc = UnaDocument {
+			scene: Some(UnaSceneSnapshot {
+				nodes: vec![test_scene_node("moved", vec![])],
+				..Default::default()
+			}),
+			unavatar: Some(UnaUnavatarExtension {
+				spec_version: "0.1-preview".into(),
+				source: json!({
+					"nodes":[{"nodeId":"moved","path":"Outfit/Prop"}],
+					"modularAvatar":{"components":[{"shortType":"ModularAvatarMenuInstaller","enabled":true,
+						"fields":{"menuToAppend":{"controls":[{"subMenu":{"controls":[{"type":"Toggle","parameter":"Use","value":1}]}}]}}}]},
+					"animator":{"controllers":[{"source":"modularAvatarMergeAnimator","vrcLayerType":"FX","motionBasePath":"Outfit",
+						"parameters":[{"name":"Use","type":"Bool","defaultBool":false}],
+						"layers":[{"anyStateTransitions":[],"defaultState":"Closed",
+							"states":[state("Open","Closed","IfNot",1),state("Closed","Open","If",0)]}]}]}
+				}),
+			}),
+			..Default::default()
+		};
+		let mut ambiguous = doc.clone();
+		ambiguous.unavatar.as_mut().unwrap().source["animator"]["controllers"][0]["layers"][0]["defaultState"] = json!("Open");
+		animator_toggle::initialize(&mut ambiguous);
+		assert!(ambiguous.runtime_actions.is_none());
+		animator_toggle::initialize(&mut doc);
+		assert_eq!(doc.runtime_actions.as_ref().unwrap().actions.len(), 2);
+		animator_toggle::apply(&mut doc);
+		assert!(!doc.scene.as_ref().unwrap().nodes[0].visible);
+		doc.runtime_state.parameter_values.insert("Use".into(), 1.0);
+		animator_toggle::apply(&mut doc);
+		assert!(doc.scene.as_ref().unwrap().nodes[0].visible);
+	}
+
+	#[test]
 	fn unavatar_runtime_actions_skip_fx_animator_until_profile_enables_action() {
 		let unavatar = UnaUnavatarExtension {
 			spec_version: "0.1-preview".to_string(),
@@ -15610,6 +16881,60 @@ mod tests {
 
 		assert!(unavatar_runtime_action_set(&unavatar, None, &[], &BTreeMap::new()).is_none());
 		assert!(unavatar_runtime_action_set(&unavatar, None, &["animator:0:0:hat_off:0".to_string()], &BTreeMap::new()).is_some());
+	}
+
+	#[test]
+	fn hot_profile_refresh_selects_and_removes_fx_expressions() {
+		let id = "animator:0:0:joy:0".to_owned();
+		let mut doc = UnaDocument {
+			unavatar: Some(UnaUnavatarExtension {
+				spec_version: "0.1-preview".into(),
+				source: serde_json::json!({"animator":{"controllers":[{"layers":[{
+					"states":[{"name":"Joy","motion":{"curveBindings":[
+						{"propertyName":"blendShape.Joy","constantValue":100},
+						{"propertyName":"blendShape.Angry","constantValue":0}
+					]}}],
+					"anyStateTransitions":[{"destinationState":"Joy","conditions":[{"parameter":"Exp","mode":"Equals","threshold":3}]}]
+				}]}]}}),
+			}),
+			expression_catalog: Some(UnaExpressionCatalog {
+				presets: ["Joy", "Angry"]
+					.map(|name| UnaExpressionPreset {
+						name: name.into(),
+						binds: vec![],
+						..Default::default()
+					})
+					.to_vec(),
+			}),
+			..Default::default()
+		};
+		for _ in 0..2 {
+			refresh_unavatar_expression_actions(&mut doc, std::slice::from_ref(&id), &BTreeMap::new());
+			let actions = &doc.runtime_actions.as_ref().unwrap().actions;
+			assert_eq!(actions.len(), 1);
+			assert_eq!(actions[0].parameter_assignments()["Exp"], 3.0);
+			assert_eq!(actions[0].effects.len(), 2);
+		}
+		refresh_unavatar_expression_actions(&mut doc, &[], &BTreeMap::new());
+		assert!(doc.runtime_actions.is_none());
+
+		// A stale reset can be dropped, but an unbound real shape or a nonzero
+		// missing target must not silently turn into a partial action.
+		doc.expression_catalog.as_mut().unwrap().presets.pop();
+		doc.scene = Some(UnaSceneSnapshot {
+			meshes: vec![vec![test_morph_primitive("Joy", 0.0)]],
+			..Default::default()
+		});
+		refresh_unavatar_expression_actions(&mut doc, std::slice::from_ref(&id), &BTreeMap::new());
+		assert_eq!(doc.runtime_actions.as_ref().unwrap().actions[0].effects.len(), 1);
+		doc.scene.as_mut().unwrap().meshes[0].push(test_morph_primitive("Angry", 0.0));
+		refresh_unavatar_expression_actions(&mut doc, std::slice::from_ref(&id), &BTreeMap::new());
+		assert!(doc.runtime_actions.is_none());
+		doc.scene.as_mut().unwrap().meshes[0].pop();
+		doc.unavatar.as_mut().unwrap().source["animator"]["controllers"][0]["layers"][0]["states"][0]["motion"]["curveBindings"][1]["constantValue"] =
+			serde_json::json!(40);
+		refresh_unavatar_expression_actions(&mut doc, &[id], &BTreeMap::new());
+		assert!(doc.runtime_actions.is_none());
 	}
 
 	#[test]
@@ -16646,6 +17971,32 @@ mod tests {
 	}
 
 	#[test]
+	fn the_fake_shadow_shader_brings_its_vector_and_blends() {
+		let extras = |shader: &str| {
+			serde_json::json!({
+				"family": "liltoon",
+				"sourceShader": shader,
+				"renderQueue": 2505,
+				"floatParams": { "_SrcBlend": 0.0, "_DstBlend": 3.0 },
+				"vectorParams": { "_FakeShadowVector": [0.6, 3.0, 0.0, 0.004] }
+			})
+		};
+		let vector = |shader: &str| {
+			unavatar_liltoon_like_from_extras(&extras(shader))
+				.expect("lilToon")
+				.rendering
+				.fake_shadow_vector_factor
+		};
+		let shader = "_lil/[Optional] lilToonFakeShadow";
+		assert_eq!(vector(shader), Some([0.6, 3.0, 0.0, 0.004]));
+		assert_eq!(vector("lilToon"), None);
+		assert_eq!(
+			unavatar_material_blend_mode_from_source_params(&extras(shader)),
+			Some(UnaAlphaMode::Blend)
+		);
+	}
+
+	#[test]
 	fn infers_liltoon_alpha_mode_from_source_shader() {
 		let transparent = serde_json::json!({
 			"family": "liltoon",
@@ -16963,22 +18314,63 @@ mod tests {
 	}
 
 	#[test]
-	fn liltoon_onepass_transparent_disables_backpass_pre_zwrite_by_default() {
+	fn liltoon_onepass_transparent_has_no_back_pass() {
 		let extras = serde_json::json!({
 			"family": "liltoon",
 			"sourceShader": "Hidden/lilToonTransparent",
-			"floatParams": { "_ZWrite": 1.0 },
+			"floatParams": { "_ZWrite": 1.0, "_PreZWrite": 1.0 },
 			"mtoon": {}
 		});
 
 		let liltoon_like = unavatar_liltoon_like_from_extras(&extras).expect("liltoon_like material");
 
 		assert!(unavatar_mtoon_from_extras(&extras).is_none());
-		assert_eq!(liltoon_like.blend_state.pre_zwrite_factor, 0.0);
+		assert!(!liltoon_like.blend_state.back_pass);
+		assert_eq!(liltoon_like.blend_state.zwrite_factor, 1.0);
 	}
 
 	#[test]
-	fn source_zwrite_param_overrides_twopass_shader_name() {
+	fn liltoon_draws_with_its_own_main_texture_and_color() {
+		let read = |family: &str| {
+			let json = serde_json::json!({
+				"asset": { "version": "2.0" },
+				"images": [{ "uri": "leftover.png" }, { "uri": "main.png" }],
+				"textures": [{ "source": 0 }, { "source": 1 }],
+				"materials": [{
+					"pbrMetallicRoughness": { "baseColorFactor": [1.0, 1.0, 1.0, 1.0], "baseColorTexture": { "index": 0 } },
+					"extras": { "UN_avatar_material": {
+						"family": family,
+						"colorParams": { "_Color": [0.25, 0.5, 0.75, 1.0], "_BaseColor": [1.0, 1.0, 1.0, 1.0] },
+						"textureParams": { "_MainTex": 1, "_BaseMap": 0 }
+					} }
+				}]
+			});
+			let document = gltf::Gltf::from_slice(json.to_string().as_bytes()).expect("glTF").document;
+			let material = build_materials(&document).remove(0);
+			(material.base_color_texture_index, material.base_color_factor)
+		};
+
+		assert_eq!(read("liltoon"), (Some(1), [0.25, 0.5, 0.75, 1.0]));
+		assert_eq!(read("standard"), (Some(0), [1.0, 1.0, 1.0, 1.0]));
+	}
+
+	#[test]
+	fn liltoon_twopass_keeps_main_and_back_pass_depth_apart() {
+		let extras = serde_json::json!({
+			"family": "liltoon",
+			"sourceShader": "Hidden/lilToonTwoPassTransparentOutline",
+			"floatParams": { "_ZWrite": 1.0, "_ZTest": 2.0, "_PreZWrite": 0.0 },
+		});
+
+		let blend = unavatar_liltoon_like_from_extras(&extras).expect("liltoon_like material").blend_state;
+
+		assert!(blend.back_pass);
+		assert_eq!((blend.zwrite_factor, blend.ztest), (1.0, 2));
+		assert_eq!((blend.pre_zwrite_factor, blend.pre_ztest), (0.0, 4));
+	}
+
+	#[test]
+	fn source_zwrite_param_leaves_the_back_pass_alone() {
 		let extras = serde_json::json!({
 			"family": "liltoon",
 			"sourceShader": "Hidden/lilToonTwoPassTransparentOutline",
@@ -16991,6 +18383,7 @@ mod tests {
 		let liltoon_like = unavatar_liltoon_like_from_extras(&extras).expect("liltoon_like material");
 
 		assert!(unavatar_mtoon_from_extras(&extras).is_none());
+		assert_eq!(liltoon_like.blend_state.zwrite_factor, 0.0);
 		assert_eq!(liltoon_like.blend_state.pre_zwrite_factor, 1.0);
 	}
 
@@ -17302,6 +18695,7 @@ mod tests {
 					"_UseOutline": 1.0,
 					"_OutlineWidth": 0.03,
 					"_OutlineFixWidth": 0.25,
+					"_OutlineVertexR2Width": 1.0,
 					"_OutlineEnableLighting": 0.65,
 					"_OutlineLitScale": 9.0,
 					"_OutlineLitOffset": -7.0,
@@ -17312,6 +18706,7 @@ mod tests {
 					"_AlphaMaskScale": 0.8,
 					"_AlphaMaskValue": 0.1,
 					"_UseFur": 1.0,
+					"_FurCull": 2.0,
 					"_FurLayerNum": 3.0,
 					"_VertexColor2FurVector": 1.0,
 					"_FurVectorScale": 1.75,
@@ -17814,12 +19209,14 @@ mod tests {
 		assert_eq!(liltoon_like.outline.lit_offset_factor, -7.0);
 		assert_eq!(liltoon_like.outline.lit_apply_tex_factor, 1.0);
 		assert_eq!(liltoon_like.outline.lit_shadow_receive_factor, 1.0);
+		assert_eq!(liltoon_like.outline.vertex_width_mode_factor, 1.0);
 		assert_eq!(liltoon_like.outline.z_bias_factor, -0.01);
 		assert_eq!(liltoon_like.alpha_mask.mode_factor, 2.0);
 		assert_eq!(liltoon_like.alpha_mask.texture_index, Some(21));
 		assert_eq!(liltoon_like.alpha_mask.scale_factor, 0.8);
 		assert_eq!(liltoon_like.alpha_mask.value_factor, 0.1);
 		assert_eq!(liltoon_like.fur.enabled_factor, 1.0);
+		assert_eq!(liltoon_like.fur.cull_factor, 2.0);
 		assert_eq!(liltoon_like.fur.layer_count_factor, 3.0);
 		assert_eq!(liltoon_like.fur.vector_factor, [0.1, 0.2, 0.3, 0.4]);
 		assert_eq!(liltoon_like.fur.vertex_color_to_vector_factor, 1.0);
@@ -18232,6 +19629,151 @@ mod tests {
 	}
 
 	#[test]
+	fn unavatar_direct_face_catalog_preserves_names_and_excludes_setup_morphs() {
+		let mut primitive = test_colored_primitive();
+		primitive.morph_target_names = [
+			"Fcl_MTH_A",
+			"Fcl_EYE_Close",
+			"Fcl_BRW_Joy",
+			"Fcl_ALL_Sorrow",
+			"Fcl_HA_Hide",
+			"Fcl_MTH_Setup",
+		]
+		.into_iter()
+		.map(str::to_owned)
+		.collect();
+		primitive.morph_targets = primitive
+			.morph_target_names
+			.iter()
+			.map(|_| UnaMorphTargetDeltas {
+				position_deltas: vec![[0.0; 3]],
+				normal_deltas: None,
+				tangent_deltas: None,
+			})
+			.collect();
+		let scene = UnaSceneSnapshot {
+			meshes: vec![vec![primitive]],
+			..Default::default()
+		};
+		let direct = direct_face_expression_name_set();
+		let catalog = expression_catalog_from_morph_target_names(&scene, None, Some(&direct)).unwrap();
+		let binds: Vec<_> = catalog
+			.presets
+			.iter()
+			.map(|p| (p.name.as_str(), p.binds[0].morph_target_index))
+			.collect();
+		assert_eq!(
+			binds,
+			[("Fcl_ALL_Sorrow", 3), ("Fcl_BRW_Joy", 2), ("Fcl_EYE_Close", 1), ("Fcl_MTH_A", 0)]
+		);
+	}
+
+	#[test]
+	fn bilateral_blink_is_scoped_to_the_viseme_mesh_without_an_explicit_blink() {
+		let mut scene = UnaSceneSnapshot {
+			nodes: vec![test_scene_node("Root", vec![1, 2]), test_scene_node("Face", vec![]), test_scene_node("Coat", vec![])],
+			roots: vec![0],
+			meshes: vec![vec![test_morph_primitive("vrc.Blink", 0.0)], vec![test_morph_primitive("vrc.Blink", 0.0)]],
+			..Default::default()
+		};
+		scene.nodes[1].mesh = Some(0);
+		scene.nodes[2].mesh = Some(1);
+		let mut source = serde_json::json!({"faceInputs":{"viseme10":{"path":"Face","shape":"AA"}},"animator":{"controllers":[]}});
+		let mut catalog = UnaExpressionCatalog { presets: Vec::new() };
+		bind_profile_face_curves(&mut catalog, &scene, &source);
+		assert_eq!(catalog.presets[0].binds.len(), 1);
+		assert_eq!(catalog.presets[0].binds[0].mesh_index, 0);
+		catalog.presets.clear();
+		source["faceInputs"]["blink"] = serde_json::json!({"path":"Face","shape":"Other"});
+		bind_profile_face_curves(&mut catalog, &scene, &source);
+		assert!(catalog.presets.is_empty());
+	}
+
+	#[test]
+	fn profile_face_binding_is_scoped_and_does_not_require_enabled_actions() {
+		let mut scene = UnaSceneSnapshot {
+			nodes: vec![
+				test_scene_node("Root", vec![1, 2]),
+				test_scene_node("Face", vec![]),
+				test_scene_node("Coat", vec![]),
+			],
+			roots: vec![0],
+			meshes: vec![vec![test_morph_primitive("Smile", 0.0)], vec![test_morph_primitive("Smile", 0.0)]],
+			..Default::default()
+		};
+		scene.nodes[1].mesh = Some(0);
+		scene.nodes[2].mesh = Some(1);
+		let mut source = serde_json::json!({
+			"faceInputs":{"viseme10":{"path":"Face","shape":"AA"}},
+			"animator":{"controllers":[{"source":"vrcDescriptor","vrcLayerType":"FX","layers":[{
+				"anyStateTransitions":[{"destinationState":"happy","conditions":[{"parameter":"FaceIndex","mode":"Equals","threshold":1}]}],
+				"states":[{"name":"happy","motion":{"curveBindings":[
+					{"path":"Face","propertyName":"blendShape.Smile","constantValue":100},
+					{"path":"Coat","propertyName":"blendShape.Smile","constantValue":100}
+				]}}]
+			}]}]}
+		});
+		let mut catalog = UnaExpressionCatalog { presets: Vec::new() };
+		for _ in 0..2 {
+			bind_profile_face_curves(&mut catalog, &scene, &source);
+		}
+		assert_eq!(catalog.presets.len(), 1);
+		assert_eq!(catalog.presets[0].binds.len(), 1);
+		assert_eq!(catalog.presets[0].binds[0].mesh_index, 0);
+		catalog.presets.clear();
+		scene.nodes[2].name = Some("Face".into());
+		bind_profile_face_curves(&mut catalog, &scene, &source);
+		assert!(catalog.presets.is_empty());
+		scene.nodes[2].name = Some("Coat".into());
+		source["animator"]["controllers"][0]["layers"][0]["anyStateTransitions"] = Value::Null;
+		bind_profile_face_curves(&mut catalog, &scene, &source);
+		assert!(catalog.presets.is_empty());
+	}
+
+	#[test]
+	fn legacy_fx_only_infers_a_unique_tracked_face_and_positive_channels() {
+		let mut scene = UnaSceneSnapshot {
+			nodes: vec![test_scene_node("Root", vec![1, 2]), test_scene_node("Face", vec![]), test_scene_node("Coat", vec![])],
+			roots: vec![0],
+			meshes: vec![
+				["Smile", "Jaw_Open", "EyeBlinkLeft", "eyeBlinkRight", "Setup"]
+					.map(|name| test_morph_primitive(name, 0.0)).to_vec(),
+				vec![test_morph_primitive("Smile", 0.0)],
+			],
+			..Default::default()
+		};
+		scene.nodes[1].mesh = Some(0);
+		scene.nodes[2].mesh = Some(1);
+		let mut source = serde_json::json!({
+			"animator":{"controllers":[{"source":"vrcDescriptor","vrcLayerType":"FX","layers":[{
+				"anyStateTransitions":[{"destinationState":"happy","conditions":[{"parameter":"GestureLeft","mode":"Equals","threshold":2}]}],
+				"states":[{"name":"happy","motion":{"curveBindings":[
+					{"path":"Face","propertyName":"blendShape.Smile","constantValue":100},
+					{"path":"Face","propertyName":"blendShape.Setup","constantValue":0},
+					{"path":"Coat","propertyName":"blendShape.Smile","constantValue":100}
+				]}}]
+			}]}]}
+		});
+		let mut catalog = UnaExpressionCatalog { presets: Vec::new() };
+		bind_profile_face_curves(&mut catalog, &scene, &source);
+		assert_eq!(catalog.presets.len(), 1);
+		assert_eq!(catalog.presets[0].name, "Smile");
+		assert_eq!(catalog.presets[0].binds.len(), 1);
+		assert_eq!(catalog.presets[0].binds[0].mesh_index, 0);
+		catalog.presets.clear();
+		source["faceInputs"] = serde_json::json!({});
+		bind_profile_face_curves(&mut catalog, &scene, &source);
+		assert!(catalog.presets.is_empty());
+		source.as_object_mut().unwrap().remove("faceInputs");
+		scene.meshes[1] = scene.meshes[0].clone();
+		bind_profile_face_curves(&mut catalog, &scene, &source);
+		assert!(catalog.presets.is_empty());
+		scene.meshes.iter_mut().for_each(|mesh| mesh.truncate(3));
+		bind_profile_face_curves(&mut catalog, &scene, &source);
+		assert!(catalog.presets.is_empty());
+	}
+
+	#[test]
 	fn unavatar_expression_catalog_includes_arkit_perfect_sync_without_all_morphs() {
 		let scene = UnaSceneSnapshot {
 			meshes: vec![vec![UnaMeshBuffers {
@@ -18272,9 +19814,9 @@ mod tests {
 			..Default::default()
 		};
 		let runtime_expression_names = BTreeSet::from(["MenuToggleMorph".to_string()]);
-		let arkit_names = arkit_perfect_sync_expression_name_set();
+		let direct_face_names = direct_face_expression_name_set();
 
-		let catalog = expression_catalog_from_morph_target_names(&scene, Some(&runtime_expression_names), Some(&arkit_names))
+		let catalog = expression_catalog_from_morph_target_names(&scene, Some(&runtime_expression_names), Some(&direct_face_names))
 			.expect("expression catalog");
 		let names: Vec<_> = catalog.presets.iter().map(|preset| preset.name.as_str()).collect();
 
@@ -20305,7 +21847,21 @@ mod tests {
 			..Default::default()
 		};
 
-		let retargeted = retarget_merge_armature_dynamics(&mut settings, &[(2, 1)]);
+		let mut scene = UnaSceneSnapshot {
+			nodes: vec![
+				test_scene_node("root", vec![1, 2]),
+				test_scene_node("body", vec![]),
+				test_scene_node("cloth", vec![]),
+			],
+			roots: vec![0],
+			..Default::default()
+		};
+		scene.nodes[2].transform = Mat4::from_rotation_translation(Quat::from_rotation_x(std::f32::consts::PI), Vec3::X).to_cols_array();
+		settings.colliders[0].position = [0.0, 0.15, 0.0];
+		settings.colliders[0].rotation = Quat::IDENTITY.to_array();
+		let retargeted = retarget_merge_armature_dynamics(&scene, &mut settings, &[(2, 1)]);
+		assert!(Vec3::from_array(settings.colliders[0].position).abs_diff_eq(Vec3::new(1.0, -0.15, 0.0), 1e-5));
+		assert!((Quat::from_array(settings.colliders[0].rotation) * Vec3::Y).abs_diff_eq(-Vec3::Y, 1e-5));
 
 		assert_eq!(retargeted, 6);
 		assert_eq!(settings.groups[0].center_node, Some(1));
@@ -21897,6 +23453,93 @@ mod tests {
 		let coat = apply_unavatar_wardrobe_set(&mut doc, "coat").expect("apply coat wardrobe");
 		assert_eq!(coat.blendshape_applied, 1);
 		assert_eq!(blend_shape_weight(doc.scene.as_ref().unwrap(), 1, "Skirt_ON"), Some(1.0));
+	}
+
+	/// 素体と、最初は隠れている上着と、いつも見えている靴。
+	fn doc_with_coat_and_shoes(components: Value) -> UnaDocument {
+		let node = |name: &str, mesh| UnaSceneNode {
+			name: Some(name.to_string()),
+			source_node_id: Some(format!("node_{name}")),
+			mesh,
+			..test_node(Vec::new())
+		};
+		let at = |name: &str| serde_json::json!({"nodeId": format!("node_{name}"), "path": format!("Root/{name}")});
+		let root = UnaSceneNode {
+			children: vec![1, 2, 3],
+			..node("Root", None)
+		};
+		let mut body = test_morph_primitive("Big", 0.0);
+		body.positions = vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+		body.indices = Some(vec![0, 1, 2]);
+		body.morph_targets[0].position_deltas = vec![[0.0, 0.0, 1.0]; 3];
+		UnaDocument {
+			scene: Some(UnaSceneSnapshot {
+				nodes: vec![root, node("Body", Some(0)), node("Coat", Some(1)), node("Shoes", None)],
+				roots: vec![0],
+				meshes: vec![vec![body], vec![test_morph_primitive("Big", 1.0)]],
+				..Default::default()
+			}),
+			unavatar: Some(UnaUnavatarExtension {
+				spec_version: "0.1-preview".to_string(),
+				source: serde_json::json!({
+					"modularAvatar": { "components": components },
+					"wardrobe": { "baseSet": "base", "sets": [
+						{ "id": "base", "assetGroups": [""], "operations": [
+							{ "type": "nodeEnabled", "target": at("Coat"), "visible": false },
+							{ "type": "blendShapeWeight", "target": at("Body"), "name": "Big", "value": 0 },
+							{ "type": "blendShapeWeight", "target": at("Coat"), "name": "Big", "value": 100 }
+						] },
+						{ "id": "coat", "assetGroups": ["outfit:coat"], "operations": [
+							{ "type": "nodeEnabled", "target": at("Coat"), "visible": true }
+						] }
+					] }
+				}),
+			}),
+			..Default::default()
+		}
+	}
+
+	#[test]
+	fn a_hidden_coat_does_not_cut_the_body_until_it_is_worn() {
+		let changer = |on: &str| {
+			serde_json::json!({
+				"shortType": "ModularAvatarShapeChanger", "enabled": true, "target": {"nodeId": format!("node_{on}")},
+				"fields": { "m_shapes": [{ "Object": {"nodeId": "node_Body"}, "ShapeName": "Big", "ChangeType": "Delete", "Value": 100 }] }
+			})
+		};
+		let weight = |doc: &UnaDocument| blend_shape_weight(doc.scene.as_ref().unwrap(), 1, "Big");
+		let import = |doc: &mut UnaDocument| {
+			let mut report = ImportReport::default();
+			let (scene, unavatar) = (doc.scene.as_mut().unwrap(), doc.unavatar.as_mut().unwrap());
+			apply_unavatar_base_wardrobe(scene, unavatar, &mut report);
+			cut_shapes_of_visible_changers(scene, unavatar, &mut report);
+		};
+		let mut doc = doc_with_coat_and_shoes(serde_json::json!([changer("Coat")]));
+		let whole = doc.scene.as_ref().unwrap().meshes[0][0].indices.clone();
+		import(&mut doc);
+		assert_eq!(doc.scene.as_ref().unwrap().meshes[0][0].indices, whole);
+		assert_eq!(weight(&doc), Some(0.0));
+		apply_unavatar_wardrobe_set(&mut doc, "coat").unwrap();
+		assert_eq!(weight(&doc), Some(1.0));
+		apply_unavatar_wardrobe_set(&mut doc, "base").unwrap();
+		assert_eq!(weight(&doc), Some(0.0));
+
+		let mut doc = doc_with_coat_and_shoes(serde_json::json!([changer("Shoes")]));
+		import(&mut doc);
+		let scene = doc.scene.as_ref().unwrap();
+		assert_ne!(scene.meshes[scene.nodes[1].mesh.unwrap()][0].indices, whole);
+		apply_unavatar_wardrobe_set(&mut doc, "coat").unwrap();
+		assert_eq!(weight(&doc), Some(0.0), "what is cut is not made thinner as well");
+	}
+
+	#[test]
+	fn clothes_follow_the_body_again_after_the_wardrobe_sets_its_shapes() {
+		let mut doc = doc_with_coat_and_shoes(serde_json::json!([{
+			"shortType": "ModularAvatarBlendshapeSync", "enabled": true, "target": {"nodeId": "node_Coat"},
+			"fields": { "Bindings": [{ "ReferenceMesh": {"nodeId": "node_Body"}, "Blendshape": "Big", "LocalBlendshape": "" }] }
+		}]));
+		apply_unavatar_wardrobe_set(&mut doc, "coat").unwrap();
+		assert_eq!(blend_shape_weight(doc.scene.as_ref().unwrap(), 2, "Big"), Some(0.0));
 	}
 
 	#[test]

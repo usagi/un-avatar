@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod vrma;
+
 use std::{
 	collections::BTreeMap,
 	fs::File,
@@ -12,13 +14,14 @@ use std::{
 	time::Instant,
 };
 
-use glam::Mat4;
+use glam::{Mat4, Quat, Vec3};
 use serde_json::Value;
 use un_avatar_core::{
-	ReportStatus, UnaAlphaMode, UnaCullMode, UnaDocument, UnaDynamicsImmobileType, UnaDynamicsIntegrationType, UnaDynamicsSourceKind,
-	UnaExpressionCatalog, UnaExpressionPreset, UnaExpressionWeights, UnaImageRgba, UnaLilToonLikeMaterial, UnaMorphTargetBind,
-	UnaMtoonMaterial, UnaMtoonOutlineWidthMode, UnaNodeConstraint, UnaNodeConstraintAimAxis, UnaNodeConstraintAxis, UnaNodeConstraintKind,
-	UnaSceneSnapshot, UnaShadingModel, UnaSpringBoneGroup, UnaSpringBoneSettings, UnaVrm0MtoonMaterialEntry, UnaVrmExtension,
+	ReportStatus, UnaAlphaMode, UnaCullMode, UnaDocument, UnaDynamicsCollider, UnaDynamicsColliderShape, UnaDynamicsIntegrationType,
+	UnaDynamicsSourceKind, UnaExpressionCatalog, UnaExpressionMaterialBind, UnaExpressionMaterialTarget, UnaExpressionOverride,
+	UnaExpressionPreset, UnaExpressionRule, UnaExpressionWeights, UnaImageRgba, UnaLilToonLikeMaterial, UnaMaterialPbr, UnaMorphTargetBind, UnaMtoonMaterial, UnaMtoonOutlineWidthMode, UnaMtoonVersion, UnaNodeConstraint,
+	UnaNodeConstraintAimAxis, UnaNodeConstraintAxis, UnaNodeConstraintKind, UnaSceneSnapshot, UnaShadingModel, UnaSpringBoneGroup,
+	UnaSpringBoneSettings, UnaVrm0MtoonMaterialEntry, UnaVrmExtension,
 };
 use un_avatar_io::{
 	AvatarImporter, Capability, FormatCapabilities, FormatDescriptor, FormatDirection, FormatId, ImportContext, ImportError, ImportInput,
@@ -61,8 +64,11 @@ pub fn gltf_root_json_from_path(path: &Path) -> Result<Value, ImportError> {
 			let length = read_le_u32(chunk_header[0..4].try_into().expect("slice length")) as usize;
 			let chunk_type = read_le_u32(chunk_header[4..8].try_into().expect("slice length"));
 			if chunk_type == JSON_CHUNK_TYPE {
-				let mut json = vec![0u8; length];
-				file.read_exact(&mut json)
+				// The length is only a promise of the file; take memory for what is there.
+				let mut json = Vec::new();
+				(&mut file)
+					.take(length as u64)
+					.read_to_end(&mut json)
 					.map_err(|e| ImportError::Message(format!("read {} GLB JSON chunk: {e}", path.display())))?;
 				let end = json.iter().position(|byte| *byte == 0).unwrap_or(json.len());
 				return serde_json::from_slice(&json[..end]).map_err(|e| ImportError::Message(format!("GLB JSON: {e}")));
@@ -426,17 +432,14 @@ fn obj_vec3(obj: &serde_json::Map<String, Value>, key: &str, default: [f32; 3]) 
 	]
 }
 
-fn obj_vec3_from_vec4(obj: &serde_json::Map<String, Value>, key: &str, default: [f32; 3]) -> [f32; 3] {
-	obj_vec3(obj, key, default)
-}
-
 fn srgb_channel_to_linear(c: f32) -> f32 {
 	let c = c.clamp(0.0, 1.0);
 	if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
 }
 
-fn obj_vrm0_rim_color_vec3_from_vec4(obj: &serde_json::Map<String, Value>, key: &str, default: [f32; 3]) -> [f32; 3] {
-	let v = obj_vec3_from_vec4(obj, key, default);
+/// VRM 0.x の色は、Unity の画面に出る sRGB の値で書かれている。
+fn obj_vrm0_color(obj: &serde_json::Map<String, Value>, key: &str, default: [f32; 3]) -> [f32; 3] {
+	let v = obj_vec3(obj, key, default);
 	[
 		srgb_channel_to_linear(v[0]),
 		srgb_channel_to_linear(v[1]),
@@ -489,7 +492,18 @@ fn value_texture_scale(v: &Value, key: &str, default: f32) -> f32 {
 		.unwrap_or(default)
 }
 
-fn vrm0_outline_width_mode(mode: f32) -> UnaMtoonOutlineWidthMode {
+/// The shader draws outlines by keyword. The number is only what the material editor shows, and some files disagree.
+fn vrm0_outline_width_mode(raw: &Value, mode: f32) -> UnaMtoonOutlineWidthMode {
+	if let Some(keywords) = raw.get("keywordMap").and_then(|v| v.as_object()) {
+		let on = |name: &str| keywords.get(name).is_some_and(vrm0_keyword_truthy);
+		return if on("MTOON_OUTLINE_WIDTH_WORLD") {
+			UnaMtoonOutlineWidthMode::WorldCoordinates
+		} else if on("MTOON_OUTLINE_WIDTH_SCREEN") {
+			UnaMtoonOutlineWidthMode::ScreenCoordinates
+		} else {
+			UnaMtoonOutlineWidthMode::None
+		};
+	}
 	if (mode - 1.0).abs() < 0.5 {
 		UnaMtoonOutlineWidthMode::WorldCoordinates
 	} else if (mode - 2.0).abs() < 0.5 {
@@ -541,10 +555,22 @@ fn parse_mtoon_v0(raw: &Value, root: &Value) -> UnaMtoonMaterial {
 	let shade_shift = obj_f32(&floats, &["_ShadingShift", "_ShadeShift"], 0.0);
 	let shade_toony = obj_f32(&floats, &["_ShadingToony", "_ShadeToony"], 0.9).clamp(0.0, 1.0);
 	let (shading_shift_factor, shading_toony_factor) = vrm0_shading_to_mtoon1_shift_toony(shade_shift, shade_toony);
+	let outline_width_mode = vrm0_outline_width_mode(raw, obj_f32(&floats, &["_OutlineWidthMode"], 0.0));
+	// A screen width counts half the picture's height as 1; VRM 1.0 counts the whole height.
+	let outline_width_unit = if outline_width_mode == UnaMtoonOutlineWidthMode::ScreenCoordinates {
+		VRM0_MTOON_OUTLINE_WIDTH_TO_METERS * 0.5
+	} else {
+		VRM0_MTOON_OUTLINE_WIDTH_TO_METERS
+	};
+	// Missing values take the defaults of the `VRM/MToon` shader.
 	let mut m = UnaMtoonMaterial {
-		shade_color_factor: obj_vec3_from_vec4(&vectors, "_ShadeColor", [0.0, 0.0, 0.0]),
+		version: Some(UnaMtoonVersion::V0),
+		shade_color_factor: obj_vrm0_color(&vectors, "_ShadeColor", [0.97, 0.81, 0.86]),
 		shade_multiply_texture_index: obj_mtoon_texture_index(&textures, "_ShadeTexture", root),
 		shading_shift_factor,
+		shading_shift_texture_index: obj_mtoon_texture_index(&textures, "_ShadingGradeTexture", root),
+		shading_shift_texture_scale: obj_f32(&floats, &["_ShadingGradeRate"], 1.0).clamp(0.0, 1.0),
+		light_color_attenuation_factor: obj_f32(&floats, &["_LightColorAttenuation"], 0.0).clamp(0.0, 1.0),
 		shading_toony_factor,
 		gi_equalization_factor: floats
 			.get("_GiEqualization")
@@ -553,25 +579,30 @@ fn parse_mtoon_v0(raw: &Value, root: &Value) -> UnaMtoonMaterial {
 			.unwrap_or_else(|| vrm0_indirect_light_to_mtoon1_gi_equalization(obj_f32(&floats, &["_IndirectLightIntensity"], 0.1))),
 		matcap_factor: [1.0, 1.0, 1.0],
 		matcap_texture_index: obj_mtoon_texture_index(&textures, "_SphereAdd", root),
-		parametric_rim_color_factor: obj_vrm0_rim_color_vec3_from_vec4(&vectors, "_RimColor", [0.0, 0.0, 0.0]),
+		// `[HDR]`: Unity hands the numbers to the shader as they are, unlike the other colors.
+		parametric_rim_color_factor: obj_vec3(&vectors, "_RimColor", [0.0, 0.0, 0.0]).map(|v| v.max(0.0)),
 		rim_multiply_texture_index: obj_mtoon_texture_index(&textures, "_RimTexture", root),
-		rim_lighting_mix_factor: obj_f32(&floats, &["_RimLightingMix"], 1.0).clamp(0.0, 1.0),
-		parametric_rim_fresnel_power_factor: obj_f32(&floats, &["_RimFresnelPower"], 5.0).max(0.00001),
+		rim_lighting_mix_factor: obj_f32(&floats, &["_RimLightingMix"], 0.0).clamp(0.0, 1.0),
+		parametric_rim_fresnel_power_factor: obj_f32(&floats, &["_RimFresnelPower"], 1.0).max(0.00001),
 		parametric_rim_lift_factor: obj_f32(&floats, &["_RimLift"], 0.0),
-		outline_width_mode: vrm0_outline_width_mode(obj_f32(&floats, &["_OutlineWidthMode"], 0.0)),
-		outline_width_factor: (obj_f32(&floats, &["_OutlineWidth"], 0.0) * VRM0_MTOON_OUTLINE_WIDTH_TO_METERS).max(0.0),
+		outline_width_mode,
+		outline_width_factor: (obj_f32(&floats, &["_OutlineWidth"], 0.5) * outline_width_unit).max(0.0),
+		outline_scaled_max_distance: Some(obj_f32(&floats, &["_OutlineScaledMaxDistance"], 1.0).max(0.0)),
 		outline_width_multiply_texture_index: obj_mtoon_texture_index(&textures, "_OutlineWidthTexture", root),
-		outline_color_factor: obj_vec3_from_vec4(&vectors, "_OutlineColor", [0.0, 0.0, 0.0]),
-		outline_lighting_mix_factor: obj_f32(&floats, &["_OutlineLightingMix"], 1.0).clamp(0.0, 1.0),
+		outline_color_factor: obj_vrm0_color(&vectors, "_OutlineColor", [0.0, 0.0, 0.0]),
+		// 0 は「決めた色のまま」で、混ぜる量は使われない。
+		outline_lighting_mix_factor: if obj_f32(&floats, &["_OutlineColorMode"], 1.0) == 0.0 {
+			0.0
+		} else {
+			obj_f32(&floats, &["_OutlineLightingMix"], 1.0).clamp(0.0, 1.0)
+		},
 		uv_animation_mask_texture_index: obj_mtoon_texture_index(&textures, "_UvAnimMaskTexture", root),
 		uv_animation_scroll_x_speed_factor: obj_f32(&floats, &["_UvAnimScrollX"], 0.0),
-		uv_animation_scroll_y_speed_factor: obj_f32(&floats, &["_UvAnimScrollY"], 0.0),
-		uv_animation_rotation_speed_factor: obj_f32(&floats, &["_UvAnimRotation"], 0.0),
+		// Unity's V grows upward and glTF's downward, so the vertical scroll and the turn are reversed. The turn counts laps.
+		uv_animation_scroll_y_speed_factor: -obj_f32(&floats, &["_UvAnimScrollY"], 0.0),
+		uv_animation_rotation_speed_factor: -std::f32::consts::TAU * obj_f32(&floats, &["_UvAnimRotation"], 0.0),
 		..Default::default()
 	};
-	if m.shade_multiply_texture_index.is_none() && eye_area_material_name(vrm0_mtoon_material_name(raw)) {
-		m.shade_multiply_texture_index = obj_mtoon_texture_index(&textures, "_MainTex", root);
-	}
 	m.transparent_with_z_write =
 		vrm0_mtoon_blend_mode_explicit(raw).is_some_and(|bm| (bm - VRM0_MTOON_BLENDMODE_TRANSPARENT_ZW).abs() < 1e-3);
 	m
@@ -581,6 +612,9 @@ fn parse_mtoon_v1(material: &Value, root: &Value) -> Option<UnaMtoonMaterial> {
 	let ext = material.get("extensions")?.get("VRMC_materials_mtoon")?;
 	let obj = ext.as_object()?;
 	Some(UnaMtoonMaterial {
+		version: Some(UnaMtoonVersion::V1),
+		light_color_attenuation_factor: 0.0,
+		outline_scaled_max_distance: None,
 		transparent_with_z_write: obj_bool(obj, "transparentWithZWrite", false),
 		render_queue_offset_number: obj_i32(obj, "renderQueueOffsetNumber", 0),
 		shade_color_factor: obj_vec3(obj, "shadeColorFactor", [0.0, 0.0, 0.0]),
@@ -727,46 +761,6 @@ fn vrm0_mtoon_material_name(raw: &Value) -> Option<&str> {
 	raw.get("name").and_then(|v| v.as_str())
 }
 
-fn eye_area_material_name(name: Option<&str>) -> bool {
-	let Some(n) = name else {
-		return false;
-	};
-	let l = n.to_ascii_lowercase();
-	l.contains("iris")
-		|| l.contains("pupil")
-		|| l.contains("eyeball")
-		|| l.contains("cornea")
-		|| l.contains("sight")
-		|| l.contains("eyelid")
-		|| l.contains("eyelash")
-		|| l.contains("eyeline")
-		|| l.contains("eyeliner")
-		|| l.contains("eyebrow")
-		|| l.contains("brow")
-		|| l.contains("lash")
-		|| l.contains("lid")
-		|| l.contains("瞳")
-		|| l.contains("虹彩")
-		|| l.contains("虹膜")
-		|| l.contains("目玉")
-		|| l.contains("眼睛")
-		|| l.contains("眼球")
-		|| l.contains("眼珠")
-		|| l.contains("眼白")
-		|| l.contains("高光")
-		|| l.contains("ハイライト")
-		|| l.contains("瞼")
-		|| l.contains("まぶた")
-		|| l.contains("まつげ")
-		|| l.contains("睫")
-		|| l.contains("眉")
-		|| l.contains("眼睑")
-		|| l.contains("眼瞼")
-		|| l.contains("眼皮")
-		|| l.contains("アイライン")
-		|| l.contains("アイラッシュ")
-}
-
 /// glTF 側は **PBR lit → Lambert**、**`KHR_materials_unlit` は Unlit** になる。VRM の MToon は拡張 JSON にしか載らないため、多くの書き出しでは **全マテリアルが Unlit のまま**残る。
 /// VRM 由来の toon material はロード時に v2-UNToon 互換プロファイルへ正規化し、実行時の MToon fallback を発生させない。
 fn default_vrm_shading_to_untoon_like(scene: &mut UnaSceneSnapshot) {
@@ -785,7 +779,7 @@ fn relax_mtoon_mask_for_likely_eye_materials(scene: &mut UnaSceneSnapshot) {
 		if !m.shading.is_toon_like() || m.alpha_mode != UnaAlphaMode::Mask {
 			continue;
 		}
-		if m.base_color_factor[3] > 0.001 {
+		if m.base_color_factor[3] > 0.001 || m.alpha_by_expression {
 			continue;
 		}
 		let Some(name) = m.name.as_deref() else {
@@ -844,16 +838,191 @@ fn vrm0_blend_shape_binds(group: &Value) -> Option<&Vec<Value>> {
 		.or_else(|| group.get("binds").and_then(|x| x.as_array()))
 }
 
-fn vrm0_blend_shape_weight_scale(v: &Value) -> f32 {
-	let weight = v.get("weight").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
-	if weight > 1.0 {
+/// 仕様の `binds` は 0〜100。仕様にない `values` は、0〜1 で書かれた物もある。
+fn vrm0_blend_shape_weight_scale(v: &Value, percent: bool) -> f32 {
+	let weight = v.get("weight").and_then(|x| x.as_f64()).unwrap_or(if percent { 100.0 } else { 1.0 }) as f32;
+	if percent || weight > 1.0 {
 		(weight / 100.0).clamp(0.0, 1.0)
 	} else {
 		weight.clamp(0.0, 1.0)
 	}
 }
 
-fn expression_catalog_v0(vrm: &Value) -> UnaExpressionCatalog {
+fn value_numbers<const N: usize>(value: Option<&Value>) -> Option<[f32; N]> {
+	let list = value?.as_array()?;
+	let mut out = [0.0; N];
+	for (slot, v) in out.iter_mut().zip(list) {
+		*slot = v.as_f64().map(|v| v as f32).filter(|v| v.is_finite())?;
+	}
+	(list.len() >= N).then_some(out)
+}
+
+/// Unity の UV は下から数える。glTF の上から数える置き方に直す。
+fn unity_uv_to_gltf(offset: [f32; 2], scale: [f32; 2]) -> [f32; 4] {
+	[offset[0], 1.0 - offset[1] - scale[1], scale[0], scale[1]]
+}
+
+fn is_vrm0_mtoon(entry: &UnaVrm0MtoonMaterialEntry) -> bool {
+	entry.shader_name.to_ascii_lowercase().contains("mtoon")
+}
+
+/// VRM 0.x の MToon は、glTF 側に書ききれない模様の置き方と発光を、自分の欄に持っている。
+fn apply_vrm0_mtoon_base(scene: &mut UnaSceneSnapshot, root: &Value, vrm: &UnaVrmExtension) {
+	for entry in vrm.mtoon_materials_v0.iter().filter(|e| is_vrm0_mtoon(e)) {
+		let Some(material) = scene.materials.get_mut(entry.material_index) else {
+			continue;
+		};
+		let vector = |name: &str| entry.raw.get("vectorProperties").and_then(|v| v.get(name));
+		if let Some([ox, oy, sx, sy]) = value_numbers::<4>(vector("_MainTex")) {
+			material.uv_offset_scale = unity_uv_to_gltf([ox, oy], [sx, sy]);
+		}
+		// `[HDR]` の色なので、そのまま明るさとして使う。
+		if let Some(color) = value_numbers::<3>(vector("_EmissionColor")) {
+			material.emissive_factor = color.map(|v| v.max(0.0));
+			if color.iter().any(|v| *v > 0.0) && material.emissive_texture_index.is_none() {
+				material.emissive_texture_index = vrm0_emission_map(entry, root);
+			}
+		}
+	}
+}
+
+fn vrm0_emission_map(entry: &UnaVrm0MtoonMaterialEntry, root: &Value) -> Option<usize> {
+	let textures = entry.raw.get("textureProperties")?.as_object()?;
+	obj_mtoon_texture_index(textures, "_EmissionMap", root)
+}
+
+fn expression_material_binds_v0(
+	group: &Value,
+	entries: &[UnaVrm0MtoonMaterialEntry],
+	materials: &[UnaMaterialPbr],
+) -> Vec<UnaExpressionMaterialBind> {
+	let mut binds = Vec::new();
+	for value in group.get("materialValues").and_then(Value::as_array).into_iter().flatten() {
+		let Some(name) = value.get("materialName").and_then(Value::as_str) else {
+			continue;
+		};
+		let property = value.get("propertyName").and_then(Value::as_str).unwrap_or_default();
+		let Some(v) = value_numbers::<4>(value.get("targetValue")) else {
+			continue;
+		};
+		let color = [srgb_channel_to_linear(v[0]), srgb_channel_to_linear(v[1]), srgb_channel_to_linear(v[2]), v[3]];
+		for entry in entries.iter().filter(|e| vrm0_mtoon_material_name(&e.raw) == Some(name)) {
+			let Some(material) = materials.get(entry.material_index) else {
+				continue;
+			};
+			let base = material.uv_offset_scale;
+			let moved = unity_uv_to_gltf([v[2], v[3]], [v[0], v[1]]);
+			let (target, value) = match property {
+				"_Color" => (UnaExpressionMaterialTarget::Color, color),
+				"_ShadeColor" => (UnaExpressionMaterialTarget::ShadeColor, color),
+				"_RimColor" => (UnaExpressionMaterialTarget::RimColor, v),
+				"_OutlineColor" => (UnaExpressionMaterialTarget::OutlineColor, color),
+				"_EmissionColor" => (UnaExpressionMaterialTarget::EmissionColor, v),
+				"_MainTex_ST" => (UnaExpressionMaterialTarget::TextureTransform, moved),
+				// 横だけ、縦だけを動かす書き方。
+				"_MainTex_ST_S" => (UnaExpressionMaterialTarget::TextureTransform, [moved[0], base[1], moved[2], base[3]]),
+				"_MainTex_ST_T" => (UnaExpressionMaterialTarget::TextureTransform, [base[0], moved[1], base[2], moved[3]]),
+				_ => continue,
+			};
+			binds.push(UnaExpressionMaterialBind {
+				material_index: entry.material_index,
+				target,
+				value,
+			});
+		}
+	}
+	binds
+}
+
+fn expression_material_binds_v1(expression: &Value, material_count: usize) -> Vec<UnaExpressionMaterialBind> {
+	let list = |name: &str| expression.get(name).and_then(Value::as_array).into_iter().flatten();
+	let material = |bind: &Value| {
+		let index = bind.get("material")?.as_u64()? as usize;
+		(index < material_count).then_some(index)
+	};
+	let colors = list("materialColorBinds").filter_map(|bind| {
+		let target = match bind.get("type")?.as_str()? {
+			"color" => UnaExpressionMaterialTarget::Color,
+			"emissionColor" => UnaExpressionMaterialTarget::EmissionColor,
+			"shadeColor" => UnaExpressionMaterialTarget::ShadeColor,
+			"matcapColor" => UnaExpressionMaterialTarget::MatcapColor,
+			"rimColor" => UnaExpressionMaterialTarget::RimColor,
+			"outlineColor" => UnaExpressionMaterialTarget::OutlineColor,
+			_ => return None,
+		};
+		Some(UnaExpressionMaterialBind {
+			material_index: material(bind)?,
+			target,
+			value: value_numbers(bind.get("targetValue"))?,
+		})
+	});
+	let moves = list("textureTransformBinds").filter_map(|bind| {
+		let [ox, oy] = value_numbers(bind.get("offset")).unwrap_or([0.0, 0.0]);
+		let [sx, sy] = value_numbers(bind.get("scale")).unwrap_or([1.0, 1.0]);
+		Some(UnaExpressionMaterialBind {
+			material_index: material(bind)?,
+			target: UnaExpressionMaterialTarget::TextureTransform,
+			value: [ox, oy, sx, sy],
+		})
+	});
+	colors.chain(moves).collect()
+}
+
+fn catalog_material_binds(catalog: &UnaExpressionCatalog) -> impl Iterator<Item = &UnaExpressionMaterialBind> {
+	catalog.presets.iter().flat_map(|preset| &preset.materials)
+}
+
+/// 初めは透明な層を、表情が見せることがある。描く用意から外さない。
+fn mark_alpha_by_expression(scene: &mut UnaSceneSnapshot, catalog: &UnaExpressionCatalog) {
+	for bind in catalog_material_binds(catalog).filter(|b| b.target == UnaExpressionMaterialTarget::Color) {
+		if let Some(material) = scene.materials.get_mut(bind.material_index) {
+			material.alpha_by_expression = true;
+		}
+	}
+}
+
+/// 初めは黒い発光や縁の光も、表情が色を付ける。その描き方を始めから有効にしておく。
+fn ready_materials_for_expressions(scene: &mut UnaSceneSnapshot, root: &Value, vrm: &UnaVrmExtension, catalog: &UnaExpressionCatalog) {
+	for bind in catalog_material_binds(catalog) {
+		let Some(material) = scene.materials.get_mut(bind.material_index) else {
+			continue;
+		};
+		if bind.target == UnaExpressionMaterialTarget::EmissionColor && material.emissive_texture_index.is_none() {
+			let entry = vrm.mtoon_materials_v0.iter().find(|e| e.material_index == bind.material_index);
+			material.emissive_texture_index = entry.and_then(|entry| vrm0_emission_map(entry, root));
+		}
+		let Some(toon) = &mut material.liltoon_like else {
+			continue;
+		};
+		match bind.target {
+			UnaExpressionMaterialTarget::EmissionColor => {
+				toon.emission.enabled_factor = 1.0;
+				toon.emission.texture_index = material.emissive_texture_index;
+			}
+			UnaExpressionMaterialTarget::RimColor if material.mtoon.is_some() => toon.rim.enabled_factor = 1.0,
+			_ => {}
+		}
+	}
+}
+
+/// 本人の目からだけ見える部品。見る側の絵には出さない。
+fn drop_first_person_only_meshes(scene: &mut UnaSceneSnapshot, vrm: &Value) {
+	let only = |a: &Value, key: &str| a.get(key).and_then(Value::as_str).is_some_and(|v| v.eq_ignore_ascii_case("firstPersonOnly"));
+	let annotations = vrm.pointer("/firstPerson/meshAnnotations").and_then(Value::as_array);
+	for a in annotations.into_iter().flatten() {
+		let index = |key: &str| a.get(key).and_then(Value::as_u64).map(|i| i as usize);
+		if only(a, "firstPersonFlag") {
+			let mesh = index("mesh");
+			scene.nodes.iter_mut().filter(|n| mesh.is_some() && n.mesh == mesh).for_each(|n| n.mesh = None);
+		} else if only(a, "type")
+			&& let Some(node) = index("node").and_then(|i| scene.nodes.get_mut(i))
+		{
+			node.mesh = None;
+		}
+	}
+}
+
+fn expression_catalog_v0(vrm: &Value, entries: &[UnaVrm0MtoonMaterialEntry], materials: &[UnaMaterialPbr]) -> UnaExpressionCatalog {
 	let groups = vrm
 		.get("blendShapeMaster")
 		.and_then(|m| m.get("blendShapeGroups"))
@@ -879,14 +1048,13 @@ fn expression_catalog_v0(vrm: &Value) -> UnaExpressionCatalog {
 		if name.is_empty() {
 			continue;
 		}
-		let Some(vals) = vrm0_blend_shape_binds(g) else {
-			continue;
-		};
+		let vals = vrm0_blend_shape_binds(g).map(Vec::as_slice).unwrap_or_default();
+		let percent = g.get("values").and_then(Value::as_array).is_none();
 		let mut binds = Vec::with_capacity(vals.len());
 		for v in vals {
 			let mesh = v.get("mesh").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
 			let idx = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
-			let wt = vrm0_blend_shape_weight_scale(v);
+			let wt = vrm0_blend_shape_weight_scale(v, percent);
 			binds.push(UnaMorphTargetBind {
 				mesh_index: mesh,
 				primitive_index: 0,
@@ -894,14 +1062,31 @@ fn expression_catalog_v0(vrm: &Value) -> UnaExpressionCatalog {
 				weight_scale: wt,
 			});
 		}
-		if !binds.is_empty() {
-			presets.push(UnaExpressionPreset { name, binds });
+		let materials = expression_material_binds_v0(g, entries, materials);
+		if !binds.is_empty() || !materials.is_empty() {
+			presets.push(UnaExpressionPreset {
+				name,
+				binds,
+				materials,
+				rule: UnaExpressionRule {
+					is_binary: g.get("isBinary").and_then(Value::as_bool).unwrap_or(false),
+					..Default::default()
+				},
+			});
 		}
 	}
 	UnaExpressionCatalog { presets }
 }
 
-fn expression_catalog_v1(vrm: &Value, node_mesh: &[Option<usize>]) -> UnaExpressionCatalog {
+fn expression_override(value: Option<&Value>) -> UnaExpressionOverride {
+	match value.and_then(Value::as_str) {
+		Some("block") => UnaExpressionOverride::Block,
+		Some("blend") => UnaExpressionOverride::Blend,
+		_ => UnaExpressionOverride::None,
+	}
+}
+
+fn expression_catalog_v1(vrm: &Value, node_mesh: &[Option<usize>], material_count: usize) -> UnaExpressionCatalog {
 	let Some(expr_root) = vrm.get("expressions") else {
 		return UnaExpressionCatalog::default();
 	};
@@ -916,9 +1101,7 @@ fn expression_catalog_v1(vrm: &Value, node_mesh: &[Option<usize>]) -> UnaExpress
 			continue;
 		};
 		for (preset_name, expr_val) in cat {
-			let Some(binds_arr) = expr_val.get("morphTargetBinds").and_then(|x| x.as_array()) else {
-				continue;
-			};
+			let binds_arr = expr_val.get("morphTargetBinds").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
 			let mut binds = Vec::with_capacity(binds_arr.len());
 			for b in binds_arr {
 				let node_idx = b
@@ -939,10 +1122,18 @@ fn expression_catalog_v1(vrm: &Value, node_mesh: &[Option<usize>]) -> UnaExpress
 					weight_scale: wt,
 				});
 			}
-			if !binds.is_empty() {
+			let materials = expression_material_binds_v1(expr_val, material_count);
+			if !binds.is_empty() || !materials.is_empty() {
 				presets.push(UnaExpressionPreset {
 					name: preset_name.clone(),
 					binds,
+					materials,
+					rule: UnaExpressionRule {
+						is_binary: expr_val.get("isBinary").and_then(Value::as_bool).unwrap_or(false),
+						blink: expression_override(expr_val.get("overrideBlink")),
+						look_at: expression_override(expr_val.get("overrideLookAt")),
+						mouth: expression_override(expr_val.get("overrideMouth")),
+					},
 				});
 			}
 		}
@@ -950,10 +1141,13 @@ fn expression_catalog_v1(vrm: &Value, node_mesh: &[Option<usize>]) -> UnaExpress
 	UnaExpressionCatalog { presets }
 }
 
-fn build_expression_catalog(source: &Value, flavor: VrmFlavor, node_mesh: &[Option<usize>]) -> UnaExpressionCatalog {
+fn build_expression_catalog(vrm: &UnaVrmExtension, flavor: VrmFlavor, scene: &UnaSceneSnapshot) -> UnaExpressionCatalog {
 	match flavor {
-		VrmFlavor::Vrm0 => expression_catalog_v0(source),
-		VrmFlavor::Vrm1 => expression_catalog_v1(source, node_mesh),
+		VrmFlavor::Vrm0 => expression_catalog_v0(&vrm.source, &vrm.mtoon_materials_v0, &scene.materials),
+		VrmFlavor::Vrm1 => {
+			let node_mesh: Vec<Option<usize>> = scene.nodes.iter().map(|n| n.mesh).collect();
+			expression_catalog_v1(&vrm.source, &node_mesh, scene.materials.len())
+		}
 	}
 }
 
@@ -990,207 +1184,347 @@ fn expand_expression_binds_per_primitive(scene: &UnaSceneSnapshot, cat: &mut Una
 	}
 }
 
-/// VRM0 `secondaryAnimation.boneGroups[].bones[]` の各エントリは「揺れチェーンのルート」を指す。
-/// 実チェーンは gltf `nodes[*].children` をたどって構築する（VRM0 仕様）。
-///
-/// 旧実装は `bones[]` を 1 本のチェーンとして扱っており、
-/// 例えば `bones: [297, 299]` (Bust 左右) を `297 → 299` のチェーンと誤認していた。
-/// またチェーン長 < 2 のグループ（`bones: [417]` 単一ルートなど）はスキップされ、
-/// 該当ボーンの揺れが完全に止まる/暴れる原因になっていた。
-fn collect_chain_from_root(nodes: &[Value], root_idx: usize) -> Vec<usize> {
-	let mut chain = vec![root_idx];
-	let mut current = root_idx;
-	loop {
-		let Some(node) = nodes.get(current) else {
-			break;
-		};
-		let Some(children) = node.get("children").and_then(|c| c.as_array()) else {
-			break;
-		};
-		// VRM0 SpringBone のチェーンは原則線形。複数子がある場合は最初の子を採用する
-		// （UniVRM 互換）。
-		let Some(next) = children.iter().find_map(|v| v.as_u64()).map(|u| u as usize) else {
-			break;
-		};
-		if chain.contains(&next) {
-			break;
+/// glTF `nodes` の親子関係。揺れの根元を動かすには、その親を鎖の固定点にする必要がある。
+struct NodeTree {
+	children: Vec<Vec<usize>>,
+	parents: Vec<Option<usize>>,
+}
+
+impl NodeTree {
+	fn new(root: &Value) -> Self {
+		let nodes = root.get("nodes").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+		let mut parents = vec![None; nodes.len()];
+		let children = nodes
+			.iter()
+			.enumerate()
+			.map(|(index, node)| {
+				let children = json_indices(node.get("children"))
+					.into_iter()
+					.filter(|&child| child < nodes.len())
+					.collect::<Vec<_>>();
+				for &child in &children {
+					parents[child] = Some(index);
+				}
+				children
+			})
+			.collect();
+		Self { children, parents }
+	}
+
+	fn len(&self) -> usize {
+		self.children.len()
+	}
+
+	fn children(&self, node: usize) -> &[usize] {
+		self.children.get(node).map(Vec::as_slice).unwrap_or_default()
+	}
+
+	fn parent(&self, node: usize) -> Option<usize> {
+		self.parents.get(node).copied().flatten()
+	}
+}
+
+fn json_indices(value: Option<&Value>) -> Vec<usize> {
+	value
+		.and_then(Value::as_array)
+		.map(|items| items.iter().filter_map(json_index).collect())
+		.unwrap_or_default()
+}
+
+fn json_index(value: &Value) -> Option<usize> {
+	value.as_u64().map(|index| index as usize)
+}
+
+fn json_f32(value: &Value, key: &str, default: f32) -> f32 {
+	value.get(key).and_then(Value::as_f64).map(|v| v as f32).unwrap_or(default)
+}
+
+/// VRM 0.x の `{x, y, z}`。欠けた成分は 0。
+fn json_xyz(value: Option<&Value>, default: [f32; 3]) -> [f32; 3] {
+	value
+		.filter(|v| v.is_object())
+		.map(|v| [json_f32(v, "x", 0.0), json_f32(v, "y", 0.0), json_f32(v, "z", 0.0)])
+		.unwrap_or(default)
+}
+
+/// VRM 1.0 の `[x, y, z]`。
+fn json_vec3(value: Option<&Value>, default: [f32; 3]) -> [f32; 3] {
+	match value.and_then(Value::as_array).map(Vec::as_slice) {
+		Some([x, y, z]) => [x, y, z].map(|v| v.as_f64().unwrap_or(0.0) as f32),
+		_ => default,
+	}
+}
+
+/// VRM 0.x の揺れは、指定した根元と、その子孫すべてに掛かる。骨は最初の子へ向く。
+/// 枝分かれは、分かれ目の骨を固定点にした別の鎖にする。先頭は必ず固定点。
+fn vrm0_spring_chains(tree: &NodeTree, root: usize) -> Vec<Vec<usize>> {
+	let Some(anchor) = tree.parent(root) else {
+		return Vec::new();
+	};
+	let mut chains = Vec::new();
+	let mut seen = std::collections::BTreeSet::new();
+	let mut pending = vec![(anchor, root)];
+	while let Some((anchor, start)) = pending.pop() {
+		let mut chain = vec![anchor];
+		let mut branches = Vec::new();
+		let mut node = Some(start);
+		while let Some(current) = node.filter(|&n| seen.insert(n)) {
+			chain.push(current);
+			let children = tree.children(current);
+			branches.extend(children.iter().skip(1).map(|&child| (current, child)));
+			node = children.first().copied();
 		}
-		chain.push(next);
-		current = next;
-		if chain.len() > 64 {
-			break;
+		pending.extend(branches.into_iter().rev());
+		if chain.len() > 1 {
+			chains.push(chain);
 		}
 	}
-	chain
+	chains
+}
+
+fn vrm_spring_colliders(colliders: &[UnaDynamicsCollider], source_id: &str) -> impl Iterator<Item = UnaDynamicsCollider> {
+	colliders.iter().map(move |collider| UnaDynamicsCollider {
+		source_id: source_id.to_string(),
+		..collider.clone()
+	})
+}
+
+fn spring_settings(groups: Vec<UnaSpringBoneGroup>, colliders: Vec<UnaDynamicsCollider>) -> Option<UnaSpringBoneSettings> {
+	(!groups.is_empty()).then(|| UnaSpringBoneSettings {
+		groups,
+		colliders,
+		..Default::default()
+	})
 }
 
 fn spring_bones_from_vrm0(root: &Value, vrm: &Value) -> Option<UnaSpringBoneSettings> {
-	let sa = vrm.get("secondaryAnimation")?;
-	let groups = sa.get("boneGroups")?.as_array()?;
-	let empty: Vec<Value> = Vec::new();
-	let nodes = root.get("nodes").and_then(|x| x.as_array()).unwrap_or(&empty);
-	let mut out_groups = Vec::with_capacity(groups.len());
-	for bg in groups {
-		let bone_roots: Vec<usize> = bg
-			.get("bones")
-			.and_then(|b| b.as_array())
-			.map(|a| {
-				let mut roots = Vec::with_capacity(a.len());
-				roots.extend(a.iter().filter_map(|v| v.as_u64().map(|u| u as usize)));
-				roots
-			})
-			.unwrap_or_default();
-		if bone_roots.is_empty() {
-			continue;
-		}
-		let stiffness = bg
+	let animation = vrm.get("secondaryAnimation")?;
+	let bone_groups = animation.get("boneGroups")?.as_array()?;
+	let tree = NodeTree::new(root);
+	let collider_groups = animation
+		.get("colliderGroups")
+		.and_then(Value::as_array)
+		.map(|groups| groups.iter().map(|group| vrm0_colliders(group, &tree)).collect::<Vec<_>>())
+		.unwrap_or_default();
+	let mut groups = Vec::new();
+	let mut colliders = Vec::new();
+	for (index, bone_group) in bone_groups.iter().enumerate() {
+		let source_id = format!("vrm-spring:{index}");
+		// 向きは Unity の世界座標。読み込み時の半回転と合わせると、x だけが逆になる。
+		let [x, y, z] = json_xyz(bone_group.get("gravityDir"), [0.0, -1.0, 0.0]);
+		let stiffness = bone_group
 			.get("stiffiness")
-			.or_else(|| bg.get("stiffness"))
-			.and_then(|x| x.as_f64())
+			.or_else(|| bone_group.get("stiffness"))
+			.and_then(Value::as_f64)
 			.unwrap_or(1.0) as f32;
-		let gravity_power = bg.get("gravityPower").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
-		let drag = bg.get("dragForce").and_then(|x| x.as_f64()).unwrap_or(0.4) as f32;
-		let gd = bg
-			.get("gravityDir")
-			.and_then(|o| {
-				Some([
-					o.get("x")?.as_f64()? as f32,
-					o.get("y")?.as_f64()? as f32,
-					o.get("z")?.as_f64()? as f32,
-				])
-			})
-			.unwrap_or([0.0, -1.0, 0.0]);
-		let center = bg.get("center").and_then(|x| x.as_i64()).unwrap_or(-1);
-		let center_node = if center >= 0 { Some(center as usize) } else { None };
-		let hit_radius = bg.get("hitRadius").and_then(|x| x.as_f64()).unwrap_or(0.02) as f32;
-		let comment = bg.get("comment").and_then(|s| s.as_str()).unwrap_or("").to_string();
-		for root_idx in bone_roots {
-			let chain = collect_chain_from_root(nodes, root_idx);
-			if chain.len() < 2 {
-				continue;
-			}
-			out_groups.push(UnaSpringBoneGroup {
+		let before = groups.len();
+		for chain in json_indices(bone_group.get("bones"))
+			.into_iter()
+			.flat_map(|root| vrm0_spring_chains(&tree, root))
+		{
+			groups.push(UnaSpringBoneGroup {
 				source_kind: UnaDynamicsSourceKind::VrmSpringBone,
 				enabled: true,
-				source_id: String::new(),
-				comment: comment.clone(),
-				category: String::new(),
-				stiffness: 0.0,
+				source_id: source_id.clone(),
+				comment: bone_group.get("comment").and_then(Value::as_str).unwrap_or("").to_string(),
+				integration_type: UnaDynamicsIntegrationType::Vrm0Spring,
 				pull: stiffness,
-				spring: 0.0,
-				integration_type: UnaDynamicsIntegrationType::Standard,
-				gravity_power,
-				gravity_falloff: 0.0,
-				immobile: 0.0,
-				immobile_type: UnaDynamicsImmobileType::AllMotion,
-				gravity_dir: gd,
-				drag_force: drag,
-				center_node,
-				hit_radius,
-				hit_radius_samples: Vec::new(),
-				stiffness_samples: Vec::new(),
-				pull_samples: Vec::new(),
-				spring_samples: Vec::new(),
-				gravity_power_samples: Vec::new(),
-				gravity_falloff_samples: Vec::new(),
-				immobile_samples: Vec::new(),
-				max_angle_x_samples: Vec::new(),
-				max_angle_z_samples: Vec::new(),
-				writeback_mode: Default::default(),
-				limit: None,
-				interaction: None,
-				interaction_chain_start_index: 0,
+				gravity_power: json_f32(bone_group, "gravityPower", 0.0),
+				gravity_dir: [-x, y, z],
+				drag_force: json_f32(bone_group, "dragForce", 0.4),
+				center_node: bone_group.get("center").and_then(json_index).filter(|&node| node < tree.len()),
+				hit_radius: json_f32(bone_group, "hitRadius", 0.02),
+				interaction_chain_start_index: 1,
 				bone_node_indices: chain,
+				..Default::default()
 			});
 		}
-	}
-	if out_groups.is_empty() {
-		None
-	} else {
-		Some(UnaSpringBoneSettings {
-			groups: out_groups,
-			colliders: Vec::new(),
-			..Default::default()
-		})
-	}
-}
-
-fn spring_bones_from_vrm1_root(root: &Value) -> Option<UnaSpringBoneSettings> {
-	let ext = root.get("extensions")?.as_object()?;
-	let sb = ext.get("VRMC_springBone")?;
-	let springs = sb.get("springs")?.as_array()?;
-	let mut out_groups = Vec::with_capacity(springs.len());
-	for sp in springs {
-		let joints = sp.get("joints")?.as_array()?;
-		if joints.len() < 2 {
-			continue;
-		}
-		let mut bones = Vec::with_capacity(joints.len());
-		let mut stiffness = 1.0_f32;
-		let mut gravity_power = 0.0_f32;
-		let mut drag = 0.3_f32;
-		let mut gd = [0.0_f32, -1.0, 0.0];
-		let mut hit_radius = 0.02_f32;
-		for (ji, j) in joints.iter().enumerate() {
-			let node = j.get("node").and_then(|x| x.as_u64()).map(|u| u as usize)?;
-			bones.push(node);
-			if ji == 0 {
-				stiffness = j.get("stiffness").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
-				gravity_power = j.get("gravityPower").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
-				drag = j.get("dragForce").and_then(|x| x.as_f64()).unwrap_or(0.3) as f32;
-				hit_radius = j.get("hitRadius").and_then(|x| x.as_f64()).unwrap_or(0.02) as f32;
-				if let Some(o) = j.get("gravityDir") {
-					let x = o.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-					let y = o.get("y").and_then(|v| v.as_f64()).unwrap_or(-1.0) as f32;
-					let z = o.get("z").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-					gd = [x, y, z];
+		if groups.len() > before {
+			for group in json_indices(bone_group.get("colliderGroups")) {
+				if let Some(group) = collider_groups.get(group) {
+					colliders.extend(vrm_spring_colliders(group, &source_id));
 				}
 			}
 		}
-		let comment = sp.get("name").and_then(|s| s.as_str()).unwrap_or("").to_string();
-		out_groups.push(UnaSpringBoneGroup {
-			source_kind: UnaDynamicsSourceKind::VrmSpringBone,
-			enabled: true,
-			source_id: String::new(),
-			comment,
-			category: String::new(),
-			stiffness: 0.0,
-			pull: stiffness,
-			spring: 0.0,
-			integration_type: UnaDynamicsIntegrationType::Standard,
-			gravity_power,
-			gravity_falloff: 0.0,
-			immobile: 0.0,
-			immobile_type: UnaDynamicsImmobileType::AllMotion,
-			gravity_dir: gd,
-			drag_force: drag,
-			center_node: None,
-			hit_radius,
-			hit_radius_samples: Vec::new(),
-			stiffness_samples: Vec::new(),
-			pull_samples: Vec::new(),
-			spring_samples: Vec::new(),
-			gravity_power_samples: Vec::new(),
-			gravity_falloff_samples: Vec::new(),
-			immobile_samples: Vec::new(),
-			max_angle_x_samples: Vec::new(),
-			max_angle_z_samples: Vec::new(),
-			writeback_mode: Default::default(),
-			limit: None,
-			interaction: None,
-			interaction_chain_start_index: 0,
-			bone_node_indices: bones,
+	}
+	spring_settings(groups, colliders)
+}
+
+fn vrm0_colliders(group: &Value, tree: &NodeTree) -> Vec<UnaDynamicsCollider> {
+	let Some(node) = group.get("node").and_then(json_index).filter(|&node| node < tree.len()) else {
+		return Vec::new();
+	};
+	let spheres = group
+		.get("colliders")
+		.and_then(Value::as_array)
+		.map(Vec::as_slice)
+		.unwrap_or_default();
+	spheres
+		.iter()
+		.map(|sphere| {
+			// 0.x は Unity の左手系のまま書かれ、glTF とは z が逆。
+			let [x, y, z] = json_xyz(sphere.get("offset"), [0.0; 3]);
+			UnaDynamicsCollider {
+				source_kind: UnaDynamicsSourceKind::VrmSpringBone,
+				node,
+				shape: UnaDynamicsColliderShape::Sphere,
+				radius: json_f32(sphere, "radius", 0.0),
+				position: [x, y, -z],
+				..Default::default()
+			}
+		})
+		.collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Vrm1Joint {
+	node: usize,
+	hit_radius: f32,
+	stiffness: f32,
+	gravity_power: f32,
+	gravity_dir: [f32; 3],
+	drag_force: f32,
+}
+
+fn vrm1_joint(joint: &Value) -> Option<Vrm1Joint> {
+	Some(Vrm1Joint {
+		node: joint.get("node").and_then(json_index)?,
+		hit_radius: json_f32(joint, "hitRadius", 0.0),
+		stiffness: json_f32(joint, "stiffness", 1.0),
+		gravity_power: json_f32(joint, "gravityPower", 0.0),
+		gravity_dir: json_vec3(joint.get("gravityDir"), [0.0, -1.0, 0.0]),
+		drag_force: json_f32(joint, "dragForce", 0.5),
+	})
+}
+
+fn spring_bones_from_vrm1_root(root: &Value) -> Option<UnaSpringBoneSettings> {
+	let extension = root.get("extensions")?.get("VRMC_springBone")?;
+	let springs = extension.get("springs")?.as_array()?;
+	let tree = NodeTree::new(root);
+	let list = |key: &str| extension.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+	let shapes = list("colliders").iter().map(|c| vrm1_collider(c, &tree)).collect::<Vec<_>>();
+	let collider_groups = list("colliderGroups");
+	let mut groups = Vec::new();
+	let mut colliders = Vec::new();
+	for (index, spring) in springs.iter().enumerate() {
+		let source_id = format!("vrm-spring:{index}");
+		let comment = spring.get("name").and_then(Value::as_str).unwrap_or("");
+		let joints = spring
+			.get("joints")
+			.and_then(Value::as_array)
+			.map(|joints| {
+				joints
+					.iter()
+					.filter_map(vrm1_joint)
+					.filter(|j| j.node < tree.len())
+					.collect::<Vec<_>>()
+			})
+			.unwrap_or_default();
+		let before = groups.len();
+		// 減衰と重力の向きは鎖ごとの値なので、変わる所で鎖を分ける。終わりの節は、向きを決める先端。
+		let mut start = 0;
+		while start + 1 < joints.len() {
+			let first = joints[start];
+			let end = (start + 1..joints.len() - 1)
+				.find(|&i| {
+					joints[i].drag_force != first.drag_force
+						|| joints[i].gravity_dir != first.gravity_dir
+						|| tree.parent(joints[i].node) != Some(joints[i - 1].node)
+				})
+				.unwrap_or(joints.len() - 1);
+			let moving = &joints[start..end];
+			start = end;
+			let Some(anchor) = tree.parent(first.node) else { continue };
+			let nodes = std::iter::once(anchor)
+				.chain(moving.iter().map(|j| j.node))
+				.chain([joints[end].node])
+				.collect();
+			groups.push(UnaSpringBoneGroup {
+				source_kind: UnaDynamicsSourceKind::VrmSpringBone,
+				enabled: true,
+				source_id: source_id.clone(),
+				comment: comment.to_string(),
+				integration_type: UnaDynamicsIntegrationType::Vrm1Spring,
+				pull: first.stiffness,
+				pull_samples: moving.iter().map(|j| j.stiffness).collect(),
+				gravity_power: first.gravity_power,
+				gravity_power_samples: moving.iter().map(|j| j.gravity_power).collect(),
+				gravity_dir: first.gravity_dir,
+				drag_force: first.drag_force,
+				center_node: spring.get("center").and_then(json_index).filter(|&node| node < tree.len()),
+				hit_radius: first.hit_radius,
+				hit_radius_samples: moving.iter().map(|j| j.hit_radius).collect(),
+				interaction_chain_start_index: 1,
+				bone_node_indices: nodes,
+				..Default::default()
+			});
+		}
+		if groups.len() > before {
+			let mut used = json_indices(spring.get("colliderGroups"))
+				.into_iter()
+				.filter_map(|group| collider_groups.get(group))
+				.flat_map(|group| json_indices(group.get("colliders")))
+				.collect::<Vec<_>>();
+			used.sort_unstable();
+			used.dedup();
+			let used = used
+				.into_iter()
+				.filter_map(|i| shapes.get(i).cloned().flatten())
+				.collect::<Vec<_>>();
+			colliders.extend(vrm_spring_colliders(&used, &source_id));
+		}
+	}
+	spring_settings(groups, colliders)
+}
+
+/// 標準の球とカプセルに加え、`VRMC_springBone_extended_collider` の内向きと平面も読む。
+fn vrm1_collider(collider: &Value, tree: &NodeTree) -> Option<UnaDynamicsCollider> {
+	let node = collider.get("node").and_then(json_index).filter(|&node| node < tree.len())?;
+	let extended = collider
+		.get("extensions")
+		.and_then(|e| e.get("VRMC_springBone_extended_collider"))
+		.and_then(|e| e.get("shape"));
+	let shape = extended.or_else(|| collider.get("shape"))?;
+	let base = UnaDynamicsCollider {
+		source_kind: UnaDynamicsSourceKind::VrmSpringBone,
+		node,
+		..Default::default()
+	};
+	let inside = |shape: &Value| shape.get("inside").and_then(Value::as_bool).unwrap_or(false);
+	if let Some(sphere) = shape.get("sphere") {
+		return Some(UnaDynamicsCollider {
+			shape: UnaDynamicsColliderShape::Sphere,
+			radius: json_f32(sphere, "radius", 0.0),
+			position: json_vec3(sphere.get("offset"), [0.0; 3]),
+			inside_bounds: inside(sphere),
+			..base
 		});
 	}
-	if out_groups.is_empty() {
-		None
-	} else {
-		Some(UnaSpringBoneSettings {
-			groups: out_groups,
-			colliders: Vec::new(),
-			..Default::default()
-		})
+	if let Some(capsule) = shape.get("capsule") {
+		let radius = json_f32(capsule, "radius", 0.0);
+		let head = Vec3::from_array(json_vec3(capsule.get("offset"), [0.0; 3]));
+		let tail = Vec3::from_array(json_vec3(capsule.get("tail"), [0.0; 3]));
+		return Some(UnaDynamicsCollider {
+			shape: UnaDynamicsColliderShape::Capsule,
+			radius,
+			height: head.distance(tail) + radius * 2.0,
+			position: ((head + tail) * 0.5).to_array(),
+			rotation: rotation_from_up(tail - head),
+			inside_bounds: inside(capsule),
+			..base
+		});
 	}
+	let plane = shape.get("plane")?;
+	Some(UnaDynamicsCollider {
+		shape: UnaDynamicsColliderShape::Plane,
+		position: json_vec3(plane.get("offset"), [0.0; 3]),
+		rotation: rotation_from_up(Vec3::from_array(json_vec3(plane.get("normal"), [0.0, 0.0, 1.0]))),
+		..base
+	})
+}
+
+fn rotation_from_up(axis: Vec3) -> [f32; 4] {
+	Quat::from_rotation_arc(Vec3::Y, axis.try_normalize().unwrap_or(Vec3::Y)).to_array()
 }
 
 fn extract_spring_bones(root: &Value, vrm: &Value, flavor: VrmFlavor) -> Option<UnaSpringBoneSettings> {
@@ -1257,18 +1591,21 @@ fn import_vrm_from_parts(path_hint: Option<&Path>, bytes: &[u8], root: Option<Va
 	let step_started = Instant::now();
 	normalize_scene_basis_for_vrm(&mut scene, flavor);
 	scene.node_constraints = node_constraints_from_root(&root);
+	apply_vrm0_mtoon_base(&mut scene, &root, &vrm_ext);
+	let mut expr_cat = build_expression_catalog(&vrm_ext, flavor, &scene);
+	mark_alpha_by_expression(&mut scene, &expr_cat);
+	drop_first_person_only_meshes(&mut scene, &vrm_ext.source);
 	tag_mtoon_materials(&mut scene, &vrm_ext);
 	assign_mtoon_materials(&mut scene, &root, &vrm_ext);
 	default_vrm_shading_to_untoon_like(&mut scene);
 	// Unlit のままだと relax 対象外だった MASK 瞳を、MToon 化後にもう一度緩和する。
 	relax_mtoon_mask_for_likely_eye_materials(&mut scene);
 	drop_flat_neutral_normal_textures(&mut scene);
+	ready_materials_for_expressions(&mut scene, &root, &vrm_ext, &expr_cat);
 	if profile {
 		log_vrm_import_profile_step(path_hint, "apply_vrm_scene_metadata", step_started);
 	}
 	let step_started = Instant::now();
-	let node_mesh: Vec<Option<usize>> = scene.nodes.iter().map(|n| n.mesh).collect();
-	let mut expr_cat = build_expression_catalog(&vrm_ext.source, flavor, &node_mesh);
 	if !expr_cat.presets.is_empty() {
 		expand_expression_binds_per_primitive(&scene, &mut expr_cat);
 	}
@@ -1533,7 +1870,7 @@ mod tests {
 		}
 		assert_eq!(
 			scene.materials[0].liltoon_like.as_ref().unwrap().shadow.color_factor,
-			[0.1, 0.2, 0.3]
+			[0.1, 0.2, 0.3].map(srgb_channel_to_linear)
 		);
 		assert_eq!(scene.materials[1].liltoon_like.as_ref().unwrap().matcap.texture_index, Some(7));
 	}
@@ -1697,18 +2034,33 @@ mod tests {
 	}
 
 	#[test]
-	fn parse_mtoon_vrm0_eye_area_without_shade_texture_uses_main_texture_for_shade() {
+	fn parse_mtoon_vrm0_reads_what_only_the_old_shader_has() {
 		let mtoon = parse_mtoon_v0(
 			&serde_json::json!({
-				"name": "眼睑",
-				"textureProperties": { "_MainTex": 28 },
-				"vectorProperties": { "_ShadeColor": [1.0, 1.0, 1.0, 1.0] },
-				"floatProperties": { "_BlendMode": 1.0 }
+				"textureProperties": { "_MainTex": 28, "_ShadingGradeTexture": 7 },
+				"vectorProperties": {},
+				"floatProperties": {
+					"_ShadingGradeRate": 0.5,
+					"_LightColorAttenuation": 0.2,
+					"_OutlineWidthMode": 2.0,
+					"_OutlineWidth": 0.4,
+					"_OutlineScaledMaxDistance": 4.0,
+					"_UvAnimScrollY": 0.25,
+					"_UvAnimRotation": 0.5
+				}
 			}),
 			&Value::Null,
 		);
 
-		assert_eq!(mtoon.shade_multiply_texture_index, Some(28));
+		assert_eq!(mtoon.version, Some(UnaMtoonVersion::V0));
+		assert_eq!(mtoon.shade_multiply_texture_index, None, "the shader's own default is white");
+		assert_eq!((mtoon.shading_shift_texture_index, mtoon.shading_shift_texture_scale), (Some(7), 0.5));
+		assert_eq!(mtoon.light_color_attenuation_factor, 0.2);
+		assert!((mtoon.outline_width_factor - 0.002).abs() < 1e-6);
+		assert_eq!(mtoon.outline_scaled_max_distance, Some(4.0));
+		assert_eq!(mtoon.uv_animation_scroll_y_speed_factor, -0.25);
+		assert!((mtoon.uv_animation_rotation_speed_factor + std::f32::consts::PI).abs() < 1e-6);
+		assert_eq!((mtoon.rim_lighting_mix_factor, mtoon.parametric_rim_fresnel_power_factor), (0.0, 1.0));
 	}
 
 	#[test]
@@ -1737,7 +2089,7 @@ mod tests {
 	}
 
 	#[test]
-	fn parse_mtoon_vrm0_authored_rim_color_is_srgb_decoded() {
+	fn parse_mtoon_vrm0_decodes_every_color_but_the_hdr_rim() {
 		let mtoon = parse_mtoon_v0(
 			&serde_json::json!({
 				"vectorProperties": {
@@ -1749,11 +2101,11 @@ mod tests {
 			&Value::Null,
 		);
 
-		assert!((mtoon.shade_color_factor[0] - 0.372549).abs() < 0.00001);
-		assert!((mtoon.shade_color_factor[1] - 0.5).abs() < 0.00001);
+		assert!((mtoon.shade_color_factor[0] - 0.114435).abs() < 0.00001);
+		assert!((mtoon.shade_color_factor[1] - 0.214041).abs() < 0.00001);
 		assert!((mtoon.shade_color_factor[2] - 1.0).abs() < 0.00001);
-		assert!((mtoon.parametric_rim_color_factor[0] - 0.050876).abs() < 0.00001);
-		assert!((mtoon.outline_color_factor[0] - 0.5).abs() < 0.00001);
+		assert!((mtoon.parametric_rim_color_factor[0] - 0.25).abs() < 0.00001);
+		assert!((mtoon.outline_color_factor[0] - 0.214041).abs() < 0.00001);
 	}
 
 	#[test]
@@ -1987,6 +2339,20 @@ mod tests {
 	}
 
 	#[test]
+	fn vrm0_outlines_follow_the_keyword_when_the_number_disagrees() {
+		let mode = |keywords: Value, number: f32| {
+			let raw = serde_json::json!({ "floatProperties": { "_OutlineWidthMode": number }, "keywordMap": keywords });
+			parse_mtoon_v0(&raw, &Value::Null).outline_width_mode
+		};
+		let world = serde_json::json!({ "MTOON_OUTLINE_WIDTH_WORLD": true });
+		let screen = serde_json::json!({ "MTOON_OUTLINE_WIDTH_SCREEN": true });
+		let off = serde_json::json!({ "MTOON_OUTLINE_WIDTH_WORLD": false });
+		assert_eq!(mode(world, 0.0), UnaMtoonOutlineWidthMode::WorldCoordinates);
+		assert_eq!(mode(screen, 0.0), UnaMtoonOutlineWidthMode::ScreenCoordinates);
+		assert_eq!(mode(off, 1.0), UnaMtoonOutlineWidthMode::None);
+	}
+
+	#[test]
 	fn parses_vrm0_humanoid_object() {
 		let vrm = serde_json::json!({
 			"specVersion": "0.0",
@@ -2058,7 +2424,7 @@ mod tests {
 				}]
 			}
 		});
-		let cat = expression_catalog_v0(&vrm);
+		let cat = expression_catalog_v0(&vrm, &[], &[]);
 		assert_eq!(cat.presets.len(), 1);
 		assert_eq!(cat.presets[0].name, "Blink");
 		assert_eq!(cat.presets[0].binds[0].mesh_index, 0);
@@ -2081,7 +2447,7 @@ mod tests {
 				]
 			}
 		});
-		let cat = expression_catalog_v0(&vrm);
+		let cat = expression_catalog_v0(&vrm, &[], &[]);
 		let names: Vec<_> = cat.presets.iter().map(|p| p.name.as_str()).collect();
 		assert!(names.contains(&"joy"));
 		assert!(names.contains(&"MouthSmileLeft"));
@@ -2102,7 +2468,7 @@ mod tests {
 				}]
 			}
 		});
-		let cat = expression_catalog_v0(&vrm);
+		let cat = expression_catalog_v0(&vrm, &[], &[]);
 		assert_eq!(cat.presets.len(), 1);
 		assert_eq!(cat.presets[0].name, "blink");
 		assert_eq!(cat.presets[0].binds[0].mesh_index, 8);
@@ -2264,7 +2630,7 @@ mod tests {
 		});
 		let mut node_mesh: Vec<Option<usize>> = vec![None; 4];
 		node_mesh[1] = Some(3);
-		let cat = expression_catalog_v1(&vrm, &node_mesh);
+		let cat = expression_catalog_v1(&vrm, &node_mesh, 0);
 		assert_eq!(cat.presets.len(), 1);
 		assert_eq!(cat.presets[0].name, "happy");
 		assert_eq!(cat.presets[0].binds[0].mesh_index, 3);
@@ -2291,7 +2657,7 @@ mod tests {
 		});
 		let root = serde_json::json!({
 			"nodes": [
-				{}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+				{ "children": [10, 20] }, {}, {}, {}, {}, {}, {}, {}, {}, {},
 				{ "children": [11] },    // 10 -> 11
 				{ "children": [12] },    // 11 -> 12
 				{},                       // 12 leaf
@@ -2303,8 +2669,9 @@ mod tests {
 		});
 		let sb = extract_spring_bones(&root, &vrm, VrmFlavor::Vrm0).expect("spring");
 		assert_eq!(sb.groups.len(), 2, "each root expands to its own chain");
-		assert_eq!(sb.groups[0].bone_node_indices, vec![10, 11, 12]);
-		assert_eq!(sb.groups[1].bone_node_indices, vec![20, 21, 22]);
+		// 先頭は動かない固定点(根元の親)。
+		assert_eq!(sb.groups[0].bone_node_indices, vec![0, 10, 11, 12]);
+		assert_eq!(sb.groups[1].bone_node_indices, vec![0, 20, 21, 22]);
 		assert_eq!(sb.groups[0].stiffness, 0.0);
 		assert_eq!(sb.groups[1].stiffness, 0.0);
 		assert!((sb.groups[0].pull - 1.2).abs() < 1e-5);
@@ -2331,7 +2698,7 @@ mod tests {
 		});
 		let root = serde_json::json!({
 			"nodes": [
-				{}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+				{ "children": [10] }, {}, {}, {}, {}, {}, {}, {}, {}, {},
 				{ "children": [11] },
 				{ "children": [12] },
 				{}
@@ -2339,7 +2706,149 @@ mod tests {
 		});
 		let sb = extract_spring_bones(&root, &vrm, VrmFlavor::Vrm0).expect("spring");
 		assert_eq!(sb.groups.len(), 1);
-		assert_eq!(sb.groups[0].bone_node_indices, vec![10, 11, 12]);
+		assert_eq!(sb.groups[0].bone_node_indices, vec![0, 10, 11, 12]);
+	}
+
+	#[test]
+	fn vrm0_springs_follow_every_branch_and_keep_their_colliders() {
+		let root = serde_json::json!({ "nodes": [
+			{ "children": [1] }, { "children": [2, 4] }, { "children": [3] }, {}, { "children": [5] }, {}, {}
+		] });
+		let vrm = serde_json::json!({ "secondaryAnimation": {
+			"boneGroups": [
+				{ "bones": [1], "stiffiness": 2.5, "gravityDir": { "x": 1.0, "y": -1.0, "z": 0.5 }, "center": 0, "colliderGroups": [1, 9] },
+				{ "bones": [4] }
+			],
+			"colliderGroups": [
+				{ "node": 0, "colliders": [{ "offset": { "x": 0.0, "y": 0.0, "z": 0.0 }, "radius": 1.0 }] },
+				{ "node": 6, "colliders": [{ "offset": { "x": 0.1, "y": 0.2, "z": 0.3 }, "radius": 0.4 }] }
+			]
+		} });
+		let springs = extract_spring_bones(&root, &vrm, VrmFlavor::Vrm0).unwrap();
+		let chains = springs.groups.iter().map(|g| g.bone_node_indices.clone()).collect::<Vec<_>>();
+		assert_eq!(chains, [vec![0, 1, 2, 3], vec![1, 4, 5], vec![1, 4, 5]]);
+		let group = &springs.groups[0];
+		assert_eq!(
+			(group.pull, group.gravity_dir, group.center_node),
+			(2.5, [-1.0, -1.0, 0.5], Some(0))
+		);
+		assert_eq!(group.integration_type, UnaDynamicsIntegrationType::Vrm0Spring);
+		assert_eq!(springs.colliders.len(), 1);
+		let collider = &springs.colliders[0];
+		assert_eq!((collider.node, collider.radius, collider.position), (6, 0.4, [0.1, 0.2, -0.3]));
+		assert_eq!(collider.source_id, springs.groups[1].source_id);
+		assert_ne!(collider.source_id, springs.groups[2].source_id);
+	}
+
+	#[test]
+	fn vrm1_springs_keep_joint_values_center_and_colliders() {
+		let joint = |node: usize, stiffness: f32, drag: f32| {
+			serde_json::json!({
+				"node": node, "stiffness": stiffness, "dragForce": drag, "hitRadius": 0.01, "gravityPower": 0.5, "gravityDir": [0.0, 0.0, 1.0]
+			})
+		};
+		let root = serde_json::json!({
+			"nodes": [{ "children": [1] }, { "children": [2] }, { "children": [3] }, { "children": [4] }, {}],
+			"extensions": { "VRMC_springBone": {
+				"colliders": [
+					{ "node": 0, "shape": { "sphere": { "offset": [1.0, 2.0, 3.0], "radius": 0.5 } } },
+					{ "node": 0, "shape": { "capsule": { "offset": [0.0, 0.0, 0.0], "radius": 0.5, "tail": [2.0, 0.0, 0.0] } } },
+					{ "node": 0, "shape": { "sphere": {} }, "extensions": { "VRMC_springBone_extended_collider": {
+						"shape": { "plane": { "offset": [0.0, 1.0, 0.0], "normal": [0.0, 0.0, 1.0] } } } } },
+					{ "node": 0, "shape": { "sphere": { "radius": 9.0 } } }
+				],
+				"colliderGroups": [{ "colliders": [0, 1] }, { "colliders": [1, 2] }],
+				"springs": [
+					{ "center": 0, "colliderGroups": [0, 1], "joints": [joint(1, 1.0, 0.4), joint(2, 2.0, 0.4), joint(3, 3.0, 0.8), joint(4, 0.0, 0.0)] },
+					{ "joints": [{ "node": 1 }, { "node": 2 }] },
+					{ "joints": [{ "node": 1 }] }
+				]
+			} }
+		});
+		let springs = extract_spring_bones(&root, &Value::Null, VrmFlavor::Vrm1).unwrap();
+		let [first, second, plain] = springs.groups.as_slice() else {
+			panic!("{}", springs.groups.len())
+		};
+		// 減衰の違う節から先は別の鎖。どちらの鎖も、最後の節は向きだけを決める。
+		assert_eq!((&first.bone_node_indices, first.drag_force), (&vec![0, 1, 2, 3], 0.4));
+		assert_eq!((&second.bone_node_indices, second.drag_force), (&vec![2, 3, 4], 0.8));
+		assert_eq!((&first.pull_samples, &second.pull_samples), (&vec![1.0, 2.0], &vec![3.0]));
+		assert_eq!(
+			(first.gravity_dir, first.gravity_power, first.center_node),
+			([0.0, 0.0, 1.0], 0.5, Some(0))
+		);
+		// 書かれていない値は、仕様の初期値。
+		assert_eq!(
+			(plain.pull, plain.drag_force, plain.hit_radius, plain.gravity_dir),
+			(1.0, 0.5, 0.0, [0.0, -1.0, 0.0])
+		);
+		assert_eq!(springs.colliders.len(), 3);
+		let [sphere, capsule, plane] = springs.colliders.as_slice() else {
+			unreachable!()
+		};
+		assert!(
+			springs
+				.colliders
+				.iter()
+				.all(|c| c.source_id == first.source_id && c.source_id == second.source_id)
+		);
+		assert_eq!(
+			(sphere.shape.clone(), sphere.position),
+			(UnaDynamicsColliderShape::Sphere, [1.0, 2.0, 3.0])
+		);
+		assert_eq!(
+			(capsule.shape.clone(), capsule.height, capsule.position),
+			(UnaDynamicsColliderShape::Capsule, 3.0, [1.0, 0.0, 0.0])
+		);
+		assert!((Quat::from_array(capsule.rotation) * Vec3::Y).distance(Vec3::X) < 1e-5);
+		assert_eq!(plane.shape, UnaDynamicsColliderShape::Plane);
+		assert!((Quat::from_array(plane.rotation) * Vec3::Y).distance(Vec3::Z) < 1e-5);
+	}
+
+	#[test]
+	fn vrm_expression_rules_hold_back_blink_and_mouth() {
+		let bind = serde_json::json!([{ "node": 0, "index": 0, "weight": 1.0 }]);
+		let vrm = serde_json::json!({ "expressions": { "preset": {
+			"aa": { "morphTargetBinds": bind },
+			"blink": { "morphTargetBinds": bind, "overrideBlink": "block" },
+			"happy": { "morphTargetBinds": bind, "overrideBlink": "block", "overrideMouth": "blend" },
+			"sad": { "morphTargetBinds": bind, "isBinary": true }
+		} } });
+		let catalog = expression_catalog_v1(&vrm, &[Some(0)], 0);
+		let rules = un_avatar_core::UnaExpressionRules::new(&catalog).unwrap();
+		let apply = |values: [(&str, f32); 4]| {
+			let mut weights = catalog
+				.presets
+				.iter()
+				.map(|p| values.iter().find(|v| v.0 == p.name).unwrap().1)
+				.collect::<Vec<_>>();
+			rules.apply(&mut weights);
+			values.map(|v| weights[catalog.presets.iter().position(|p| p.name == v.0).unwrap()])
+		};
+		assert_eq!(
+			apply([("aa", 0.8), ("blink", 0.7), ("happy", 0.0), ("sad", 0.4)]),
+			[0.8, 0.7, 0.0, 0.0]
+		);
+		assert_eq!(
+			apply([("aa", 0.8), ("blink", 0.7), ("happy", 0.25), ("sad", 0.6)]),
+			[0.6, 0.0, 0.25, 1.0]
+		);
+	}
+
+	#[test]
+	fn an_on_or_off_expression_is_never_held_back_halfway() {
+		let bind = serde_json::json!([{ "node": 0, "index": 0, "weight": 1.0 }]);
+		let vrm = serde_json::json!({ "expressions": { "preset": {
+			"blink": { "morphTargetBinds": bind, "isBinary": true },
+			"happy": { "morphTargetBinds": bind, "overrideBlink": "blend" }
+		} } });
+		let catalog = expression_catalog_v1(&vrm, &[Some(0)], 0);
+		let rules = un_avatar_core::UnaExpressionRules::new(&catalog).unwrap();
+		for (happy, blink) in [(0.0, 1.0), (0.1, 0.0), (1.0, 0.0)] {
+			let mut weights = catalog.presets.iter().map(|p| if p.name == "blink" { 0.9 } else { happy }).collect::<Vec<_>>();
+			rules.apply(&mut weights);
+			assert_eq!(weights[catalog.presets.iter().position(|p| p.name == "blink").unwrap()], blink, "{happy}");
+		}
 	}
 
 	#[test]
@@ -2421,6 +2930,7 @@ mod tests {
 					morph_target_index: 2,
 					weight_scale: 1.0,
 				}],
+				..Default::default()
 			}],
 		};
 		expand_expression_binds_per_primitive(&scene, &mut cat);
@@ -2489,10 +2999,114 @@ mod tests {
 					morph_target_index: 2,
 					weight_scale: 1.0,
 				}],
+				..Default::default()
 			}],
 		};
 		expand_expression_binds_per_primitive(&scene, &mut cat);
 		assert_eq!(cat.presets[0].binds.len(), 1);
 		assert_eq!(cat.presets[0].binds[0].primitive_index, 0);
+	}
+
+	/// 三角形1枚の部品を、材質の数だけ並べた VRM。
+	fn small_vrm(materials: Value, extensions: Value) -> UnaDocument {
+		let count = materials.as_array().unwrap().len();
+		let root = serde_json::json!({
+			"asset": { "version": "2.0" }, "scene": 0,
+			"scenes": [{ "nodes": (0..count).collect::<Vec<_>>() }],
+			"nodes": (0..count).map(|i| serde_json::json!({ "mesh": i })).collect::<Vec<_>>(),
+			"meshes": (0..count).map(|i| serde_json::json!({ "primitives": [{ "attributes": { "POSITION": 0 }, "material": i }] })).collect::<Vec<_>>(),
+			"materials": materials,
+			"accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0] }],
+			"bufferViews": [{ "buffer": 0, "byteLength": 36 }],
+			"buffers": [{ "byteLength": 36, "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA" }],
+			"extensionsUsed": ["KHR_materials_emissive_strength"],
+			"extensions": extensions,
+		});
+		import_vrm_bytes(None, root.to_string().as_bytes(), None).unwrap().document
+	}
+
+	#[test]
+	fn vrm0_expressions_change_colours_and_texture_placement() {
+		let doc = small_vrm(
+			serde_json::json!([{ "name": "cheek" }, { "name": "hair" }]),
+			serde_json::json!({ "VRM": {
+				"materialProperties": [
+					{ "name": "cheek", "shader": "VRM/MToon", "floatProperties": { "_BlendMode": 2 },
+						"vectorProperties": { "_Color": [1, 1, 1, 0], "_MainTex": [0.25, 0, 0.5, 0.5] } },
+					{ "name": "hair", "shader": "VRM/MToon", "vectorProperties": { "_EmissionColor": [1.5, 0.5, 0, 1] } },
+				],
+				"blendShapeMaster": { "blendShapeGroups": [
+					{ "name": "Joy", "presetName": "joy", "binds": [], "materialValues": [
+						{ "materialName": "cheek", "propertyName": "_Color", "targetValue": [1, 0, 0, 1] },
+						{ "materialName": "cheek", "propertyName": "_MainTex_ST", "targetValue": [0.5, 0.5, 0, 0.5] },
+						{ "materialName": "cheek", "propertyName": "_MainTex_ST_S", "targetValue": [1, 1, 0.5, 0.5] },
+						{ "materialName": "gone", "propertyName": "_Color", "targetValue": [1, 0, 0, 1] },
+					] },
+					{ "name": "Rim", "presetName": "unknown", "materialValues": [
+						{ "materialName": "hair", "propertyName": "_RimColor", "targetValue": [0.25, 1, 1, 1] },
+					] },
+					{ "name": "LookUp", "presetName": "lookup", "binds": [] },
+				] },
+			} }),
+		);
+		let scene = doc.scene.unwrap();
+		let presets = doc.expression_catalog.unwrap().presets;
+		assert_eq!(presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["joy", "Rim"]);
+		let joy: Vec<_> = presets[0].materials.iter().map(|b| (b.material_index, b.target, b.value)).collect();
+		assert_eq!(
+			joy,
+			[
+				(0, UnaExpressionMaterialTarget::Color, [1.0, 0.0, 0.0, 1.0]),
+				(0, UnaExpressionMaterialTarget::TextureTransform, [0.0, 0.0, 0.5, 0.5]),
+				(0, UnaExpressionMaterialTarget::TextureTransform, [0.5, 0.5, 1.0, 0.5]),
+			]
+		);
+		assert_eq!(presets[1].materials[0].value, [0.25, 1.0, 1.0, 1.0]);
+		assert_eq!(scene.materials[0].uv_offset_scale, [0.25, 0.5, 0.5, 0.5]);
+		assert!(scene.materials[0].alpha_by_expression && !scene.materials[1].alpha_by_expression);
+		let hair = scene.materials[1].liltoon_like.as_ref().unwrap();
+		assert_eq!(hair.emission.color_factor, [1.5, 0.5, 0.0, 1.0]);
+		assert_eq!(hair.rim.enabled_factor, 1.0);
+	}
+
+	#[test]
+	fn vrm1_expressions_change_materials_and_first_person_parts_stay_out() {
+		let mtoon = serde_json::json!({ "VRMC_materials_mtoon": { "specVersion": "1.0" } });
+		let doc = small_vrm(
+			serde_json::json!([
+				{ "extensions": mtoon },
+				{ "extensions": { "KHR_materials_emissive_strength": { "emissiveStrength": 3.0 } }, "emissiveFactor": [1, 0.5, 0] },
+			]),
+			serde_json::json!({ "VRMC_vrm": {
+				"specVersion": "1.0",
+				"firstPerson": { "meshAnnotations": [{ "node": 0, "type": "thirdPersonOnly" }, { "node": 1, "type": "firstPersonOnly" }] },
+				"expressions": { "preset": { "happy": {
+					"materialColorBinds": [
+						{ "material": 0, "type": "emissionColor", "targetValue": [0, 2, 0, 1] },
+						{ "material": 9, "type": "color", "targetValue": [0, 0, 0, 1] },
+					],
+					"textureTransformBinds": [{ "material": 0, "offset": [0.5, 0] }],
+				} } },
+			} }),
+		);
+		let scene = doc.scene.unwrap();
+		let happy = &doc.expression_catalog.unwrap().presets[0];
+		assert_eq!(happy.materials.len(), 2);
+		assert_eq!(happy.materials[0].value, [0.0, 2.0, 0.0, 1.0]);
+		assert_eq!(happy.materials[1].value, [0.5, 0.0, 1.0, 1.0]);
+		assert_eq!(scene.materials[0].liltoon_like.as_ref().unwrap().emission.enabled_factor, 1.0);
+		assert_eq!(scene.materials[1].emissive_factor, [3.0, 1.5, 0.0]);
+		assert_eq!(scene.nodes.iter().map(|n| n.mesh).collect::<Vec<_>>(), [Some(0), None]);
+	}
+
+	#[test]
+	fn vrm0_first_person_parts_stay_out() {
+		let doc = small_vrm(
+			serde_json::json!([{}, {}]),
+			serde_json::json!({ "VRM": { "firstPerson": { "meshAnnotations": [
+				{ "mesh": 0, "firstPersonFlag": "FirstPersonOnly" }, { "mesh": 1, "firstPersonFlag": "ThirdPersonOnly" },
+			] } } }),
+		);
+		assert_eq!(doc.scene.unwrap().nodes.iter().map(|n| n.mesh).collect::<Vec<_>>(), [None, Some(1)]);
 	}
 }

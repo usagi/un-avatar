@@ -76,7 +76,7 @@ namespace UNAvatar.UnityExporter
                 untoon["runtimeVariant"] = lowerShader.Contains("liltoongem")
                     ? "gem"
                     : (lowerShader.Contains("liltoonref") || lowerShader.Contains("liltoonmultirefraction") ? "refraction" : "untoon");
-                var baseColor = ReadColor(material, "_BaseColor", ReadColor(material, "_Color", Color.white));
+                var baseColor = BaseColorOf(material);
                 var useShadow = IsMaterialFeatureEnabled(material, "_UseShadow", HasProperty(material, "_ShadeColor") || HasProperty(material, "_ShadowColor"));
                 var shadeColor = useShadow
                     ? ReadColor(material, "_ShadeColor", ReadColor(material, "_ShadowColor", new Color(0.97f, 0.97f, 0.97f, 1.0f)))
@@ -199,7 +199,7 @@ namespace UNAvatar.UnityExporter
                 var mainTextureHsvg = ReadVector(material, "_MainTexHSVG", new Vector4(0.0f, 1.0f, 1.0f, 1.0f));
                 untoon["mainTexHsvgFactor"] = FloatArray(mainTextureHsvg.x, mainTextureHsvg.y, mainTextureHsvg.z, mainTextureHsvg.w);
 
-                var mainTextureProperty = HasProperty(material, "_BaseMap") ? "_BaseMap" : "_MainTex";
+                var mainTextureProperty = MainTextureProperty(material);
                 var mainTextureScale = Vector2.one;
                 var mainTextureOffset = Vector2.zero;
                 if (HasProperty(material, mainTextureProperty))

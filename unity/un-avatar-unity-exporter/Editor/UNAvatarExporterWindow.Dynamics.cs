@@ -18,6 +18,7 @@ namespace UNAvatar.UnityExporter
             }
 
             var sourceIdCounts = new Dictionary<string, int>();
+            var inactiveNodes = InactiveNodesAcrossWardrobe();
             var components = root.GetComponentsInChildren<Component>(true);
             foreach (var component in components)
             {
@@ -26,9 +27,42 @@ namespace UNAvatar.UnityExporter
                     continue;
                 }
                 var sourceId = BuildVrcPhysBoneSourceId(root.transform, component, sourceIdCounts);
-                payload.Add(BuildVrcPhysBonePayload(root.transform, component, sourceId));
+                var group = BuildVrcPhysBonePayload(root.transform, component, sourceId);
+                if (!component.gameObject.activeSelf && inactiveNodes.Contains(WardrobeSnapshotCapture.NodeIdFor(root.transform, component.transform)))
+                {
+                    group["enabled"] = false;
+                }
+                payload.Add(group);
             }
             return payload;
+        }
+
+        // A disabled PhysBone host can drive a different, visible transform.
+        // Preserve switchable hosts, even when the export starts on a different outfit.
+        private HashSet<string> InactiveNodesAcrossWardrobe()
+        {
+            var inactive = new HashSet<string>(StringComparer.Ordinal);
+            if (exportMode != UNAvatarExportMode.Wardrobe || !hasBaseSnapshot || baseSnapshot?.nodes == null)
+                return inactive;
+
+            foreach (var node in baseSnapshot.nodes)
+                if (!node.activeSelf && !string.IsNullOrEmpty(node.nodeId))
+                    inactive.Add(node.nodeId);
+
+            foreach (var set in capturedWardrobeSets)
+            {
+                if (set.capturedSnapshot?.nodes == null || set.capturedSnapshot.nodes.Count == 0)
+                {
+                    inactive.Clear();
+                    break;
+                }
+                var disabled = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var node in set.capturedSnapshot.nodes)
+                    if (!node.activeSelf && !string.IsNullOrEmpty(node.nodeId))
+                        disabled.Add(node.nodeId);
+                inactive.IntersectWith(disabled);
+            }
+            return inactive;
         }
 
         private List<object> BuildContactsPayload(GameObject root)
@@ -330,7 +364,6 @@ namespace UNAvatar.UnityExporter
             {
                 ["pull"] = ReadFloatMember(type, component, "pull", 0.0f),
                 ["spring"] = ReadFloatMember(type, component, "spring", 0.0f),
-                ["momentum"] = ReadFloatMember(type, component, "momentum", 0.0f),
                 ["stiffness"] = ReadFloatMember(type, component, "stiffness", 0.0f),
                 ["integrationType"] = ReadMember(type, component, "integrationType")?.ToString() ?? "",
                 ["gravity"] = ReadFloatMember(type, component, "gravity", 0.0f),
@@ -340,7 +373,6 @@ namespace UNAvatar.UnityExporter
                 ["radius"] = ReadFloatMember(type, component, "radius", 0.02f),
                 ["pullCurve"] = ReadAnimationCurveMember(type, component, "pullCurve"),
                 ["springCurve"] = ReadAnimationCurveMember(type, component, "springCurve"),
-                ["momentumCurve"] = ReadAnimationCurveMember(type, component, "momentumCurve"),
                 ["stiffnessCurve"] = ReadAnimationCurveMember(type, component, "stiffnessCurve"),
                 ["gravityCurve"] = ReadAnimationCurveMember(type, component, "gravityCurve"),
                 ["gravityFalloffCurve"] = ReadAnimationCurveMember(type, component, "gravityFalloffCurve"),
@@ -351,6 +383,9 @@ namespace UNAvatar.UnityExporter
                 ["maxStretch"] = ReadFloatMember(type, component, "maxStretch", 0.0f),
                 ["limitType"] = ReadMember(type, component, "limitType")?.ToString() ?? "",
                 ["limitRotation"] = Vector3Json(ReadVector3Member(type, component, "limitRotation", Vector3.zero)),
+                ["limitRotationXCurve"] = ReadAnimationCurveMember(type, component, "limitRotationXCurve"),
+                ["limitRotationYCurve"] = ReadAnimationCurveMember(type, component, "limitRotationYCurve"),
+                ["limitRotationZCurve"] = ReadAnimationCurveMember(type, component, "limitRotationZCurve"),
                 ["maxAngleX"] = ReadFloatMember(type, component, "maxAngleX", 0.0f),
                 ["maxAngleZ"] = ReadFloatMember(type, component, "maxAngleZ", 0.0f),
                 ["maxAngleXCurve"] = ReadAnimationCurveMember(type, component, "maxAngleXCurve"),
@@ -467,7 +502,7 @@ namespace UNAvatar.UnityExporter
                 ["position"] = Vector3Json(ReadVector3Member(type, collider, "position", Vector3.zero)),
                 ["rotation"] = QuaternionJson(ReadQuaternionMember(type, collider, "rotation", Quaternion.identity)),
                 ["insideBounds"] = ReadBoolMember(type, collider, "insideBounds", false),
-                ["bonesAsSphere"] = ReadBoolMember(type, collider, "bonesAsSphere", true)
+                ["bonesAsSphere"] = ReadBoolMember(type, collider, "bonesAsSpheres", true)
             };
             AddOptionalSourceParam(payload, type, collider, "globalCollision");
             return payload;

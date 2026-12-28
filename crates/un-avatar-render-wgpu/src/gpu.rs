@@ -23,9 +23,10 @@ use un_avatar_core::{
 use un_avatar_skeleton::{
 	BoneColliderConfig, BoneColliderPrimitive, BoneColliderSource, BoneColliderStats, DynamicsPhysicsConfig, DynamicsSimulator,
 	DynamicsStepProfile, DynamicsSurfaceConstraint, DynamicsTailSample, DynamicsVisualTargetContext, RuntimeBoneColliderPrimitive,
-	annotate_dynamics_response_group_visibility, build_dynamics_bone_colliders_with_sources, classify_dynamics_group_category,
-	collider_stats, distance_point_segment, dynamics_group_match_text, dynamics_mesh_cloth_assist_deforming_nodes,
-	dynamics_normalize_match_text, dynamics_normalized_token_filter_matches, local_capsule_world, local_sphere_world,
+	annotate_dynamics_response_group_visibility, apply_constraints_after_dynamics, build_dynamics_bone_colliders_with_sources,
+	classify_dynamics_group_category, collider_stats, distance_point_segment, dynamics_group_match_text,
+	dynamics_mesh_cloth_assist_deforming_nodes, dynamics_normalize_match_text, dynamics_normalized_token_filter_matches,
+	local_capsule_world, local_sphere_world,
 };
 use winit::window::Window;
 
@@ -38,7 +39,7 @@ use crate::{
 	mesh_pass::{
 		AvatarOutlineOptions, AvatarOutlinePolicy, DrawTransformUpdateTimings, MeshShaderVariantTier, SceneMeshActiveResidencyGaps,
 		SceneMeshAssetResidencyCounts, SceneMeshAssetResidencyRefresh, SceneMeshBuildProgress, SceneMeshLoadOpts,
-		SceneMeshRuntimeRequirements, SceneMeshes, TextureUploadSummary, VertexPickRequest, prewarm_scene_texture_caches,
+		SceneMeshRuntimeRequirements, SceneMeshes, TextureUploadSummary, UploadPace, VertexPickRequest, prewarm_scene_texture_caches,
 	},
 	model_loader,
 	options::{
@@ -58,7 +59,7 @@ const SHADER_CONTACT_SHADOW: &str = include_str!("../shaders/contact_shadow.wgsl
 
 pub(crate) const BASELINE_FALLBACK_SAMPLED_TEXTURES_PER_STAGE: u32 = 16;
 pub(crate) const BASELINE_FALLBACK_SAMPLERS_PER_STAGE: u32 = 16;
-pub(crate) const HIGH_CAPABILITY_LILTOON_SAMPLED_TEXTURES_PER_STAGE: u32 = 56;
+pub(crate) const HIGH_CAPABILITY_LILTOON_SAMPLED_TEXTURES_PER_STAGE: u32 = 57;
 pub(crate) const HIGH_CAPABILITY_LILTOON_SAMPLERS_PER_STAGE: u32 = 19;
 const WARDROBE_RESIDENCY_GAP_INDEX_STATUS_LIMIT: usize = 64;
 const DYNAMICS_GROUP_STATUS_LIMIT: usize = 64;
@@ -91,6 +92,126 @@ struct AnimatorMorphOverrideCache {
 	parameter_values: Vec<Option<f32>>,
 	overrides: BTreeMap<String, f32>,
 	valid: bool,
+	speaking_overrides: BTreeMap<String, f32>,
+	viseme_shapes: Vec<String>,
+}
+
+impl AnimatorMorphOverrideCache {
+	// Compile path-scoped zero curves once, leaving the live expression weights intact.
+	// Releasing the gate reveals the current pose, including changes made during speech.
+	fn rebuild_viseme_overrides(&mut self, doc: &UnaDocument) {
+		self.speaking_overrides.clear();
+		self.viseme_shapes.clear();
+		let Some(ext) = doc.unavatar.as_ref() else { return };
+		let Some(controllers) = ext.source["animator"]["controllers"].as_array() else {
+			return;
+		};
+		for controller in controllers {
+			if controller["source"] != "vrcDescriptor" || controller["vrcLayerType"] != "FX" {
+				continue;
+			}
+			for layer in controller["layers"].as_array().into_iter().flatten() {
+				let Some(state) = layer["visemeResetState"].as_str().filter(|s| !s.is_empty()) else {
+					continue;
+				};
+				let Some(pose) = layer["states"]
+					.as_array()
+					.and_then(|states| states.iter().find(|s| s["name"] == state))
+				else {
+					continue;
+				};
+				let Some(curves) = pose["motion"]["curveBindings"].as_array() else {
+					continue;
+				};
+				for curve in curves {
+					let Some(path) = curve["path"].as_str().filter(|s| !s.is_empty()) else {
+						continue;
+					};
+					let Some(name) = curve["propertyName"].as_str().and_then(|s| s.strip_prefix("blendShape.")) else {
+						continue;
+					};
+					if curve["constantValue"].as_f64() == Some(0.0) {
+						self.speaking_overrides.insert(format!("{path}\0{name}"), 0.0);
+					}
+				}
+			}
+		}
+		if self.speaking_overrides.is_empty() {
+			return;
+		}
+		for i in 1..=14 {
+			if let Some(shape) = ext.source["faceInputs"][format!("viseme{i}")]["shape"]
+				.as_str()
+				.filter(|s| !s.is_empty())
+			{
+				self.viseme_shapes.push(shape.to_owned());
+			}
+		}
+		for (key, value) in &self.overrides {
+			self.speaking_overrides.entry(key.clone()).or_insert(*value);
+		}
+	}
+
+	fn selected_overrides(
+		&self,
+		params: &BTreeMap<String, f32>,
+		weights: Option<&un_avatar_core::UnaExpressionWeights>,
+		manual: Option<&BTreeMap<String, f32>>,
+	) -> Option<&BTreeMap<String, f32>> {
+		if !self.speaking_overrides.is_empty()
+			&& params.get("Viseme").map_or_else(
+				|| {
+					self.viseme_shapes.iter().any(|name| {
+						manual
+							.and_then(|m| m.get(name))
+							.or_else(|| weights.and_then(|w| w.preset_weights.get(name)))
+							.is_some_and(|v| *v > 0.0)
+					})
+				},
+				|v| *v >= 1.0 && *v <= 14.0 && v.fract() == 0.0,
+			) {
+			return Some(&self.speaking_overrides);
+		}
+		(!self.overrides.is_empty()).then_some(&self.overrides)
+	}
+}
+#[test]
+fn viseme_reset_is_scoped_reversible_and_respects_explicit_silence() {
+	let mut doc = UnaDocument::default();
+	doc.unavatar = Some(un_avatar_core::UnaUnavatarExtension {
+		spec_version: "0.1-preview".into(),
+		source: serde_json::json!({
+		"faceInputs":{"viseme10":{"shape":"speech"}},
+		"animator":{"controllers":[{"source":"vrcDescriptor","vrcLayerType":"FX","layers":[{
+		"visemeResetState":"talk","states":[{"name":"talk","motion":{"curveBindings":[
+		{"path":"Body","propertyName":"blendShape.smile","constantValue":0}
+		]}}]}]}]}}),
+	});
+	let mut cache = AnimatorMorphOverrideCache::default();
+	cache.overrides.insert("Other".into(), 0.3);
+	cache.rebuild_viseme_overrides(&doc);
+	let mut params = BTreeMap::new();
+	let mut weights = un_avatar_core::UnaExpressionWeights::default();
+	weights.preset_weights.insert("jawOpen".into(), 1.);
+	assert_eq!(cache.selected_overrides(&params, Some(&weights), None), Some(&cache.overrides));
+	weights.preset_weights.insert("speech".into(), 0.7);
+	let gate = cache.selected_overrides(&params, Some(&weights), None).unwrap();
+	assert_eq!(gate["Body\0smile"], 0.);
+	assert_eq!(gate["Other"], 0.3);
+	assert!(!gate.contains_key("smile"));
+	for (v, on) in [(0., false), (10., true), (12., true), (0., false), (15., false)] {
+		params.insert("Viseme".into(), v);
+		assert_eq!(
+			cache
+				.selected_overrides(&params, Some(&weights), None)
+				.unwrap()
+				.contains_key("Body\0smile"),
+			on
+		);
+	}
+	doc.unavatar.as_mut().unwrap().source["animator"]["controllers"][0]["layers"][0]["visemeResetState"] = Value::Null;
+	cache.rebuild_viseme_overrides(&doc);
+	assert!(cache.speaking_overrides.is_empty());
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
@@ -890,6 +1011,107 @@ fn wardrobe_residency_gap_index_status_list(mut indices: Vec<usize>) -> Wardrobe
 	WardrobeResidencyGapIndexStatus { indices, truncated }
 }
 
+#[path = "blink_playback.rs"]
+mod blink_playback;
+#[path = "hand_signs.rs"]
+pub(crate) mod hand_signs;
+
+fn sample_60hz(samples: &[f32], elapsed: f32) -> Option<f32> {
+	let frame = elapsed * 60.0;
+	let index = frame.floor() as usize;
+	let left = *samples.get(index)?;
+	let right = samples.get(index + 1).copied().unwrap_or(left);
+	Some(left + (right - left) * frame.fract())
+}
+
+#[path = "particles.rs"]
+mod particles;
+#[path = "bursts.rs"]
+pub(crate) mod bursts;
+#[path = "motion_signs.rs"]
+pub(crate) mod motion_signs;
+#[path = "sparks.rs"]
+mod sparks;
+#[path = "distance_emitters.rs"]
+mod distance_emitters;
+#[path = "expression_transition.rs"]
+mod expression_transition;
+
+struct VisibilityPlayback {
+	trails: Vec<distance_emitters::Trail>,
+	dissolves: Vec<un_avatar_core::UnaDissolveTrack>,
+	started: Instant,
+	keys: Vec<un_avatar_core::UnaVisibilityKey>,
+	next: usize,
+}
+
+fn advance_accessories(doc: &mut UnaDocument, rest: &[UnaSceneNode], seconds: f64) -> bool {
+	use un_avatar_core::UnaAccessorySamples;
+	let Some(scene) = doc.scene.as_mut() else { return false };
+	let mut changed = false;
+	for track in &doc.runtime_state.accessory_loops {
+		if !(track.seconds > 0.0 && track.seconds.is_finite())
+			|| track.ancestors.iter().any(|&i| !scene.nodes.get(i).is_some_and(|n| n.visible))
+		{
+			continue;
+		}
+		let i = track.node_index;
+		let (Some(node), Some(base)) = (scene.nodes.get_mut(i), rest.get(i)) else {
+			continue;
+		};
+		if !node.visible {
+			continue;
+		}
+		let phase = (seconds / f64::from(track.seconds)).rem_euclid(1.0);
+		let sample = |len: usize| {
+			let t = phase * (len - 1) as f64;
+			let j = (t as usize).min(len - 2);
+			(j, (t - j as f64) as f32)
+		};
+		match &track.samples {
+			UnaAccessorySamples::Translation(v) if v.len() >= 2 => {
+				let (j, t) = sample(v.len());
+				node.transform[12..15].copy_from_slice(&Vec3::from_array(v[j]).lerp(Vec3::from_array(v[j + 1]), t).to_array());
+			}
+			UnaAccessorySamples::Rotation(v) if v.len() >= 2 => {
+				let (j, t) = sample(v.len());
+				let a = Quat::from_array(v[j]);
+				let b = Quat::from_array(v[j + 1]);
+				if !a.is_normalized() || !b.is_normalized() {
+					continue;
+				}
+				let (scale, _, _) = Mat4::from_cols_array(&base.transform).to_scale_rotation_translation();
+				let m = Mat4::from_scale_rotation_translation(scale, a.slerp(b, t), Vec3::ZERO);
+				node.transform[..12].copy_from_slice(&m.to_cols_array()[..12]);
+			}
+			_ => continue,
+		}
+		changed = true;
+	}
+	changed
+}
+
+fn advance_visibility(tracks: &mut BTreeMap<String, VisibilityPlayback>, doc: &mut UnaDocument, now: Instant) -> bool {
+	let mut changed = false;
+	tracks.retain(|_, track| {
+		let elapsed = now.saturating_duration_since(track.started).as_secs_f32();
+		while let Some(key) = track.keys.get(track.next) {
+			if key.seconds > elapsed {
+				break;
+			}
+			if let Some(node) = doc.scene.as_mut().and_then(|s| s.nodes.get_mut(key.node_index)) {
+				changed |= node.visible != key.visible;
+				node.visible = key.visible;
+			}
+			track.next += 1;
+		}
+		track.trails.iter().any(|t| elapsed < t.duration())
+			|| track.next < track.keys.len()
+			|| track.dissolves.iter().any(|d| elapsed * 60.0 < d.samples_60hz.len() as f32)
+	});
+	changed
+}
+
 #[cfg(test)]
 fn runtime_action_id_for_parameter(
 	actions: &un_avatar_core::UnaRuntimeActionSet,
@@ -1028,6 +1250,24 @@ fn runtime_actions_reference_parameter(actions: &un_avatar_core::UnaRuntimeActio
 				)
 			})
 	})
+}
+
+/// Every node hidden by an accessory choice, with everything below it.
+fn nodes_taken_off(scene: &UnaSceneSnapshot, baseline: &[un_avatar_core::UnaPropBaseline]) -> std::collections::HashSet<usize> {
+	let mut found = std::collections::HashSet::new();
+	let mut open: Vec<usize> = baseline
+		.iter()
+		.filter(|entry| entry.shape.is_none() && entry.slot.is_none() && entry.value > 0.5)
+		.map(|entry| entry.node_index)
+		.collect();
+	while let Some(node) = open.pop() {
+		if found.insert(node)
+			&& let Some(node) = scene.nodes.get(node)
+		{
+			open.extend(&node.children);
+		}
+	}
+	found
 }
 
 fn wardrobe_action_statuses(actions: &un_avatar_core::UnaRuntimeActionSet) -> Vec<RuntimeWardrobeActionStatus> {
@@ -1346,7 +1586,11 @@ fn menu_action_candidates_from_runtime(
 				action_label: action.label.clone(),
 				match_kind: match_kind.to_string(),
 				inverted,
-				available: action_menu_conditions_available(action, scene),
+				available: if action.id.starts_with("fx-toggle:") {
+					runtime_action_available(action, scene)
+				} else {
+					action_menu_conditions_available(action, scene)
+				},
 				effect_count: action.effects.len(),
 				effect_kinds: runtime_action_effect_kind_counts(action.effects.iter()),
 				wardrobe_set_ids,
@@ -2247,34 +2491,49 @@ fn modular_avatar_external_menu_component_summaries(component: &Value, component
 		return Vec::new();
 	};
 	let asset_path = modular_avatar_ref_path(Some(menu_asset)).unwrap_or_else(|| format!("external-menu:{component_index}"));
+	let mut out = Vec::new();
+	collect_external_menu_controls(
+		menu_asset,
+		component_index,
+		&format!("external:{component_index}"),
+		&asset_path,
+		&mut out,
+	);
+	out
+}
+
+fn collect_external_menu_controls(
+	menu_asset: &Value,
+	component_index: usize,
+	parent_key: &str,
+	asset_path: &str,
+	out: &mut Vec<RuntimeMenuComponentSummary>,
+) {
 	let Some(controls) = menu_asset.get("controls").and_then(|value| value.as_array()) else {
-		return Vec::new();
+		return;
 	};
-	controls
-		.iter()
-		.enumerate()
-		.map(|(control_index, control)| {
-			let label = modular_avatar_component_string(control, &["name", "Name", "displayName", "display_name"]);
-			RuntimeMenuComponentSummary {
-				component_index,
-				menu_key: format!("external:{component_index}:{control_index}"),
-				hierarchy_path: Some(format!(
-					"{}/{}",
-					asset_path.trim_matches('/'),
-					label.clone().unwrap_or_else(|| format!("control:{control_index}"))
-				)),
-				sibling_index: Some(control_index),
-				label,
-				control_type: modular_avatar_component_string(control, &["type", "Type", "controlType", "control_type"]),
-				parameter_name: modular_avatar_external_menu_control_parameter(control),
-				value: control
-					.get("value")
-					.or_else(|| control.get("Value"))
-					.and_then(json_number_f64)
-					.map(|value| value as f32),
-			}
-		})
-		.collect()
+	for (control_index, control) in controls.iter().enumerate() {
+		let label = modular_avatar_component_string(control, &["name", "Name", "displayName", "display_name"]);
+		let key = format!("{parent_key}:{control_index}");
+		let path = format!("{}/{}", asset_path.trim_matches('/'), label.as_deref().unwrap_or(&key));
+		out.push(RuntimeMenuComponentSummary {
+			component_index,
+			menu_key: key.clone(),
+			hierarchy_path: Some(path.clone()),
+			sibling_index: Some(control_index),
+			label,
+			control_type: modular_avatar_component_string(control, &["type", "Type", "controlType", "control_type"]),
+			parameter_name: modular_avatar_external_menu_control_parameter(control),
+			value: control
+				.get("value")
+				.or_else(|| control.get("Value"))
+				.and_then(json_number_f64)
+				.map(|value| value as f32),
+		});
+		if let Some(submenu) = control.get("subMenu") {
+			collect_external_menu_controls(submenu, component_index, &key, &path, out);
+		}
+	}
 }
 
 fn modular_avatar_external_menu_control_parameter(control: &Value) -> Option<String> {
@@ -2562,7 +2821,7 @@ fn scene_node_constraint_counts(scene: &UnaSceneSnapshot) -> SceneNodeConstraint
 		..Default::default()
 	};
 	for constraint in &scene.node_constraints {
-		if matches!(constraint.kind, UnaNodeConstraintKind::Parent { .. }) {
+		if constraint.kind.is_parent() {
 			counts.parent += 1;
 			let source_count = if constraint.sources.is_empty() {
 				1
@@ -3784,6 +4043,7 @@ fn count_hand_finger_target_matches(
 			un_motion_frame::Finger::Middle => "middle",
 			un_motion_frame::Finger::Ring => "ring",
 			un_motion_frame::Finger::Little => "little",
+			un_motion_frame::Finger::Unknown => continue,
 		};
 		for (index, _) in finger.joints.iter().enumerate() {
 			let segment = match index {
@@ -4079,6 +4339,7 @@ pub(crate) struct PreparedDocumentScene {
 	document: Arc<RwLock<UnaDocument>>,
 	rest_nodes: Option<Arc<Vec<UnaSceneNode>>>,
 	scene_meshes: Option<SceneMeshes>,
+	scene_world_bounds: Option<(Vec3, Vec3)>,
 	texture_summary: Option<TextureUploadSummary>,
 	dynamics_sim: Option<DynamicsSimulator>,
 	bone_colliders: Vec<BoneColliderPrimitive>,
@@ -5440,12 +5701,10 @@ fn build_runtime_physics_for_document(
 			.into_iter()
 			.map(|summary| {
 				format!(
-					"{}:groups={} joints={} xpbd={} compliance={:.5} rest={:.3} shape={:.3} bounce={:.3} drag={:.3} follow={:.3} orient={:.3}",
+					"{}:groups={} joints={} rest={:.3} shape={:.3} bounce={:.3} drag={:.3} follow={:.3} orient={:.3}",
 					summary.category,
 					summary.group_count,
 					summary.joint_count,
-					summary.xpbd_group_count,
-					summary.average_xpbd_compliance,
 					summary.average_rest_response,
 					summary.average_shape_preservation,
 					summary.average_bounce_response,
@@ -5464,6 +5723,14 @@ fn build_runtime_physics_for_document(
 		debug_bone_colliders,
 		stats,
 	}
+}
+
+const BREEZE_SECONDS: f32 = 1.5;
+
+/// Two gusts, first one way and then the other. The swing after them shows how the parts settle.
+fn breeze_at(elapsed: f32) -> [f32; 3] {
+	let turn = std::f32::consts::TAU * elapsed / BREEZE_SECONDS;
+	[16.0 * turn.sin(), 0.0, 5.0 * (turn * 0.5).sin()]
 }
 
 fn reset_runtime_dynamics_nodes_to_rest(
@@ -5545,6 +5812,8 @@ pub(crate) struct GpuSceneBuildContext {
 	aa: AaMode,
 	shader_variant_tier: MeshShaderVariantTier,
 	pipeline_cache: PersistentPipelineCache,
+	/// 別の体を映したまま作るか。
+	behind_live: bool,
 }
 
 /// `Mat4::perspective_rh` 用の縦方向 FOV（ラジアン）を、対角画角と幅÷高さから求める。
@@ -6036,6 +6305,7 @@ pub(crate) fn warmup_gpu_scene_startup(opts: &AvatarWindowOptions, purpose: GpuS
 		aa: opts.aa,
 		shader_variant_tier: mesh_shader_plan.tier,
 		pipeline_cache,
+		behind_live: false,
 	};
 	let prepared = context.prepare_document_scene(document, &options, |progress| {
 		eprintln!(
@@ -6246,14 +6516,28 @@ fn primary_motion_source_from_u8(value: u8) -> crate::options::PrimaryMotionSour
 	}
 }
 
+#[path = "lean.rs"]
+mod lean;
 #[path = "motion_playback.rs"]
 mod motion_playback;
+#[path = "gaze.rs"]
+mod gaze;
+#[path = "idle.rs"]
+mod idle;
+#[path = "clips.rs"]
+pub(crate) mod clips;
+#[path = "senders.rs"]
+mod senders;
+#[path = "motion_sources.rs"]
+pub(crate) mod motion_sources;
 
 struct MotionControlBuffer {
 	started_at: Instant,
 	state: Mutex<MotionControlBufferState>,
 	trace: Option<Arc<Mutex<MotionTraceBuffer>>>,
 	trace_written: AtomicBool,
+	/// 実際に届いた体の動きの数。口や表情だけの便は数えない。送り手が止まると増えなくなる。
+	arrived: AtomicU64,
 }
 
 impl Default for MotionControlBuffer {
@@ -6263,16 +6547,23 @@ impl Default for MotionControlBuffer {
 			state: Mutex::new(MotionControlBufferState::default()),
 			trace: MotionTraceBuffer::from_env().map(|trace| Arc::new(Mutex::new(trace))),
 			trace_written: AtomicBool::new(false),
+			arrived: AtomicU64::new(0),
 		}
 	}
 }
 
 impl MotionControlBuffer {
 	fn push_frame(&self, frame: un_motion_frame::UNMotionFrame) {
-		self.push_frame_with_queue_time(frame, None);
+		self.push_frame_with_queue_time(frame, None, None);
 	}
 
-	fn push_frame_with_queue_time(&self, frame: un_motion_frame::UNMotionFrame, decoded_at: Option<Instant>) {
+	fn push_frame_with_queue_time(&self, mut frame: un_motion_frame::UNMotionFrame, decoded_at: Option<Instant>, dedicated_key: Option<&str>) {
+		if !un_avatar_zenoh::accepts_subject(&frame, dedicated_key) {
+			return;
+		}
+		if frame.moves_body() {
+			self.arrived.fetch_add(1, Ordering::Relaxed);
+		}
 		let entered_at = Instant::now();
 		let queue_wait_ms = decoded_at.map(|at| entered_at.saturating_duration_since(at).as_secs_f32() * 1000.0);
 		let receive_time_ns = self.started_at.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
@@ -6283,10 +6574,40 @@ impl MotionControlBuffer {
 					trace.push_raw(&frame, receive_time_ns, queue_wait_ms, lock_wait_ms);
 				}
 			}
+			state.signs.observe(&frame, receive_time_ns);
+			state.senders.choose(&mut frame, receive_time_ns);
+			state.sources.note(&frame, receive_time_ns);
+			state.heard.hear(&frame, receive_time_ns);
 			state.push_history_sample(&frame, receive_time_ns);
 			let write_idx = state.write_idx;
 			state.buffers[write_idx].push_frame(frame);
 		}
+	}
+
+	/// どの部位の動きがいつ届いたかと、いまの時刻。
+	fn heard(&self) -> (idle::Heard, u64) {
+		let now = self.started_at.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+		(self.state.lock().map(|state| state.heard.clone()).unwrap_or_default(), now)
+	}
+
+	fn sources(&self) -> Vec<motion_sources::Source> {
+		let now = self.started_at.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+		self.state.lock().map(|state| state.sources.list(now)).unwrap_or_default()
+	}
+
+	/// 届いた動きの控えを捨て、部位ごとの送り手を選び直す。
+	fn forget(&self) {
+		if let Ok(mut state) = self.state.lock() {
+			state.buffers.iter_mut().for_each(MotionFrameAccumulator::clear);
+			state.playback = Default::default();
+			state.senders = Default::default();
+			state.sources = Default::default();
+		}
+	}
+
+	fn signs<T: Default>(&self, ask: impl FnOnce(&mut motion_signs::MotionSigns, u64) -> T) -> T {
+		let now = self.started_at.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+		self.state.lock().map(|mut state| ask(&mut state.signs, now)).unwrap_or_default()
 	}
 
 	fn take_pending_frames_into(&self, out: &mut Vec<un_motion_frame::UNMotionFrame>) {
@@ -6306,6 +6627,20 @@ impl MotionControlBuffer {
 		state.buffers[read_idx].take_frames_into(out);
 		out.retain_mut(motion_playback::retain_immediate);
 		state.playback.sample(now, out);
+		if let Some(input)=state.local.as_mut(){
+			let begin=out.len();
+			match input.drain(out){
+				Ok(count)=>{
+					self.arrived.fetch_add(count as u64,Ordering::Relaxed);
+					for f in &out[begin..]{
+						state.heard.hear(f,now);
+						state.sources.note(f,now);
+						state.signs.observe(f,now);
+					}
+				}
+				Err(e)=>{state.local=None;eprintln!("UNLink receiver closed: {e}")}
+			}
+		}
 		if let Some(trace) = &self.trace {
 			let apply_time_ns = self.started_at.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
 			if let Ok(mut trace) = trace.try_lock() {
@@ -6501,9 +6836,14 @@ fn motion_coordinate_space_label(space: un_motion_frame::CoordinateSpace) -> &'s
 
 #[derive(Default)]
 struct MotionControlBufferState {
+	local: Option<una_link::input::Input>,
 	write_idx: usize,
 	buffers: [MotionFrameAccumulator; 2],
 	playback: motion_playback::Playback,
+	senders: senders::Senders,
+	sources: motion_sources::Sources,
+	signs: motion_signs::MotionSigns,
+	heard: idle::Heard,
 }
 
 impl MotionControlBufferState {
@@ -6519,6 +6859,7 @@ struct MotionFrameBucketKey {
 	length_unit: un_motion_frame::LengthUnit,
 	stream_id: Option<String>,
 	producer: Option<String>,
+	sender_id: Option<String>,
 }
 
 impl MotionFrameBucketKey {
@@ -6529,6 +6870,7 @@ impl MotionFrameBucketKey {
 			length_unit: frame.header.length_unit,
 			stream_id: frame.header.stream_id.clone(),
 			producer: frame.metadata.producer.clone(),
+			sender_id: frame.sender_id.clone(),
 		}
 	}
 }
@@ -6638,6 +6980,10 @@ impl MotionFrameAccumulator {
 		if let Some(index) = self.buckets.iter().position(|bucket| bucket.matches(frame)) {
 			return &mut self.buckets[index];
 		}
+		// A sender that restarts has a new id. Forget the old ones.
+		if self.buckets.len() >= 8 {
+			self.buckets.retain(|b| b.pending);
+		}
 		self.buckets.push(MotionFrameBucket::from_frame_space(frame));
 		self.buckets.last_mut().expect("bucket just pushed")
 	}
@@ -6646,6 +6992,9 @@ impl MotionFrameAccumulator {
 struct MotionFrameBucket {
 	header: un_motion_frame::MotionHeader,
 	producer: Option<String>,
+	sender_id: Option<String>,
+	parts: un_motion_frame::Parts,
+	pending: bool,
 	sources: Vec<un_motion_frame::MotionSourceInfo>,
 	metadata: un_motion_frame::MotionMetadata,
 	body_tracking_state: un_motion_frame::TrackingState,
@@ -6681,6 +7030,9 @@ impl MotionFrameBucket {
 		Self {
 			header: un_motion_frame::MotionHeader::new(0),
 			producer: frame.metadata.producer.clone(),
+			sender_id: frame.sender_id.clone(),
+			parts: Default::default(),
+			pending: false,
 			sources: Vec::with_capacity(frame.sources.len()),
 			metadata: un_motion_frame::MotionMetadata::default(),
 			body_tracking_state: un_motion_frame::TrackingState::Unknown,
@@ -6710,9 +7062,12 @@ impl MotionFrameBucket {
 			&& self.header.length_unit == frame.header.length_unit
 			&& self.header.stream_id == frame.header.stream_id
 			&& self.producer == frame.metadata.producer
+			&& self.sender_id == frame.sender_id
 	}
 
 	fn merge_frame(&mut self, frame: un_motion_frame::UNMotionFrame) {
+		self.pending = true;
+		self.parts = frame.parts;
 		self.header = frame.header;
 		self.metadata = frame.metadata;
 		self.producer = self.metadata.producer.clone();
@@ -6768,6 +7123,7 @@ impl MotionFrameBucket {
 	}
 
 	fn clear_samples(&mut self) {
+		self.pending = false;
 		self.sources.clear();
 		self.metadata = un_motion_frame::MotionMetadata::default();
 		self.body_tracking_state = un_motion_frame::TrackingState::Unknown;
@@ -6793,7 +7149,10 @@ impl MotionFrameBucket {
 	fn take_frame(&mut self, sequence: u64) -> Option<un_motion_frame::UNMotionFrame> {
 		let mut frame = un_motion_frame::UNMotionFrame::new(sequence);
 		self.header.sequence = sequence;
+		self.pending = false;
 		frame.header = self.header.clone();
+		frame.sender_id = self.sender_id.clone();
+		frame.parts = self.parts;
 		frame.sources.extend(self.sources.drain(..));
 		frame.metadata = std::mem::take(&mut self.metadata);
 		if self.body_root.is_some() || !self.body_bones.is_empty() || self.body_tracking_state == un_motion_frame::TrackingState::Lost {
@@ -7319,6 +7678,35 @@ mod motion_buffer_tests {
 	}
 
 	#[test]
+	fn only_real_arrivals_are_counted_even_while_playback_goes_on() {
+		let buffer = MotionControlBuffer::default();
+		buffer.push_frame(body_head_translation_frame(1, 0.0));
+		buffer.push_frame(body_head_translation_frame(2, 0.0));
+		// 表情だけの便は、体の動きとして数えない。
+		buffer.push_frame(expression_frame(3, "Joy", 0.5));
+		let mut out = Vec::new();
+		for step in 0..100 {
+			buffer.take_pending_frames_at(&mut out, step * 16_000_000);
+		}
+		assert_eq!(buffer.arrived.load(Ordering::Relaxed), 2);
+	}
+
+	#[test]
+	fn only_the_owner_moves_the_avatar() {
+		use un_motion_frame::SubjectKind::*;
+		let buffer = MotionControlBuffer::default();
+		let mut out = Vec::new();
+		for kind in [Companion, Other, Unknown] {
+			let mut frame = body_head_translation_frame(1, 1.0);
+			frame.subject.kind = kind;
+			buffer.push_frame(frame);
+		}
+		buffer.take_pending_frames_at(&mut out, 100_000_000);
+		assert!(out.is_empty());
+		assert_eq!(buffer.arrived.load(Ordering::Relaxed), 0);
+	}
+
+	#[test]
 	fn motion_buffer_switches_write_side_after_read() {
 		let buffer = MotionControlBuffer::default();
 		let mut frames = Vec::new();
@@ -7713,6 +8101,9 @@ pub(crate) struct GpuState {
 	bind_group_layout: wgpu::BindGroupLayout,
 	bind_group: wgpu::BindGroup,
 	pipeline: wgpu::RenderPipeline,
+	particle_batch: Option<distance_emitters::Batch>,
+	particles: Vec<[f32; 11]>,
+	sparks: sparks::Sparks,
 	axes_pipeline: Option<wgpu::RenderPipeline>,
 	bone_collider_pipeline: Option<wgpu::RenderPipeline>,
 	bone_collider_vertex_buffer: Option<wgpu::Buffer>,
@@ -7724,14 +8115,21 @@ pub(crate) struct GpuState {
 	startup_progress_overlay_bind_group: wgpu::BindGroup,
 	wardrobe_transition_scene: WardrobeTransitionScene,
 	contact_shadow_resources: Option<ContactShadowResources>,
-	contact_shadow_pipeline: Option<wgpu::RenderPipeline>,
+	/// 描く先の1画素の標本の数と、それに合うパイプライン。
+	contact_shadow_pipeline: Option<(u32, wgpu::RenderPipeline)>,
 	document: Option<Arc<RwLock<UnaDocument>>>,
+	/// ファイルごと着替える人の、着ている衣装と、選べる衣装。
+	outfit_models: Option<(String, Vec<RuntimeWardrobeActionStatus>)>,
 	document_revision: Arc<AtomicU64>,
 	applied_document_revision: u64,
+	accessory_start: Option<Instant>,
 	scene_pose_dirty: bool,
 	last_runtime_parameter_action_values: BTreeMap<String, f32>,
+	visibility_playback: BTreeMap<String, VisibilityPlayback>,
 	/// VMC 受信スレッドが起動済みか。受信データは描画直前に pending buffer から適用する。
 	vmc_live: bool,
+	/// ドライバーの再起動などで、GPU との接続が切れた。
+	lost: Arc<AtomicBool>,
 	scene_meshes: Option<SceneMeshes>,
 	shader_variant_tier: MeshShaderVariantTier,
 	avatar_outline: AvatarOutlineOptions,
@@ -7768,11 +8166,16 @@ pub(crate) struct GpuState {
 	audio_link_options: AudioLinkOptions,
 	audio_link_runtime: Option<crate::audio_link::AudioLinkInputRuntime>,
 	dynamics_sim: Option<DynamicsSimulator>,
+	/// Seconds since the test breeze began.
+	breeze: Option<f32>,
+	/// The avatar and its menu while a dial is being turned.
+	dial_hand: Option<(std::sync::Weak<std::sync::RwLock<UnaDocument>>, un_avatar_io_gltf::DialHand)>,
 	dynamics_profile_enabled: bool,
 	last_dynamics_profile: DynamicsStepProfile,
 	runtime_dynamics_enabled: bool,
 	runtime_bone_collider_config: BoneColliderConfig,
 	runtime_dynamics_physics: DynamicsPhysicsConfig,
+	status_visibility: Option<Vec<bool>>,
 	bone_colliders: Vec<BoneColliderPrimitive>,
 	aa: AaMode,
 	post_process: Option<PostProcess>,
@@ -7791,11 +8194,20 @@ pub(crate) struct GpuState {
 	animation_time_secs: f32,
 	disable_expression_morphs: bool,
 	camera: OrbitCamera,
+	default_camera: OrbitCamera,
+	/// 読み込んだ時の、アバター全体の範囲。
+	scene_world_bounds: Option<(Vec3, Vec3)>,
+	preview: Option<PreviewTarget>,
+	camera_overridden: bool,
 	world_scratch: Vec<Mat4>,
 	gpu_timestamps: Option<GpuTimestamps>,
 	expression_overrides: std::collections::BTreeMap<String, f32>,
+	fx_expression_owners: BTreeMap<String, String>,
+	fx_blends: BTreeMap<(usize, usize), expression_transition::Track>,
 	expression_overrides_revision: u64,
 	applied_expression_overrides_revision: u64,
+	blink_playback: Option<blink_playback::Playback>,
+	hand_signs: hand_signs::HandSigns,
 	animator_morph_override_cache: AnimatorMorphOverrideCache,
 	expression_presets: Box<[String]>,
 	motion_apply_opts: un_avatar_skeleton::ApplyUnMotionFrameOpts,
@@ -7807,9 +8219,18 @@ pub(crate) struct GpuState {
 	motion_runtime_parameter_names: Box<[String]>,
 	runtime_scene_node_paths_by_index: Box<[Option<String>]>,
 	runtime_center_peak_angle_parameters: Box<[String]>,
+	speech: Option<speech::Speech>,
+	gaze: gaze::Gaze,
+	microphone: crate::microphone::Microphone,
+	arm_pose: arm_pose::Controller,
+	pub(crate) devices: input_devices::Devices,
+	devices_pass: devices_draw::Pass,
+	/// 動きが届かない間の姿。
+	idle: idle::Idle,
+	clips: clips::Clips,
 	motion_retarget_runtime: Option<MotionRetargetRuntime>,
 	rest_nodes: Option<Arc<Vec<UnaSceneNode>>>,
-	/// 旧 IPC / status 互換の primary source 値。現在の姿勢適用は key 単位の後着優先。
+	/// 旧 IPC / status 互換の primary source 値。現在は部位ごとに先の送り手を使う。
 	primary_motion_source: Arc<AtomicU8>,
 	/// UNMotion/Zenoh 受信が live で動いているか (subscriber スレッド起動済み)。
 	unmotion_zenoh_live: bool,
@@ -7821,6 +8242,7 @@ pub(crate) struct GpuState {
 	runtime_requirements: SceneMeshRuntimeRequirements,
 	/// 描画直前に motion buffer から取り出して document に適用したフレーム数。
 	motion_applied_frames: Arc<AtomicU64>,
+	arm_pose_enabled: Arc<AtomicBool>,
 	motion_receiver_generation: Arc<AtomicU64>,
 	/// XYZ デバッグ軸描画の表示フラグ。manifest `[debug] show_axes` / CLI `--show-axes` / IPC で切替可能。
 	show_axes: bool,
@@ -7936,6 +8358,8 @@ fn wardrobe_transition_estimated_work_bytes(
 
 impl Drop for GpuState {
 	fn drop(&mut self) {
+		// 受け取り口の仕事に、終わりを伝える。
+		self.motion_receiver_generation.fetch_add(1, Ordering::AcqRel);
 		self.motion_buffer.write_trace();
 	}
 }
@@ -8037,6 +8461,16 @@ impl GpuState {
 		device.on_uncaptured_error(Arc::new(|error| {
 			eprintln!("un-avatar-renderer: uncaptured wgpu error: {error}");
 		}));
+		let lost = Arc::new(AtomicBool::new(false));
+		device.set_device_lost_callback({
+			let lost = Arc::clone(&lost);
+			move |reason, message| {
+				if reason != wgpu::DeviceLostReason::Destroyed {
+					eprintln!("un-avatar-renderer: device lost: {message}");
+					lost.store(true, Ordering::Release);
+				}
+			}
+		});
 		let pipeline_cache = PersistentPipelineCache::load(&device, &adapter.get_info());
 
 		let caps = surface.get_capabilities(&adapter);
@@ -8196,6 +8630,9 @@ impl GpuState {
 			bind_group_layout,
 			bind_group,
 			pipeline,
+			particle_batch: None,
+			particles: Vec::new(),
+			sparks: Default::default(),
 			axes_pipeline: None,
 			bone_collider_pipeline,
 			bone_collider_vertex_buffer: None,
@@ -8211,9 +8648,13 @@ impl GpuState {
 			document: None,
 			document_revision,
 			applied_document_revision: 0,
+			accessory_start: None,
+			outfit_models: None,
 			scene_pose_dirty: false,
 			last_runtime_parameter_action_values: BTreeMap::new(),
+			visibility_playback: BTreeMap::new(),
 			vmc_live,
+			lost,
 			scene_meshes,
 			shader_variant_tier,
 			avatar_outline,
@@ -8250,11 +8691,14 @@ impl GpuState {
 			audio_link_options: AudioLinkOptions::default(),
 			audio_link_runtime: None,
 			dynamics_sim,
+			breeze: None,
+			dial_hand: None,
 			dynamics_profile_enabled,
 			last_dynamics_profile: DynamicsStepProfile::default(),
 			runtime_dynamics_enabled: true,
 			runtime_bone_collider_config: BoneColliderConfig::default(),
 			runtime_dynamics_physics: DynamicsPhysicsConfig::default(),
+			status_visibility: None,
 			bone_colliders: Vec::new(),
 			bone_collider_count,
 			bone_collider_source,
@@ -8275,11 +8719,19 @@ impl GpuState {
 			animation_time_secs: 0.0,
 			disable_expression_morphs,
 			camera: OrbitCamera::default(),
+			default_camera: OrbitCamera::default(),
+			scene_world_bounds: None,
+			preview: None,
+			camera_overridden: false,
 			world_scratch: Vec::new(),
 			gpu_timestamps: None,
 			expression_overrides: std::collections::BTreeMap::new(),
+			fx_expression_owners: BTreeMap::new(),
+			fx_blends: BTreeMap::new(),
 			expression_overrides_revision: 0,
 			applied_expression_overrides_revision: 0,
+			blink_playback: None,
+			hand_signs: Default::default(),
 			animator_morph_override_cache: AnimatorMorphOverrideCache::default(),
 			expression_presets: Box::default(),
 			motion_apply_opts,
@@ -8291,6 +8743,14 @@ impl GpuState {
 			motion_runtime_parameter_names: Box::default(),
 			runtime_scene_node_paths_by_index: Box::default(),
 			runtime_center_peak_angle_parameters: Box::default(),
+			speech: None,
+			gaze: Default::default(),
+			microphone: Default::default(),
+			arm_pose: Default::default(),
+			devices: Default::default(),
+			devices_pass: Default::default(),
+			clips: Default::default(),
+			idle: idle::Idle::new(SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.subsec_nanos())),
 			motion_retarget_runtime: None,
 			rest_nodes: None,
 			primary_motion_source,
@@ -8299,6 +8759,7 @@ impl GpuState {
 			audio_link_texture_needed: false,
 			runtime_requirements: SceneMeshRuntimeRequirements::default(),
 			motion_applied_frames,
+			arm_pose_enabled: Arc::new(AtomicBool::new(false)),
 			motion_receiver_generation: Arc::new(AtomicU64::new(0)),
 			// XYZ 軸はデフォルト Off（manifest や CLI、UI からの明示指示で表示）。
 			show_axes: false,
@@ -8320,10 +8781,20 @@ impl GpuState {
 		// but should not silently switch the user into tearing-prone no-vsync presentation.
 	}
 
+	/// いまのアバターでの、その表情の名前。衣装ごとに VRM の版が違っても、同じ表情を選べる。
+	pub(crate) fn own_face_name(&self, name: String) -> String {
+		let own = |name: &str| self.expression_presets.iter().find(|preset| preset.eq_ignore_ascii_case(name));
+		if self.hand_signs.faces().any(|made| made == name) || own(&name).is_some() {
+			return name;
+		}
+		un_avatar_skeleton::vrm_expression_twin(&name).and_then(own).cloned().unwrap_or(name)
+	}
+
 	pub fn set_expression_override(&mut self, name: &str, weight: f32) {
 		if !weight.is_finite() {
 			return;
 		}
+		self.fx_expression_owners.remove(name);
 		let w = weight.clamp(0.0, 1.0);
 		if self
 			.expression_overrides
@@ -8336,12 +8807,79 @@ impl GpuState {
 		self.expression_overrides_revision = self.expression_overrides_revision.wrapping_add(1);
 	}
 
+	fn advance_fx_blends(&mut self, now: Instant) {
+		for track in self.fx_blends.values_mut() {
+			track.sample(now, |name, weight, target| {
+				if self.fx_expression_owners.get(name).is_none_or(|owner| owner != target) {
+					return;
+				}
+				let Some(entry) = self.expression_overrides.get_mut(name) else {
+					return;
+				};
+				if *entry != weight {
+					*entry = weight;
+					self.expression_overrides_revision = self.expression_overrides_revision.wrapping_add(1);
+				}
+			});
+		}
+	}
+
 	pub fn clear_expression_overrides(&mut self) {
+		self.fx_blends.clear();
 		if self.expression_overrides.is_empty() {
 			return;
 		}
+		self.fx_expression_owners.clear();
 		self.expression_overrides.clear();
 		self.expression_overrides_revision = self.expression_overrides_revision.wrapping_add(1);
+	}
+
+	pub(crate) fn set_idle(&mut self, enabled: bool) {
+		self.idle.set_enabled(enabled);
+		self.scene_pose_dirty = true;
+	}
+
+	pub(crate) fn set_motion_clips(&mut self, files: Vec<clips::ClipFile>) {
+		self.clips.set_files(files);
+	}
+
+	/// ポーズや短い動きを始める。いまの物をもう一度選ぶか、`None` なら止める。
+	pub(crate) fn play_motion(&mut self, id: Option<&str>) -> Result<(), String> {
+		self.clips.play(id)
+	}
+
+	pub(crate) fn playing_motion(&self) -> Option<&str> {
+		self.clips.playing()
+	}
+
+	pub(crate) fn failed_motions(&self) -> Vec<String> {
+		self.clips.failed()
+	}
+
+	pub(crate) fn set_hand_signs(&mut self, enabled: bool) {
+		self.hand_signs.set_enabled(enabled);
+		self.scene_pose_dirty = true;
+	}
+
+	/// 作者が手の合図のために仕上げた顔。
+	pub(crate) fn made_faces(&self) -> impl Iterator<Item = &str> {
+		self.hand_signs.faces()
+	}
+
+	/// 作者の顔を選ぶ。このアバターが持っていなければ `false`。
+	pub(crate) fn choose_made_face(&mut self, name: Option<&str>) -> bool {
+		// 着替えた直後は、まだ前の体の顔を覚えている。
+		if let Some(owner) = &self.document
+			&& let Ok(doc) = owner.read()
+		{
+			self.hand_signs.load(&doc, owner, Instant::now());
+		}
+		self.scene_pose_dirty = true;
+		self.hand_signs.choose(name)
+	}
+
+	pub(crate) fn hand_signs(&self) -> hand_signs::Status {
+		self.hand_signs.status()
 	}
 
 	/// VRM 1.0 LookAt 簡易クランプ角度を更新する。`None` でクランプ無効化。
@@ -8358,6 +8896,18 @@ impl GpuState {
 	/// Waidayo 等の calibration の都合で意図せず非ゼロな translation が送られる場合に、アバターが
 	/// 前後にズレないようにするためのスイッチ。
 	pub fn set_apply_vmc_root_translation(&mut self, enabled: bool) {
+		// 切った後は位置が届いても使わないので、ここで元の位置へ戻す。
+		if !enabled
+			&& self.motion_apply_opts.apply_root_translation
+			&& let (Some(runtime), Some(document)) = (&self.motion_retarget_runtime, &self.document)
+			&& let Some(node) = runtime.context.root_node()
+			&& let Some(rest) = runtime.rest_nodes.get(node)
+			&& let Ok(mut document) = document.write()
+			&& let Some(root) = document.scene.as_mut().and_then(|scene| scene.nodes.get_mut(node))
+		{
+			root.transform[12..15].copy_from_slice(&rest.transform[12..15]);
+			self.scene_pose_dirty = true;
+		}
 		self.motion_apply_opts.apply_root_translation = enabled;
 	}
 
@@ -8366,7 +8916,7 @@ impl GpuState {
 		self.motion_apply_opts.apply_root_translation
 	}
 
-	/// 旧 IPC 互換の primary source 更新。現在の姿勢適用は key 単位の後着優先。
+	/// 旧 IPC 互換の primary source 更新。現在は部位ごとに先の送り手を使う。
 	pub fn set_primary_motion_source(&self, source: crate::options::PrimaryMotionSource) {
 		self.primary_motion_source
 			.store(primary_motion_source_to_u8(source), Ordering::Relaxed);
@@ -8384,6 +8934,75 @@ impl GpuState {
 
 	pub fn unmotion_zenoh_received_frames(&self) -> u64 {
 		self.unmotion_zenoh_received_frames.load(Ordering::Relaxed)
+	}
+
+	/// 届いた動きの数。再生側は、途切れた後も最後の動きを作り続けるので、
+	/// 送り手が生きているかは `motion_applied_frames` では分からない。
+	pub fn motion_arrived_frames(&self) -> u64 {
+		self.motion_buffer.arrived.load(Ordering::Relaxed)
+	}
+
+	/// 部位ごとの、いまの動きの届き先。
+	pub(crate) fn motion_sources(&self) -> Vec<motion_sources::Source> {
+		self.motion_buffer.sources()
+	}
+
+	/// 骨と表情を最初の姿へ戻す。動きが届いていれば、すぐにまた付いて行く。
+	pub(crate) fn reset_pose(&mut self) -> Result<(), String> {
+		self.motion_buffer.forget();
+		self.pending_motion_frames.clear();
+		let doc_arc = self.document.clone().ok_or("document is not attached")?;
+		let mut guard = doc_arc.write().map_err(|_| "document: RwLock poisoned".to_string())?;
+		let doc = &mut *guard;
+		// 重ねていた姿を外してから戻す。先に戻すと、後で古い姿が書き戻される。
+		self.clips.restore(doc);
+		self.idle.restore(doc);
+		self.clips.play(None)?;
+		if let (Some(rest), Some(profile), Some(scene)) = (&self.rest_nodes, &doc.humanoid_profile, &mut doc.scene) {
+			let root = self.motion_retarget_runtime.as_ref().and_then(|runtime| runtime.context.root_node());
+			for node in profile.bone_node_indices.values().copied().chain(root) {
+				if let (Some(node), Some(rest)) = (scene.nodes.get_mut(node), rest.get(node)) {
+					node.transform = rest.transform;
+				}
+			}
+		}
+		if let Some(weights) = &mut doc.expression_weights {
+			weights.preset_weights.values_mut().for_each(|weight| *weight = 0.);
+		}
+		self.gaze = gaze::Gaze::new(doc);
+		self.scene_pose_dirty = true;
+		Ok(())
+	}
+
+	/// 前に聞いた後で成り立った、両手や腕の合図。
+	pub(crate) fn take_motion_signs(&self) -> Vec<&'static str> {
+		self.motion_buffer.signs(|signs, _| signs.take())
+	}
+
+	pub(crate) fn held_motion_signs(&self) -> Vec<&'static str> {
+		self.motion_buffer.signs(|signs, now| signs.held(now).collect())
+	}
+
+	pub(crate) fn motion_signs_arriving(&self) -> bool {
+		self.motion_buffer.signs(|signs, now| signs.arriving(now))
+	}
+
+	/// 両手の合図が何かを受け持っている間は、片手の合図を休ませる。
+	pub(crate) fn rest_hand_signs(&mut self, on: bool) {
+		self.scene_pose_dirty |= self.hand_signs.rest(on);
+	}
+
+	/// いまのアバターのまわりへ、粒を1度だけ飛ばす。
+	pub(crate) fn burst(&mut self, kind: bursts::Burst) {
+		let spot = self.document.as_ref().and_then(|doc| {
+			let doc = doc.read().ok()?;
+			let profile = doc.humanoid_profile.as_ref()?;
+			let at = |keys: &[&str]| Some(self.world_scratch.get(humanoid_node_index(profile, keys)?)?.transform_point3(Vec3::ZERO));
+			let (head, hips) = (at(&["head", "neck", "upperchest", "chest"])?, at(&["hips", "spine"])?);
+			Some((head, head.distance(hips))).filter(|(head, unit)| head.is_finite() && (1e-3..1e3).contains(unit))
+		});
+		let (head, unit) = spot.unwrap_or((self.camera.target, self.camera.radius * 0.2));
+		self.sparks.burst(kind, head, unit, self.camera.position());
 	}
 
 	pub fn motion_applied_frames(&self) -> u64 {
@@ -8444,11 +9063,15 @@ impl GpuState {
 			None
 		} else {
 			let runtime_parameter_values = runtime_model.runtime_parameter_values();
+			let now = Instant::now();
 			let cache = &mut self.animator_morph_override_cache;
 			if !cache.valid || cache.document_revision != active_document_revision {
+				self.blink_playback = blink_playback::Playback::load(&doc, now);
+				self.hand_signs.load(&doc, doc_arc, now);
 				cache.parameter_dependencies = animator_morph_override_parameter_dependencies(&doc).into_boxed_slice();
 				cache.parameter_values = animator_morph_override_parameter_values(runtime_parameter_values, &cache.parameter_dependencies);
 				cache.overrides = animator_morph_overrides_for_doc(&doc);
+				cache.rebuild_viseme_overrides(&doc);
 				cache.document_revision = active_document_revision;
 				cache.valid = true;
 			} else if !animator_morph_override_parameter_values_match(
@@ -8458,10 +9081,28 @@ impl GpuState {
 			) {
 				cache.parameter_values = animator_morph_override_parameter_values(runtime_parameter_values, &cache.parameter_dependencies);
 				cache.overrides = animator_morph_overrides_for_doc(&doc);
+				cache.rebuild_viseme_overrides(&doc);
 			}
-			(!cache.overrides.is_empty()).then_some(&cache.overrides)
+			let base = cache.selected_overrides(runtime_parameter_values, expr_weights, expression_overrides);
+			let (base, signing) = self.hand_signs.apply(now, runtime_parameter_values, expression_overrides, base, &mut self.sparks.signs);
+			match &mut self.blink_playback {
+				// 自動のまばたきは、手を下ろしている間だけの物。
+				Some(blink) if !signing => blink.apply(
+					now,
+					runtime_parameter_values,
+					expr_weights,
+					expression_overrides,
+					&self.fx_expression_owners,
+					base,
+				),
+				_ => base,
+			}
 		};
 		self.last_draw_expression_select_ms = t_expr0.elapsed().as_secs_f32() * 1000.0;
+		self.sparks.load(&doc, doc_arc);
+		if document_changed || self.sparks.waits() {
+			self.sparks.see(runtime.scene);
+		}
 		let mut document_update_complete = true;
 		if document_changed {
 			let active_document_revision = document_revision_to_apply.unwrap_or(self.applied_document_revision);
@@ -8472,8 +9113,16 @@ impl GpuState {
 			{
 				sm.refresh_draw_visibility_from_scene(runtime.scene);
 				sm.refresh_draw_materials_from_scene(&self.device, &self.queue, runtime.scene);
+				// An accessory taken off is likely to come back: keep its textures so it returns at once.
+				let taken_off = nodes_taken_off(runtime.scene, &doc.runtime_state.prop_baseline);
 				let mut residency_refresh =
-					sm.refresh_asset_group_residency_with_changes(runtime.scene, runtime_model.active_asset_groups());
+					sm.refresh_asset_group_residency_with_changes(runtime.scene, runtime_model.active_asset_groups(), |node| {
+						taken_off.contains(&node)
+							|| self
+								.visibility_playback
+								.values()
+								.any(|track| track.dissolves.iter().any(|d| d.node_index == node))
+					});
 				let visible_residency_promotions = sm.promote_visible_draw_residency();
 				self.last_visible_draw_residency_promotion_count = visible_residency_promotions.len();
 				if !visible_residency_promotions.is_empty() {
@@ -8808,14 +9457,105 @@ impl GpuState {
 		bone_collider_config: BoneColliderConfig,
 		dynamics_physics: DynamicsPhysicsConfig,
 	) {
+		// Tuning alone must not freeze the hair: take over the running swing.
+		let tuning_only = enabled && self.runtime_dynamics_enabled && bone_collider_config == self.runtime_bone_collider_config;
+		let running = if tuning_only { self.dynamics_sim.take() } else { None };
+		let posed = running.as_ref().and_then(|_| self.scene_node_transforms());
 		self.runtime_dynamics_enabled = enabled;
 		self.runtime_bone_collider_config = bone_collider_config;
 		self.runtime_dynamics_physics = dynamics_physics;
 		self.reset_dynamics_nodes_to_rest();
 		self.rebuild_runtime_dynamics();
+		if let (Some(old), Some(new), Some(posed)) = (running, self.dynamics_sim.as_mut(), posed) {
+			new.carry_motion_from(&old);
+			self.restore_scene_node_transforms(&posed);
+		}
+	}
+
+	fn scene_node_transforms(&self) -> Option<Vec<[f32; 16]>> {
+		let doc = self.document.as_ref()?.read().ok()?;
+		Some(doc.runtime_model().scene()?.nodes.iter().map(|node| node.transform).collect())
+	}
+
+	fn restore_scene_node_transforms(&mut self, transforms: &[[f32; 16]]) {
+		let Some(mut doc) = self.document.as_ref().and_then(|doc| doc.write().ok()) else {
+			return;
+		};
+		let Some(runtime) = doc.runtime_scene_and_dynamics_mut() else {
+			return;
+		};
+		for (node, transform) in runtime.scene.nodes.iter_mut().zip(transforms) {
+			node.transform = *transform;
+		}
+	}
+
+	/// Blow a short breeze over the hair and clothes, so their settings can be judged while standing still.
+	pub(crate) fn shake_dynamics(&mut self) {
+		self.breeze = Some(0.0);
+	}
+
+	pub(crate) fn props(&self) -> un_avatar_io_gltf::UnavatarProps {
+		let doc = self.document.as_ref().and_then(|doc| doc.read().ok());
+		doc.map(|doc| un_avatar_io_gltf::unavatar_props(&doc)).unwrap_or_default()
+	}
+
+	pub(crate) fn prop_choices(&self) -> BTreeMap<String, BTreeMap<String, f32>> {
+		let doc = self.document.as_ref().and_then(|doc| doc.read().ok());
+		doc.map(|doc| doc.runtime_state.prop_choices.clone()).unwrap_or_default()
+	}
+
+	/// Put on or take off one accessory over the current outfit.
+	pub(crate) fn set_prop(&mut self, id: &str, on: bool) -> Result<(), String> {
+		let Some(doc_arc) = self.document.clone() else {
+			return Err("document is not attached".to_string());
+		};
+		let played = {
+			let mut doc = doc_arc.write().map_err(|_| "document: RwLock poisoned".to_string())?;
+			un_avatar_io_gltf::set_unavatar_prop(&mut doc, id, on)?
+		};
+		if let Some((name, value)) = played {
+			self.set_runtime_parameter(&name, value)?;
+		}
+		// What just appeared must sway too; everything else keeps its swing.
+		self.reconfigure_dynamics(
+			self.runtime_dynamics_enabled,
+			self.runtime_bone_collider_config,
+			self.runtime_dynamics_physics.clone(),
+		);
+		self.invalidate_applied_document_state();
+		Ok(())
+	}
+
+	/// Change a length or size chosen from 0 to 1 over the current outfit.
+	pub(crate) fn set_dial(&mut self, id: &str, value: f32) -> Result<(), String> {
+		let Some(doc_arc) = self.document.clone() else {
+			return Err("document is not attached".to_string());
+		};
+		let mut doc = doc_arc.write().map_err(|_| "document: RwLock poisoned".to_string())?;
+		let seen = |doc: &UnaDocument| doc.scene.as_ref().map(|s| s.nodes.iter().map(|n| n.visible).collect::<Vec<_>>());
+		let before = seen(&doc);
+		let same = |(of, hand): &(std::sync::Weak<_>, un_avatar_io_gltf::DialHand)| of.ptr_eq(&Arc::downgrade(&doc_arc)) && hand.fits(&doc);
+		if !self.dial_hand.as_ref().is_some_and(same) {
+			self.dial_hand = un_avatar_io_gltf::DialHand::take(&doc).map(|hand| (Arc::downgrade(&doc_arc), hand));
+		}
+		let (_, hand) = self.dial_hand.as_ref().ok_or_else(|| "this avatar has no menu".to_string())?;
+		hand.turn(&mut doc, id, value)?;
+		let parts_changed = seen(&doc) != before;
+		drop(doc);
+		// A dial is dragged, so the sway is rebuilt only when a part came or went.
+		if parts_changed {
+			self.reconfigure_dynamics(
+				self.runtime_dynamics_enabled,
+				self.runtime_bone_collider_config,
+				self.runtime_dynamics_physics.clone(),
+			);
+		}
+		self.invalidate_applied_document_state();
+		Ok(())
 	}
 
 	fn rebuild_runtime_dynamics(&mut self) {
+		self.status_visibility = None;
 		let Some(doc_arc) = self.document.as_ref() else {
 			self.dynamics_sim = None;
 			self.bone_colliders.clear();
@@ -9035,29 +9775,33 @@ impl GpuState {
 		});
 	}
 
-	fn ensure_contact_shadow_pipeline(&mut self) {
+	/// `last`: 仕上げの後の絵へ直に描く。MSAA でも、そこは1画素に1つしか持たない。
+	fn ensure_contact_shadow_pipeline(&mut self, last: bool) {
 		self.ensure_contact_shadow_resources();
-		if self.contact_shadow_pipeline.is_none() {
-			let sample_count = aa_sample_count(self.aa);
+		let sample_count = if last { 1 } else { aa_sample_count(self.aa) };
+		if self.contact_shadow_pipeline.as_ref().is_none_or(|(count, _)| *count != sample_count) {
 			let resources = self
 				.contact_shadow_resources
 				.as_ref()
 				.expect("contact shadow resources are initialized");
-			self.contact_shadow_pipeline = Some(create_contact_shadow_pipeline(
+			let pipeline = create_contact_shadow_pipeline(
 				&self.device,
 				&self.bind_group_layout,
 				&resources.bind_group_layout,
 				self.config.format,
 				sample_count,
-			));
+			);
+			self.contact_shadow_pipeline = Some((sample_count, pipeline));
 		}
 	}
 
 	fn draw_contact_shadow(&self, pass: &mut wgpu::RenderPass<'_>) {
 		pass.set_pipeline(
-			self.contact_shadow_pipeline
+			&self
+				.contact_shadow_pipeline
 				.as_ref()
-				.expect("contact shadow pipeline is initialized"),
+				.expect("contact shadow pipeline is initialized")
+				.1,
 		);
 		pass.set_bind_group(0, &self.bind_group, &[]);
 		pass.set_bind_group(
@@ -9170,6 +9914,7 @@ impl GpuState {
 		radius: Option<f32>,
 		diagonal_fov_deg: Option<f32>,
 	) {
+		let pose_override = target.is_some() || longitude_deg.is_some() || latitude_deg.is_some() || radius.is_some();
 		if let Some([x, y, z]) = target {
 			self.camera.target = glam::Vec3::new(x, y, z);
 		}
@@ -9177,6 +9922,9 @@ impl GpuState {
 			.set_orbit(longitude_deg.map(f32::to_radians), latitude_deg.map(f32::to_radians), radius);
 		if let Some(deg) = diagonal_fov_deg {
 			self.camera.set_diagonal_fov_deg(deg);
+		}
+		if pose_override {
+			self.camera_overridden = true;
 		}
 		let (gw, gh) = self.render_pixel_dims();
 		self.write_globals(gw, gh);
@@ -9202,21 +9950,24 @@ impl GpuState {
 	}
 
 	pub fn orbit_camera_pixels(&mut self, delta_x: f64, delta_y: f64) {
-		const ORBIT_RADIANS_PER_PIXEL: f32 = 0.006;
+		const ORBIT_RADIANS_PER_PIXEL: f32 = unuit::controls::ORBIT_PER_PIXEL;
 		self.camera
 			.orbit(delta_x as f32 * ORBIT_RADIANS_PER_PIXEL, delta_y as f32 * ORBIT_RADIANS_PER_PIXEL);
+		self.camera_overridden = true;
 		let (gw, gh) = self.render_pixel_dims();
 		self.write_globals(gw, gh);
 	}
 
 	pub fn zoom_camera_wheel(&mut self, wheel_positive_units: f32) {
 		self.camera.zoom(wheel_positive_units);
+		self.camera_overridden = true;
 		let (gw, gh) = self.render_pixel_dims();
 		self.write_globals(gw, gh);
 	}
 
 	pub fn reset_camera(&mut self) {
-		self.camera = OrbitCamera::default();
+		self.camera = self.default_camera;
+		self.camera_overridden = false;
 		let (gw, gh) = self.render_pixel_dims();
 		self.write_globals(gw, gh);
 	}
@@ -9225,6 +9976,7 @@ impl GpuState {
 	/// 画面ピクセル基準で `delta_x`/`delta_y` を渡す。
 	pub fn pan_camera_pixels(&mut self, delta_x: f64, delta_y: f64) {
 		self.camera.pan(delta_x as f32, delta_y as f32);
+		self.camera_overridden = true;
 		let (gw, gh) = self.render_pixel_dims();
 		self.write_globals(gw, gh);
 	}
@@ -9239,7 +9991,7 @@ impl GpuState {
 	/// target（pan 位置）のみを初期値に戻す。orbit/radius/FOV は保持。
 	/// ミドルダブルクリックで「パン操作のリセット」を行う用途。
 	pub fn reset_camera_pan(&mut self) {
-		self.camera.reset_pan();
+		self.camera.reset_pan_to(self.default_camera.target);
 		let (gw, gh) = self.render_pixel_dims();
 		self.write_globals(gw, gh);
 	}
@@ -9325,6 +10077,249 @@ impl GpuState {
 		Ok(diagnostic)
 	}
 
+	fn update_particles(&mut self, draw_scene: bool) {
+		let (width, height) = self.render_pixel_dims();
+		let aspect = width.max(1) as f32 / height.max(1) as f32;
+		let fov = vertical_fov_from_diagonal(self.camera.diagonal_fov_deg.to_radians(), aspect);
+		let view = sparks::View::new(self.camera.position(), self.camera.target, fov, aspect);
+		self.sparks.update(draw_scene, &self.world_scratch, &view);
+		self.sparks
+			.upload(&self.device, &self.queue, &self.bind_group_layout, self.config.format, aa_sample_count(self.aa));
+		self.devices_pass.vertices.clear();
+		if draw_scene
+			&& self.devices.active()
+			&& let Some(place) = self.arm_pose.place()
+		{
+			self.devices.draw(place, &mut self.devices_pass.vertices);
+			self.devices_pass
+				.upload(&self.device, &self.queue, &self.bind_group_layout, self.config.format, aa_sample_count(self.aa));
+		}
+		self.particles.clear();
+		if draw_scene {
+			let now = Instant::now();
+			for track in self.visibility_playback.values_mut() {
+				for trail in &mut track.trails {
+					let first = self.particles.len() as u32;
+					trail.sample(
+						now.saturating_duration_since(track.started).as_secs_f32(),
+						&self.world_scratch,
+						&mut self.particles,
+					);
+					trail.range = first..self.particles.len() as u32;
+					if !trail.range.is_empty() {
+						self.particle_batch
+							.get_or_insert_with(|| {
+								distance_emitters::Batch::new(
+									&self.device,
+									&self.bind_group_layout,
+									self.config.format,
+									aa_sample_count(self.aa),
+								)
+							})
+							.prepare(&self.device, &self.queue, trail);
+					}
+				}
+			}
+			if !self.particles.is_empty() {
+				self.particle_batch.as_ref().unwrap().upload(&self.queue, &self.particles);
+			}
+		}
+	}
+	fn draw_particles<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+		self.devices_pass.draw(pass, &self.bind_group);
+		self.sparks.draw(pass, &self.bind_group);
+		if !self.particles.is_empty()
+			&& let Some(batch) = &self.particle_batch
+		{
+			for t in self.visibility_playback.values().flat_map(|track| &track.trails) {
+				batch.draw(pass, &self.bind_group, t);
+			}
+		}
+	}
+	/// 映す範囲を、顔・胸から上・全身のどれかに合わせる。
+	pub(crate) fn frame_shot(&mut self, shot: crate::preview::CameraShot) -> Result<(), String> {
+		let (gw, gh) = self.render_pixel_dims();
+		let aspect = gw as f32 / gh.max(1) as f32;
+		let (min, max) = self.scene_world_bounds.ok_or("avatar bounds are unknown")?;
+		let head = self.head_world_position();
+		let span = head.and_then(|head| crate::preview::shot_span(shot, head.y, min.y, max.y).map(|span| (head, span)));
+		match (shot, span) {
+			(crate::preview::CameraShot::Full, _) => {
+				let framed =
+					OrbitCamera::framed_for_bounds(min, max, aspect, self.camera.diagonal_fov_deg).ok_or("avatar bounds are not usable")?;
+				(self.camera.target, self.camera.radius, self.camera.latitude) = (framed.target, framed.radius, framed.latitude);
+			}
+			(_, Some((head, span))) => self.camera.frame_heights(head.x, head.z, span, aspect),
+			_ => return Err("the avatar has no head bone".into()),
+		}
+		self.camera_overridden = true;
+		self.write_globals(gw, gh);
+		Ok(())
+	}
+
+	fn head_world_position(&self) -> Option<Vec3> {
+		let doc = self.document.as_ref()?.read().ok()?;
+		let node = humanoid_node_index(doc.humanoid_profile.as_ref()?, &["head"])?;
+		let world = crate::scene_transform::scene_world_matrices(doc.scene.as_ref()?);
+		Some(world.get(node)?.transform_point3(Vec3::ZERO)).filter(|p| p.is_finite())
+	}
+
+	/// いまの姿を小さく描き始める。前の1枚を読み終えていなければ何もしない。
+	///
+	/// 直前のフレームで送った姿勢と構図をそのまま使う。縦横比は同じなので、共通の値は書き換えない。
+	pub(crate) fn begin_preview(&mut self, max: (u32, u32)) {
+		if self.preview.as_ref().is_some_and(|p| p.pending.is_some()) || self.scene_meshes.as_ref().is_none_or(SceneMeshes::is_empty) {
+			return;
+		}
+		let size = crate::preview::fit_within(self.render_pixel_dims(), max);
+		let (format, samples) = (self.config.format, aa_sample_count(self.aa));
+		if self
+			.preview
+			.as_ref()
+			.is_none_or(|p| (p.size, p.format, p.samples) != (size, format, samples))
+		{
+			self.preview = Some(PreviewTarget::new(&self.device, size, format, samples));
+		}
+		// 配信に出る絵と同じ仕上げを通す。色や光の設定を、見ながら変えられるようにする。
+		let outline = self.avatar_outline.policy == AvatarOutlinePolicy::Override && self.avatar_outline.width.unwrap_or(0.003) > 0.0;
+		let finish = outline || !self.environment_color.is_identity() || self.bloom.is_enabled() || self.ssao.is_enabled();
+		let outline_px = self.avatar_outline_width_px_for(size.0, size.1);
+		let shadow = self.contact_shadow.is_enabled() && !outline;
+		if shadow {
+			self.ensure_contact_shadow_pipeline(false);
+			self.write_contact_shadow_uniform();
+		}
+		// 借りたまま描けるよう、終わるまで手元に置く。
+		let Some(mut target) = self.preview.take() else { return };
+		let Some(meshes) = &self.scene_meshes else { return };
+		if finish && target.post.is_none() {
+			target.post = Some(PostProcess::new(&self.device, size.0, size.1, format));
+		}
+		let mut encoder = self
+			.device
+			.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("preview") });
+		{
+			let post = target.post.as_ref().filter(|_| finish);
+			let end = post.map_or(&target.view, |post| post.source_view());
+			let (view, resolve_target, depth) = match (&target.msaa, post) {
+				(Some(msaa), _) => (msaa.color_view(), Some(end), msaa.depth_view()),
+				(None, Some(post)) => (end, None, post.depth_view()),
+				(None, None) => (end, None, &target.depth_view),
+			};
+			let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+				label: Some("preview"),
+				color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+					view,
+					depth_slice: None,
+					resolve_target,
+					ops: wgpu::Operations {
+						load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+						store: wgpu::StoreOp::Store,
+					},
+				})],
+				depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+					view: depth,
+					depth_ops: Some(wgpu::Operations {
+						load: wgpu::LoadOp::Clear(1.0),
+						store: wgpu::StoreOp::Store,
+					}),
+					stencil_ops: Some(wgpu::Operations {
+						load: wgpu::LoadOp::Clear(0),
+						store: wgpu::StoreOp::Discard,
+					}),
+				}),
+				timestamp_writes: None,
+				occlusion_query_set: None,
+				multiview_mask: None,
+			});
+			meshes.draw_opaque(&mut pass);
+			if shadow {
+				self.draw_contact_shadow(&mut pass);
+			}
+			meshes.draw_toon_outlines(&mut pass);
+			meshes.draw_blended(&mut pass);
+			self.draw_particles(&mut pass);
+		}
+		if let Some(post) = target.post.as_mut().filter(|_| finish) {
+			if let Some(msaa) = target.msaa.as_ref().filter(|_| self.ssao.is_enabled()) {
+				post.encode_depth_resolve(&self.device, &mut encoder, msaa);
+			}
+			post.encode_color_adjust(
+				&self.device,
+				&self.queue,
+				&mut encoder,
+				&target.view,
+				self.environment_color,
+				self.bloom,
+				self.ssao,
+			);
+			if outline {
+				post.encode_avatar_outline(
+					&self.device,
+					&self.queue,
+					&mut encoder,
+					&target.view,
+					self.avatar_outline,
+					outline_px,
+					0.0,
+				);
+			}
+		}
+		encoder.copy_texture_to_buffer(
+			target.texture.as_image_copy(),
+			wgpu::TexelCopyBufferInfo {
+				buffer: &target.staging,
+				layout: wgpu::TexelCopyBufferLayout {
+					offset: 0,
+					bytes_per_row: Some(target.row_bytes),
+					rows_per_image: Some(size.1),
+				},
+			},
+			wgpu::Extent3d {
+				width: size.0,
+				height: size.1,
+				depth_or_array_layers: 1,
+			},
+		);
+		self.queue.submit(std::iter::once(encoder.finish()));
+		let state = crate::preview::ReadbackState::default();
+		let done = state.clone();
+		target
+			.staging
+			.slice(..)
+			.map_async(wgpu::MapMode::Read, move |result| done.finish(result.is_ok()));
+		target.pending = Some(state);
+		self.preview = Some(target);
+	}
+
+	pub(crate) fn preview_pending(&self) -> bool {
+		self.preview.as_ref().is_some_and(|p| p.pending.is_some())
+	}
+
+	/// 描き終えた1枚があれば受け取る。待たない。
+	pub(crate) fn take_preview(&mut self) -> Option<crate::preview::PreviewImage> {
+		self.preview.as_ref()?.pending.as_ref()?;
+		let _ = self.device.poll(wgpu::PollType::Poll);
+		let target = self.preview.as_mut()?;
+		let ok = target.pending.as_ref()?.result()?;
+		target.pending = None;
+		if !ok {
+			return None;
+		}
+		let image = {
+			let view = target.staging.slice(..).get_mapped_range();
+			let bgra = matches!(target.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
+			crate::preview::PreviewImage::crop(target.size, &view, target.row_bytes as usize, bgra)
+		};
+		target.staging.unmap();
+		Some(image)
+	}
+
+	/// 頼まれなくなったら、使っていた GPU メモリーを返す。
+	pub(crate) fn drop_preview(&mut self) {
+		self.preview = None;
+	}
+
 	/// 単発のオフスクリーンレンダリングで PNG を保存する。透過設定をそのまま含む。
 	pub fn capture_screenshot(&mut self, path: &std::path::Path, clear_color: wgpu::Color) -> Result<(), String> {
 		let (w, h) = self.render_pixel_dims();
@@ -9333,6 +10328,7 @@ impl GpuState {
 
 		// シーンノードがある場合は現在の pose を再アップロードしておく（前フレーム未提出の可能性に備える）。
 		self.refresh_scene_draw_state(None, false);
+		self.update_particles(true);
 		self.write_frame_globals(w, h, true);
 
 		let target_tex = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -9357,6 +10353,7 @@ impl GpuState {
 		let use_post_aa = matches!(self.aa, AaMode::Fxaa | AaMode::Smaa);
 		let use_avatar_outline =
 			self.avatar_outline.policy == AvatarOutlinePolicy::Override && self.avatar_outline.width.unwrap_or(0.003) > 0.0;
+		let scene_clear_color = crate::post_process::outline_clear(clear_color, use_avatar_outline);
 		let use_color_adjust = !self.environment_color.is_identity();
 		let use_bloom = self.bloom.is_enabled();
 		let use_ssao = self.ssao.is_enabled();
@@ -9386,7 +10383,7 @@ impl GpuState {
 		let draw_contact_shadow = draw_scene && self.contact_shadow.is_enabled();
 		let draw_contact_shadow_in_main = draw_contact_shadow && !use_avatar_outline;
 		if draw_contact_shadow {
-			self.ensure_contact_shadow_pipeline();
+			self.ensure_contact_shadow_pipeline(use_avatar_outline);
 		}
 		if self.show_axes {
 			self.ensure_axes_pipeline();
@@ -9414,6 +10411,7 @@ impl GpuState {
 		if draw_scene {
 			if let Some(sm) = &self.scene_meshes {
 				sm.encode_compute_fur_cards(&mut encoder);
+				sm.encode_received_shadow(&mut encoder);
 			}
 		}
 		if draw_scene && needs_screen_refraction {
@@ -9424,7 +10422,7 @@ impl GpuState {
 					depth_slice: None,
 					resolve_target: main_resolve,
 					ops: wgpu::Operations {
-						load: wgpu::LoadOp::Clear(clear_color),
+						load: wgpu::LoadOp::Clear(scene_clear_color),
 						store: wgpu::StoreOp::Store,
 					},
 				})],
@@ -9499,6 +10497,7 @@ impl GpuState {
 			if let Some(sm) = &self.scene_meshes {
 				sm.draw_blended_after_screen_refraction(&mut pass);
 			}
+			self.draw_particles(&mut pass);
 			if self.show_axes {
 				pass.set_pipeline(self.axes_pipeline.as_ref().expect("axes pipeline is initialized"));
 				pass.set_bind_group(0, &self.bind_group, &[]);
@@ -9512,7 +10511,7 @@ impl GpuState {
 					depth_slice: None,
 					resolve_target: main_resolve,
 					ops: wgpu::Operations {
-						load: wgpu::LoadOp::Clear(clear_color),
+						load: wgpu::LoadOp::Clear(scene_clear_color),
 						store: wgpu::StoreOp::Store,
 					},
 				})],
@@ -9543,6 +10542,7 @@ impl GpuState {
 				pass.set_bind_group(0, &self.bind_group, &[]);
 				pass.draw(0..3, 0..1);
 			}
+			self.draw_particles(&mut pass);
 			if self.show_axes && draw_scene {
 				pass.set_pipeline(self.axes_pipeline.as_ref().expect("axes pipeline is initialized"));
 				pass.set_bind_group(0, &self.bind_group, &[]);
@@ -9552,6 +10552,9 @@ impl GpuState {
 		if post.is_some() {
 			{
 				let post = post.as_mut().expect("post target is initialized");
+				if let Some(msaa) = msaa.as_ref().filter(|_| use_ssao) {
+					post.encode_depth_resolve(&self.device, &mut encoder, msaa);
+				}
 				match self.aa {
 					AaMode::Fxaa => post.encode_fxaa(
 						&self.device,
@@ -9571,29 +10574,15 @@ impl GpuState {
 						self.bloom,
 						self.ssao,
 					),
-					AaMode::Off | AaMode::Msaa => {
-						if use_color_adjust || use_bloom || use_ssao {
-							post.encode_color_adjust(
-								&self.device,
-								&self.queue,
-								&mut encoder,
-								&target_view,
-								self.environment_color,
-								self.bloom,
-								self.ssao,
-							);
-						} else {
-							post.encode_fxaa(
-								&self.device,
-								&self.queue,
-								&mut encoder,
-								&target_view,
-								self.environment_color,
-								self.bloom,
-								self.ssao,
-							);
-						}
-					}
+					AaMode::Off | AaMode::Msaa => post.encode_color_adjust(
+						&self.device,
+						&self.queue,
+						&mut encoder,
+						&target_view,
+						self.environment_color,
+						self.bloom,
+						self.ssao,
+					),
 				}
 			}
 			if draw_contact_shadow && use_avatar_outline {
@@ -9627,7 +10616,7 @@ impl GpuState {
 			if use_avatar_outline {
 				let width_px = self.avatar_outline_width_px_for(w, h);
 				let post = post.as_mut().expect("post target is initialized");
-				post.encode_avatar_outline(&self.device, &self.queue, &mut encoder, &target_view, self.avatar_outline, width_px);
+				post.encode_avatar_outline(&self.device, &self.queue, &mut encoder, &target_view, self.avatar_outline, width_px, clear_color.a);
 			}
 		}
 
@@ -9664,8 +10653,15 @@ impl GpuState {
 		);
 		self.queue.submit(std::iter::once(encoder.finish()));
 
-		staging.slice(..).map_async(wgpu::MapMode::Read, |_| ());
-		self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+		let (send, mapped) = std::sync::mpsc::channel();
+		staging.slice(..).map_async(wgpu::MapMode::Read, move |result| drop(send.send(result)));
+		self.device
+			.poll(wgpu::PollType::wait_indefinitely())
+			.map_err(|e| format!("screenshot: {e}"))?;
+		mapped
+			.recv()
+			.map_err(|e| format!("screenshot: {e}"))?
+			.map_err(|e| format!("screenshot: {e}"))?;
 
 		let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
 		{
@@ -9779,7 +10775,20 @@ impl GpuState {
 		self.texture_summary.clone()
 	}
 
+	/// 着ている衣装のファイルを覚える。以後、衣装の一覧はアバターの中ではなくファイルの並びになる。
+	pub(crate) fn wear_outfit_model(&mut self, worn: &str, models: &[crate::options::OutfitModel]) {
+		let list = models.iter().map(|model| RuntimeWardrobeActionStatus {
+			label: model.name.clone(),
+			set_id: model.id.clone(),
+			..Default::default()
+		});
+		self.outfit_models = (!models.is_empty()).then(|| (worn.to_string(), list.collect()));
+	}
+
 	pub(crate) fn active_wardrobe_set(&self) -> Option<String> {
+		if let Some((worn, _)) = &self.outfit_models {
+			return Some(worn.clone());
+		}
 		let doc_arc = self.document.as_ref()?;
 		let doc = doc_arc.read().ok()?;
 		doc.runtime_model().active_wardrobe_set().map(str::to_owned)
@@ -9790,6 +10799,9 @@ impl GpuState {
 	}
 
 	pub(crate) fn base_wardrobe_set(&self) -> Option<String> {
+		if self.outfit_models.is_some() {
+			return Some(crate::OUTFIT_BASE.to_string());
+		}
 		let doc_arc = self.document.as_ref()?;
 		let doc = doc_arc.read().ok()?;
 		model_loader::base_wardrobe_set_id(&doc)
@@ -10072,7 +11084,19 @@ impl GpuState {
 			return Ok(());
 		};
 		let mut doc = doc_arc.write().map_err(|_| "document: RwLock poisoned".to_string())?;
+		un_avatar_io_gltf::refresh_unavatar_expression_actions(&mut doc, enabled_animator_action_ids, animator_action_values);
 		crate::model_loader::add_enabled_expression_runtime_actions(&mut doc, enabled_animator_action_ids, animator_action_values);
+		let actions = doc.runtime_actions.as_ref();
+		self.fx_blends
+			.retain(|_, track| actions.is_some_and(|set| set.actions.iter().any(|a| a.id == track.target_id())));
+		self.fx_expression_owners.retain(|name, owner| {
+			if actions.is_some_and(|set| set.actions.iter().any(|a| a.id == *owner)) {
+				return true;
+			}
+			self.expression_overrides.remove(name);
+			self.expression_overrides_revision = self.expression_overrides_revision.wrapping_add(1);
+			false
+		});
 		Ok(())
 	}
 
@@ -10097,6 +11121,9 @@ impl GpuState {
 	}
 
 	pub(crate) fn wardrobe_actions(&self) -> Vec<RuntimeWardrobeActionStatus> {
+		if let Some((_, list)) = &self.outfit_models {
+			return list.clone();
+		}
 		let Some(doc_arc) = self.document.as_ref() else {
 			return Vec::new();
 		};
@@ -10336,6 +11363,29 @@ impl GpuState {
 		self.invalidate_applied_document_state();
 	}
 
+	// The simulator describes the rig, not its pose. Wardrobe switches,
+	// overrides and scene replacement invalidate it at the rebuild sites.
+	// Animation can independently change which meshes are visible.
+	pub(crate) fn refresh_dynamics_status(&mut self, force: bool) -> bool {
+		let Some(doc) = self.document.as_ref().and_then(|doc| doc.read().ok()) else {
+			return true;
+		};
+		let Some(scene) = doc.runtime_model().scene() else {
+			return true;
+		};
+		let visible = scene.nodes.iter().map(|node| node.visible);
+		if !force
+			&& self
+				.status_visibility
+				.as_ref()
+				.is_some_and(|last| last.iter().copied().eq(visible.clone()))
+		{
+			return false;
+		}
+		self.status_visibility = Some(visible.collect());
+		true
+	}
+
 	pub(crate) fn dynamics_groups(&self) -> Vec<RuntimeDynamicsGroupStatus> {
 		let Some(doc_arc) = self.document.as_ref() else {
 			return Vec::new();
@@ -10503,6 +11553,9 @@ impl GpuState {
 		let Some(doc_arc) = self.document.as_ref() else {
 			return Err("document is not attached".to_string());
 		};
+		if name == "Viseme" || self.blink_playback.is_some() || self.hand_signs.listens() {
+			self.scene_pose_dirty = true;
+		}
 		let doc_arc = Arc::clone(doc_arc);
 		{
 			let mut doc = doc_arc.write().map_err(|_| "document: RwLock poisoned".to_string())?;
@@ -10598,6 +11651,12 @@ impl GpuState {
 			return Ok(Vec::new());
 		};
 		let doc_arc = Arc::clone(doc_arc);
+		if !self.visibility_playback.is_empty() {
+			let mut doc = doc_arc.write().map_err(|_| "document: RwLock poisoned".to_string())?;
+			if advance_visibility(&mut self.visibility_playback, &mut doc, Instant::now()) {
+				self.invalidate_applied_document_state();
+			}
+		}
 		let (parameter_values, action_ids, actions_snapshot) = {
 			let doc = doc_arc.read().map_err(|_| "document: RwLock poisoned".to_string())?;
 			let runtime = doc.runtime_model();
@@ -10645,6 +11704,7 @@ impl GpuState {
 		};
 		let mut doc = doc_arc.write().map_err(|_| "document: RwLock poisoned".to_string())?;
 		crate::model_loader::apply_required_wardrobe_set(&mut doc, set_id)?;
+		self.visibility_playback.clear();
 		drop(doc);
 		self.reset_dynamics_nodes_to_rest();
 		self.rebuild_runtime_dynamics();
@@ -10813,7 +11873,7 @@ impl GpuState {
 			return Err("document is not attached".to_string());
 		};
 		let doc_arc = Arc::clone(doc_arc);
-		let (resolved_action_id, parameter_values, action_effects, owned_actions_snapshot) = {
+		let (resolved_action_id, parameter_values, action_effects, owned_actions_snapshot, timing) = {
 			let doc = doc_arc.read().map_err(|_| "document: RwLock poisoned".to_string())?;
 			let Some(actions) = doc.runtime_model().runtime_actions() else {
 				return Err("document has no runtime actions".to_string());
@@ -10832,6 +11892,7 @@ impl GpuState {
 				action.parameter_assignments(),
 				action.effects.clone(),
 				restore_snapshot.is_none().then(|| actions.restore_effect_snapshot()),
+				un_avatar_io_gltf::expression_transition_timing(&doc, &action.id),
 			)
 		};
 		let actions_snapshot = restore_snapshot
@@ -10843,6 +11904,28 @@ impl GpuState {
 				.capture_runtime_action_effect_restore_baseline(&resolved_action_id, &action_effects);
 		}
 		let mut active_wardrobe_set = None;
+		if let Some((controller, layer, seconds, repeat)) = timing {
+			let now = Instant::now();
+			let weights = action_effects
+				.iter()
+				.filter_map(|effect| match effect {
+					UnaRuntimeActionEffect::ExpressionWeight { name, weight } => Some((name.clone(), weight.clamp(0.0, 1.0))),
+					_ => None,
+				})
+				.collect();
+			let pose = expression_transition::Pose {
+				id: resolved_action_id.clone(),
+				seconds,
+				repeat,
+				weights,
+			};
+			match self.fx_blends.entry((controller, layer)) {
+				std::collections::btree_map::Entry::Vacant(slot) => {
+					slot.insert(expression_transition::Track::new(now, &self.expression_overrides, pose));
+				}
+				std::collections::btree_map::Entry::Occupied(mut slot) => slot.get_mut().request(now, pose),
+			}
+		}
 		for effect in action_effects {
 			match effect {
 				UnaRuntimeActionEffect::WardrobeSet { set_id } => {
@@ -10857,7 +11940,14 @@ impl GpuState {
 					self.set_runtime_dynamics_enabled(&source_id, enabled)?;
 				}
 				UnaRuntimeActionEffect::ExpressionWeight { name, weight } => {
-					self.set_expression_override(&name, weight);
+					if timing.is_none() {
+						self.set_expression_override(&name, weight);
+					} else {
+						self.expression_overrides.entry(name.clone()).or_default();
+					}
+					if resolved_action_id.starts_with("animator:") {
+						self.fx_expression_owners.insert(name, resolved_action_id.clone());
+					}
 				}
 				UnaRuntimeActionEffect::NodeVisibility { target, visible } => {
 					self.set_runtime_node_visible(&target, visible)?;
@@ -10883,6 +11973,52 @@ impl GpuState {
 				}
 			}
 			let restored = doc.runtime_model_mut().restore_inactive_runtime_action_effects(&actions_snapshot)?;
+			if let Some((name, value)) = parameter_values.first_key_value()
+				&& !doc.runtime_state.visibility_sequences.is_empty()
+			{
+				let now = Instant::now();
+				if self.last_runtime_parameter_action_values.get(name).is_some_and(|old| old != value) {
+					let mut prior = self.visibility_playback.remove(name);
+					if let Some(keys) = doc.runtime_state.visibility_sequences.get(&resolved_action_id) {
+						self.visibility_playback.insert(
+							name.clone(),
+							VisibilityPlayback {
+								started: now,
+								trails: doc
+									.runtime_state
+									.distance_emitters
+									.get(&resolved_action_id)
+									.into_iter()
+									.flatten()
+									.filter(|spec| doc.runtime_model().scene().is_some_and(|s| s.effective_node_visible(spec.parent)))
+									.cloned()
+									.map(|spec| {
+										let mut t = distance_emitters::Trail::new(spec);
+										if let Some(prev) = prior.as_mut() {
+											t.inherit(&mut prev.trails, now.saturating_duration_since(prev.started).as_secs_f32());
+										}
+										t
+									})
+									.collect(),
+								dissolves: doc
+									.runtime_state
+									.dissolve_sequences
+									.get(&resolved_action_id)
+									.cloned()
+									.unwrap_or_default(),
+								keys: keys.clone(),
+								next: 0,
+							},
+						);
+					}
+				}
+				// An unrelated parameter can cause all current actions to be evaluated
+				// again. Keep the current frame instead of restarting the animation.
+				if let Some(track) = self.visibility_playback.get_mut(name) {
+					track.next = 0;
+				}
+				advance_visibility(&mut self.visibility_playback, &mut doc, now);
+			}
 			let runtime = doc.runtime_model();
 			let runtime_parameter_snapshot = runtime
 				.runtime_actions()
@@ -10916,6 +12052,7 @@ impl GpuState {
 				.cloned()
 				.ok_or_else(|| "runtime action not found".to_string())?
 		};
+		self.fx_blends.retain(|_, track| !track.owns(action_id));
 		for effect in action.effects {
 			if let UnaRuntimeActionEffect::ExpressionWeight { name, .. } = effect {
 				self.set_expression_override(&name, 0.0);
@@ -10939,6 +12076,7 @@ impl GpuState {
 			aa: self.aa,
 			shader_variant_tier: self.shader_variant_tier,
 			pipeline_cache: self.pipeline_cache.clone(),
+			behind_live: self.scene_meshes.is_some(),
 		}
 	}
 
@@ -10974,7 +12112,13 @@ impl GpuState {
 			.runtime_model_mut()
 			.apply_runtime_parameter_initial_values();
 		log_slow_gpu_scene_context_step("attach initial runtime parameters", apply_initial_values_start.elapsed());
-		let (motion_runtime_parameter_names, runtime_scene_node_paths_by_index, runtime_center_peak_angle_parameters, scene_lighting) = {
+		let (
+			motion_runtime_parameter_names,
+			runtime_scene_node_paths_by_index,
+			runtime_center_peak_angle_parameters,
+			scene_lighting,
+			has_loops,
+		) = {
 			let doc = prepared.document.read().map_err(|_| "document: RwLock poisoned".to_string())?;
 			let runtime_model = doc.runtime_model();
 			(
@@ -10982,15 +12126,29 @@ impl GpuState {
 				runtime_model.scene().map(scene_node_paths_by_index).unwrap_or_default(),
 				animator_center_peak_angle_parameters(&doc),
 				runtime_model.scene().and_then(|scene| scene.lighting.clone()),
+				!doc.runtime_state.accessory_loops.is_empty(),
 			)
 		};
 		let state_assign_start = Instant::now();
+		self.accessory_start = has_loops.then(Instant::now);
+		self.fx_blends.clear();
+		for name in self.fx_expression_owners.keys() {
+			self.expression_overrides.remove(name);
+		}
+		self.fx_expression_owners.clear();
 		self.document = Some(prepared.document);
+		self.outfit_models = None;
+		self.pending_wardrobe_gpu_update = None;
+		self.status_visibility = None;
+		self.visibility_playback.clear();
+		self.last_runtime_parameter_action_values.clear();
 		self.invalidate_applied_document_state();
 		self.motion_runtime_parameter_names = motion_runtime_parameter_names.into_boxed_slice();
 		self.runtime_scene_node_paths_by_index = runtime_scene_node_paths_by_index.into_boxed_slice();
 		self.runtime_center_peak_angle_parameters = runtime_center_peak_angle_parameters.into_boxed_slice();
 		self.scene_meshes = prepared.scene_meshes;
+		// 屈折に使う背景の写しは、新しい体に結び直す。
+		self.screen_grab_target = None;
 		self.texture_summary = prepared.texture_summary;
 		self.dynamics_sim = prepared.dynamics_sim;
 		self.bone_colliders = prepared.bone_colliders;
@@ -11000,10 +12158,28 @@ impl GpuState {
 		self.apply_scene_lighting_defaults(scene_lighting.as_ref());
 		log_slow_gpu_scene_context_step("attach prepared state assignment", state_assign_start.elapsed());
 		let motion_receiver_start = Instant::now();
-		self.reconfigure_motion_receivers(vmc_address, unmotion_zenoh, debug_vmc)?;
+		// 着替えで差し替えた時は、受け取りを切らずに、骨組みだけを新しい体に合わせる。
+		let receiving = self.vmc_live || self.unmotion_zenoh_live;
+		if !(receiving && self.refresh_motion_rig()?) {
+			self.reconfigure_motion_receivers(vmc_address, unmotion_zenoh, debug_vmc)?;
+		}
 		log_slow_gpu_scene_context_step("attach motion receiver reconfigure", motion_receiver_start.elapsed());
 		let globals_start = Instant::now();
 		let (gw, gh) = self.render_pixel_dims();
+		let aspect = if gh > 0 { gw as f32 / gh as f32 } else { 16.0 / 9.0 };
+		let current_fov = self.camera.diagonal_fov_deg;
+		self.scene_world_bounds = prepared.scene_world_bounds;
+		self.default_camera = prepared
+			.scene_world_bounds
+			.and_then(|(min, max)| OrbitCamera::framed_for_bounds(min, max, aspect, current_fov))
+			.unwrap_or_else(|| {
+				let mut c = OrbitCamera::default();
+				c.set_diagonal_fov_deg(current_fov);
+				c
+			});
+		if !self.camera_overridden {
+			self.camera = self.default_camera;
+		}
 		self.globals_uploaded = None;
 		self.write_globals(gw, gh);
 		log_slow_gpu_scene_context_step("attach globals upload", globals_start.elapsed());
@@ -11029,6 +12205,7 @@ impl GpuSceneBuildContext {
 			aa,
 			shader_variant_tier,
 			pipeline_cache,
+			behind_live,
 		} = self;
 		let document_unwrap_start = Instant::now();
 		let document = Arc::try_unwrap(document).unwrap_or_else(|document| (*document).clone());
@@ -11042,7 +12219,8 @@ impl GpuSceneBuildContext {
 			&options.dynamics_physics,
 		);
 		timings.physics = physics_start.elapsed();
-		let needs_rest_nodes = runtime_model.has_humanoid_scene() || physics.dynamics_sim.is_some();
+		let needs_rest_nodes =
+			runtime_model.has_humanoid_scene() || physics.dynamics_sim.is_some() || !document.runtime_state.accessory_loops.is_empty();
 		let rest_nodes_start = Instant::now();
 		let rest_nodes = if needs_rest_nodes {
 			runtime_model.scene_nodes().map(|nodes| Arc::new(nodes.to_vec()))
@@ -11055,6 +12233,7 @@ impl GpuSceneBuildContext {
 		let dynamic_morph_target_names = animator_dynamic_morph_target_names(&document);
 		timings.expressions = expressions_start.elapsed();
 		let mut scene_meshes = None;
+		let mut scene_world_bounds = None;
 		let mut texture_summary = None;
 		let mut runtime_requirements = SceneMeshRuntimeRequirements::default();
 		if let Some(runtime) = runtime_model.scene_expression_catalog() {
@@ -11094,6 +12273,7 @@ impl GpuSceneBuildContext {
 				options.texture_compression_etc2_supported,
 				options.processed_texture_cache,
 				gpu_texture_compression_enabled,
+				behind_live.then(UploadPace::default),
 				&mut progress,
 			)?;
 			timings.mesh_build = mesh_build_start.elapsed();
@@ -11108,6 +12288,7 @@ impl GpuSceneBuildContext {
 				let initial_draw_start = Instant::now();
 				let world_start = Instant::now();
 				let world = crate::scene_transform::scene_world_matrices(runtime.scene);
+				scene_world_bounds = compute_scene_world_bounds(runtime.scene, &world);
 				log_slow_gpu_scene_context_step("initial scene world matrices", world_start.elapsed());
 				let expression_start = Instant::now();
 				let expression_weights = active_expression_weights_for_doc(false, &document);
@@ -11138,6 +12319,7 @@ impl GpuSceneBuildContext {
 			document: document_wrapped,
 			rest_nodes,
 			scene_meshes,
+			scene_world_bounds,
 			texture_summary,
 			dynamics_sim: physics.dynamics_sim,
 			bone_colliders: physics.debug_bone_colliders,
@@ -11151,20 +12333,64 @@ impl GpuSceneBuildContext {
 }
 
 impl GpuState {
-	pub fn reconfigure_motion_receivers(
+	pub(crate) fn is_lost(&self) -> bool {
+		self.lost.load(Ordering::Acquire)
+	}
+
+	/// 同じ体のまま、動きの受け取り方を変える。
+	pub fn change_motion_receivers(&mut self, vmc_address: Option<SocketAddr>, unmotion_zenoh: crate::options::UnmotionZenohOptions, debug_vmc: bool) -> Result<(), String> {
+		// 骨組みを作り直すと控えが消える。重ねた姿が元の姿になる前に戻す。
+		if let Some(Ok(mut document)) = self.document.as_ref().map(|document| document.write()) {
+			self.clips.restore(&mut document);
+			self.idle.restore(&mut document);
+		}
+		self.reconfigure_motion_receivers(vmc_address, unmotion_zenoh, debug_vmc)
+	}
+
+	fn reconfigure_motion_receivers(
 		&mut self,
 		vmc_address: Option<SocketAddr>,
 		unmotion_zenoh: crate::options::UnmotionZenohOptions,
 		debug_vmc: bool,
 	) -> Result<(), String> {
 		let generation = self.motion_receiver_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-		if self.vmc_live || self.unmotion_zenoh_live {
-			std::thread::sleep(Duration::from_millis(60));
-		}
 		self.vmc_live = false;
 		self.unmotion_zenoh_live = false;
 		self.unmotion_zenoh_received_frames.store(0, Ordering::Relaxed);
 		self.start_motion_receivers(vmc_address, unmotion_zenoh, debug_vmc, generation)
+	}
+
+	/// 動きを当てる骨組みを、いまのアバターから作り直す。人の形でなければ `false`。
+	fn refresh_motion_rig(&mut self) -> Result<bool, String> {
+		self.speech = None;
+		self.motion_retarget_runtime = None;
+		self.arm_pose.reset_rig();
+		self.idle.reset_rig();
+		self.clips.reset_rig();
+		let Some(doc) = self.document.as_ref() else {
+			return Ok(false);
+		};
+		let doc = doc.read().map_err(|_| "document: RwLock poisoned".to_string())?;
+		self.speech = speech::Speech::new(&doc);
+		self.gaze = gaze::Gaze::new(&doc);
+		if let Some(rest_nodes) = &self.rest_nodes {
+			self.motion_retarget_runtime = MotionRetargetRuntime::for_document(&doc, Arc::clone(rest_nodes));
+		}
+		Ok(self.motion_retarget_runtime.is_some())
+	}
+
+	/// 読み込んでおいた別の衣装へ、舞台に立ったまま差し替える。
+	pub(crate) fn swap_document(&mut self, prepared: PreparedDocumentScene, options: DocumentAttachOptions) -> Result<(), String> {
+		let previous = (self.document.take(), self.scene_meshes.take(), self.dynamics_sim.take());
+		// 前の体を手放すには 0.1 秒かかることがある。画面を止めないよう、裏で手放す。
+		// スレッドを作れなければ、この場で手放される。
+		let _ = std::thread::Builder::new()
+			.name("un-avatar-outfit-drop".to_string())
+			.spawn(move || drop(previous));
+		self.attach_prepared_document(prepared, options)?;
+		// 読み込む間に変えた揺れの設定を効かせる。
+		self.rebuild_runtime_dynamics();
+		Ok(())
 	}
 
 	fn start_motion_receivers(
@@ -11175,6 +12401,7 @@ impl GpuState {
 		generation: u64,
 	) -> Result<(), String> {
 		let Some(doc_arc) = self.document.as_ref().map(Arc::clone) else {
+			self.speech = None;
 			self.motion_retarget_runtime = None;
 			if vmc_address.is_some() {
 				eprintln!("un-avatar-renderer: --vmc-address は --gltf でモデルを読み込んだときに指定してください");
@@ -11185,37 +12412,41 @@ impl GpuState {
 			return Ok(());
 		};
 		let debug_vmc_log = debug_vmc && self.debug_log.is_enabled();
-		let (retarget_runtime, humanoid_keys_csv) = {
-			let rest_nodes = self.rest_nodes.as_ref().map(Arc::clone);
+		let humanoid_ok = self.refresh_motion_rig()?;
+		let humanoid_keys_csv = if debug_vmc_log && vmc_address.is_some() {
 			let d = doc_arc.read().map_err(|_| "document: RwLock poisoned".to_string())?;
-			(
-				rest_nodes.and_then(|rest_nodes| MotionRetargetRuntime::for_document(&d, rest_nodes)),
-				if debug_vmc_log && vmc_address.is_some() {
-					Some(humanoid_profile_keys_csv(d.runtime_model().humanoid_profile()))
-				} else {
-					None
-				},
-			)
+			Some(humanoid_profile_keys_csv(d.runtime_model().humanoid_profile()))
+		} else {
+			None
 		};
-		let humanoid_ok = retarget_runtime.is_some();
-		self.motion_retarget_runtime = retarget_runtime;
 		if let Some(addr) = vmc_address {
 			if humanoid_ok {
 				let humanoid_keys_csv = humanoid_keys_csv.unwrap_or_default();
 				let log = self.debug_log.clone();
+				let arm_pose_enabled = self.arm_pose_enabled.clone();
 				let motion_buffer_for_vmc = Arc::clone(&self.motion_buffer);
 				let receiver_generation = Arc::clone(&self.motion_receiver_generation);
 				std::thread::Builder::new()
 					.name("un-avatar-vmc".into())
 					.spawn(move || {
-						let mut marionette = match un_avatar_vmc::VmcMarionette::bind(addr) {
-							Ok(m) => m,
-							Err(e) => {
-								eprintln!("[un-avatar-vmc] bind FAILED addr={addr}: {e}");
-								if debug_vmc_log {
-									log.line("vmc", format!("bind_failed {addr}: {e}"));
-								}
+						// 前の受け取り口が閉じるまで、または、ほかのアプリが番号を空けるまで待つ。
+						let mut tried = 0u32;
+						let mut marionette = loop {
+							if receiver_generation.load(Ordering::Acquire) != generation {
 								return;
+							}
+							match un_avatar_vmc::VmcMarionette::bind(addr) {
+								Ok(m) => break m,
+								Err(e) => {
+									if tried == 20 {
+										eprintln!("[un-avatar-vmc] bind FAILED addr={addr}: {e}; waiting until it is free");
+										if debug_vmc_log {
+											log.line("vmc", format!("bind_failed {addr}: {e}"));
+										}
+									}
+									tried = tried.saturating_add(1);
+									std::thread::sleep(Duration::from_millis(if tried > 20 { 1000 } else { 50 }));
+								}
 							}
 						};
 						match marionette.local_addr() {
@@ -11244,7 +12475,19 @@ impl GpuState {
 										continue;
 									}
 									seq = seq.wrapping_add(1);
-									let frame = marionette.assemble_frame(seq, un_avatar_vmc::wall_clock_ns());
+									let mut frame = marionette.assemble_frame(seq, un_avatar_vmc::wall_clock_ns());
+									if arm_pose_enabled.load(Ordering::Relaxed) {
+										un_avatar_vmc::retain_observed_arms(&mut frame, &events);
+									}
+									// The VMC assembler snapshots cached values on every OSC event.
+									// A blink or heartbeat must not renew the last jaw observation.
+									if !events
+										.iter()
+										.any(|e| matches!(e, un_avatar_vmc::VmcEvent::BlendVal { name, .. } if speech::is_jaw(name)))
+										&& let Some(face) = &mut frame.face
+									{
+										face.expressions.retain(|e| !speech::is_jaw(&e.name));
+									}
 									motion_buffer_for_vmc.push_frame(frame);
 								}
 								Err(un_avatar_vmc::RecvApplyError::Io(e)) => {
@@ -11292,16 +12535,26 @@ impl GpuState {
 				}
 			}
 		}
+		{ self.motion_buffer.state.lock().map_err(|_|"motion lock")?.local=None; }
 		if unmotion_zenoh.enabled {
 			if humanoid_ok {
 				let subscriptions = unmotion_zenoh.effective_subscriptions();
 				let mut ids = BTreeSet::new();
-				let mut endpoints = BTreeSet::new();
+				let mut addresses = BTreeSet::new();
 				for subscription in &subscriptions {
-					ids.insert(subscription.normalized_id());
-					if let Some(endpoint) = subscription.connect_endpoint() {
-						endpoints.insert(endpoint);
-					}
+					let key = subscription.normalized_id();
+                    let route = un_motion_frame_link::host::Local::configured(&key).map_err(|e|e.to_string())?;
+                    if route.and_then(|r|r.subject) != subscription.subject_id {
+                        return Err("UNLink: subscription subject does not match the active route group".into());
+                    }
+                    ids.insert(key);
+					addresses.extend(subscription.address());
+				}
+				if let Some(input)=una_link::input::Input::open(&ids.iter().cloned().collect::<Vec<_>>(),
+					!addresses.is_empty()||subscriptions.iter().any(|s|s.lan_enabled)).map_err(|e|e.to_string())?{
+					self.motion_buffer.state.lock().map_err(|_|"motion lock")?.local=Some(input);
+					self.unmotion_zenoh_live=true;
+					return Ok(())
 				}
 				let strategies = ids
 					.into_iter()
@@ -11310,10 +12563,7 @@ impl GpuState {
 						..un_motion_frame_zenoh::ZenohTopicStrategy::default()
 					})
 					.collect::<Vec<_>>();
-				let mut config = un_motion_frame_zenoh::ZenohSessionConfig::default();
-				for endpoint in endpoints {
-					config = config.with_connect_endpoint(endpoint);
-				}
+				let single_subscription = strategies.len() == 1;
 				self.unmotion_zenoh_live = !strategies.is_empty();
 				let debug_log = self.debug_log.clone();
 				let motion_buffer = Arc::clone(&self.motion_buffer);
@@ -11323,7 +12573,14 @@ impl GpuState {
 					.name("un-avatar-zenoh-connect".into())
 					.spawn(move || -> Result<(), String> {
 						while receiver_generation.load(Ordering::Acquire) == generation {
-							match un_avatar_zenoh::UnAvatarZenohReceiver::declare_zenoh_many(&config, strategies.clone()) {
+							// 合言葉は窓が直すので、開くたびに読む。
+							let declared = un_avatar_zenoh::peers::Peers::load(&un_avatar_core::config_dir().join(un_avatar_zenoh::peers::FILE))
+								.and_then(|peers| peers.lan(addresses.clone()).map_err(|e| e.to_string()))
+								.and_then(|lan| {
+									un_avatar_zenoh::UnAvatarZenohReceiver::declare_zenoh_many(&lan, strategies.clone())
+										.map_err(|e| e.to_string())
+								});
+							match declared {
 								Ok(receivers) => {
 									if receiver_generation.load(Ordering::Acquire) != generation {
 										return Ok(());
@@ -11333,7 +12590,7 @@ impl GpuState {
 										let motion_buffer_for_zenoh = Arc::clone(&motion_buffer);
 										let received_frames_counter = Arc::clone(&received_frames);
 										let receiver_generation = Arc::clone(&receiver_generation);
-										let key_expr_for_log = strategy.subscribe_key_expr();
+										let key_expr_for_log = strategy.base_key_expr.clone();
 										eprintln!("[un-avatar-zenoh] subscribed key='{key_expr_for_log}'");
 										if log_for_recv.is_enabled() {
 											log_for_recv.line("unmotion_zenoh", format!("subscribed key={key_expr_for_log}"));
@@ -11357,7 +12614,9 @@ impl GpuState {
 													for item in frames {
 														last_seq = Some(item.frame.header.sequence);
 														motion_buffer_for_zenoh
-															.push_frame_with_queue_time(item.frame, Some(item.decoded_at));
+															.push_frame_with_queue_time(
+																item.frame, Some(item.decoded_at), single_subscription.then_some(key_expr_for_log.as_str()),
+															);
 													}
 													received = received.wrapping_add(1);
 													if log_for_recv.is_enabled() && (received == 1 || received.is_multiple_of(120)) {
@@ -11442,9 +12701,88 @@ impl GpuState {
 		self.motion_buffer.push_frame(frame);
 	}
 
+	// A remote command may request a reload but cannot supply a device or enable capture.
+	pub fn set_arm_pose(&mut self, pose: un_avatar_core::ArmPose) {
+		self.arm_pose.config = pose;
+		self.note_arms();
+	}
+
+	fn note_arms(&self) {
+		let wanted = self.arm_pose.config.mode != un_avatar_core::ArmPoseMode::Off || self.devices.active();
+		self.arm_pose_enabled.store(wanted, Ordering::Relaxed);
+	}
+
+	pub(crate) fn set_input_devices(&mut self, config: un_avatar_core::InputDevices) {
+		self.devices.configure(config);
+		self.note_arms();
+	}
+
+	pub fn reload_arm_pose(&mut self, path: Option<&std::path::Path>) {
+		if let Some(path) = path {
+			match crate::manifest::RendererManifest::load(path) {
+				Ok(m) => self.set_arm_pose(m.arm_pose),
+				Err(e) => eprintln!("arm pose: {e}"),
+			}
+		}
+	}
+
+	pub fn reload_lip_sync(&mut self, path: Option<&std::path::Path>) {
+		self.microphone.configure(
+			path.map(crate::manifest::RendererManifest::load)
+				.transpose()
+				.map(|m| m.and_then(|m| m.lip_sync).unwrap_or_default()),
+		);
+	}
+
+	fn can_use_microphone(&self) -> bool {
+		self.speech.is_some() && self.motion_apply_opts.apply_expressions && self.motion_retarget_runtime.is_some()
+	}
+
+	pub fn lip_sync_status(&self) -> Option<String> {
+		let supported = self.can_use_microphone();
+		let priority = self
+			.speech
+			.as_ref()
+			.filter(|_| supported)
+			.and_then(speech::Speech::microphone_priority);
+		// Network sources remain observable when local capture is disabled.
+		self.microphone
+			.status(supported, || priority)
+			.or_else(|| priority.map(String::from))
+	}
+
+	/// 視線を止める表情 (VRM 1.0 の `overrideLookAt`) を、目の骨にも効かせる。
+	fn hold_back_gaze(&mut self) {
+		if !self.gaze.can_hold_back() {
+			return;
+		}
+		let (Some(runtime), Some(document)) = (&self.motion_retarget_runtime, &self.document) else {
+			return;
+		};
+		let Ok(mut document) = document.write() else { return };
+		let eyes = [un_motion_frame::HumanoidBone::LeftEye, un_motion_frame::HumanoidBone::RightEye].map(|bone| {
+			let index = runtime.context.bone_node(bone)?;
+			Some((index, runtime.rest_nodes.get(index)?.transform))
+		});
+		let overrides = active_expression_overrides(self.disable_expression_morphs, &self.expression_overrides);
+		self.scene_pose_dirty |= self.gaze.hold_back(&mut document, overrides, eyes);
+	}
+
 	fn apply_pending_motion_frames(&mut self) {
+		let mic = self.microphone.read(self.can_use_microphone());
 		self.motion_buffer.take_pending_frames_into(&mut self.pending_motion_frames);
-		if self.pending_motion_frames.is_empty() {
+		if self.devices.active() {
+			self.devices.step(Instant::now());
+		}
+		self.arm_pose.reach = self.devices.reach();
+		self.arm_pose.over_camera = self.devices.over_camera();
+		if !self.arm_pose.active()
+			&& !self.idle.active()
+			&& !self.clips.active()
+			&& mic.is_none()
+			&& self.pending_motion_frames.is_empty()
+			&& !self.speech.as_ref().is_some_and(speech::Speech::active)
+		{
 			return;
 		}
 		let Some(retarget_runtime) = self.motion_retarget_runtime.as_ref() else {
@@ -11461,7 +12799,15 @@ impl GpuState {
 			return;
 		};
 		let should_log = self.debug_log.is_enabled() && self.debug_frame_seq.is_multiple_of(120);
-		for frame in &self.pending_motion_frames {
+		let now = Instant::now();
+		let has_eye = [un_motion_frame::HumanoidBone::LeftEye, un_motion_frame::HumanoidBone::RightEye]
+			.map(|bone| opts.apply_eye_bones && retarget_runtime.context.has_bone(bone));
+		// 重ねた姿を外した時も、手に付く物などを骨に合わせ直す。
+		let mut loose = self.clips.active() || self.idle.active();
+		self.clips.restore(&mut document);
+		self.idle.restore(&mut document);
+		for frame in &mut self.pending_motion_frames {
+			self.gaze.choose(frame, has_eye, opts.apply_expressions, now);
 			if should_log {
 				self.debug_log.line(
 					"motion",
@@ -11474,6 +12820,59 @@ impl GpuState {
 				);
 			}
 			retarget_runtime.apply_frame(&mut document, frame, opts);
+			self.arm_pose.observe(&document, &retarget_runtime.rest_nodes, frame);
+			self.hand_signs.observe(frame, Instant::now());
+			self.idle.note(frame);
+			loose = false;
+		}
+		if self.idle.active() {
+			let (heard, at) = self.motion_buffer.heard();
+			// 腕の形を選んでいれば、腕はそちらに任せる。
+			let arms = !self.arm_pose.active();
+			if let Some(mut frame) = self.idle.frame(&heard, at, arms, self.blink_playback.is_none()) {
+				if frame.eyes.is_some() {
+					self.gaze.choose_own(&mut frame, has_eye, opts.apply_expressions, now);
+				}
+				self.idle.keep(&document);
+				retarget_runtime.apply_frame(&mut document, &frame, opts);
+				loose = self.idle.mix(&mut document);
+			}
+			self.scene_pose_dirty = true;
+		}
+		if self.arm_pose.apply(&mut document, &retarget_runtime.rest_nodes) {
+			loose = true;
+			self.scene_pose_dirty = true;
+		}
+		if opts.apply_expressions
+			&& let Some(speech) = &mut self.speech
+		{
+			if self.motion_buffer.state.lock().is_ok_and(|s| s.local.as_ref().is_some_and(|i| !i.has(un_motion_frame::live::Channel::Voice))) {
+				speech.release_remote_mic();
+			}
+			self.scene_pose_dirty |= speech.update(&mut document, &self.pending_motion_frames, mic);
+		}
+		if self.clips.active() {
+			if self.clips.step(now) {
+				let eyes = [un_motion_frame::HumanoidBone::LeftEye, un_motion_frame::HumanoidBone::RightEye].map(|bone| retarget_runtime.context.bone_node(bone));
+				let gaze = &mut self.gaze;
+				for face in self.clips.lay(&mut document, &retarget_runtime.rest_nodes, eyes) {
+					self.clips.face(&mut document, face, eyes, |document, mut frame| {
+						if frame.eyes.is_some() {
+							gaze.choose_own(&mut frame, has_eye, opts.apply_expressions, now);
+						}
+						retarget_runtime.apply_frame(document, &frame, opts);
+					});
+				}
+				loose = true;
+			}
+			self.scene_pose_dirty = true;
+		}
+		if loose {
+			// 拘束で付いて動く部品を、決まった骨に合わせ直す。
+			retarget_runtime.apply_frame(&mut document, &un_motion_frame::UNMotionFrame::new(0), opts);
+		}
+		if self.pending_motion_frames.is_empty() {
+			return;
 		}
 		let changed_runtime_parameters = apply_motion_signal_runtime_parameters_with_names(
 			&mut document,
@@ -11750,12 +13149,22 @@ impl GpuState {
 		if !wardrobe_transition_only {
 			self.push_synthetic_head_motion_frame();
 			self.apply_pending_motion_frames();
+			self.hold_back_gaze();
+			if let (Some(start), Some(document), Some(rest)) = (self.accessory_start, &self.document, &self.rest_nodes)
+				&& let Ok(mut doc) = document.write()
+			{
+				self.scene_pose_dirty |= advance_accessories(&mut doc, rest, start.elapsed().as_secs_f64());
+			}
 		}
 		let motion_apply_ms = t_motion0.elapsed().as_secs_f32() * 1000.0;
 		let t_dynamics0 = Instant::now();
 		let mut dynamics_profile = DynamicsStepProfile::default();
 		if !wardrobe_transition_only {
 			if let (Some(doc_arc), Some(sim)) = (&self.document, &mut self.dynamics_sim) {
+				if let Some(elapsed) = self.breeze {
+					sim.push(breeze_at(elapsed), dt);
+					self.breeze = Some(elapsed + dt).filter(|t| *t < BREEZE_SECONDS);
+				}
 				if let Ok(mut doc) = doc_arc.write() {
 					if let Some(runtime) = doc.runtime_scene_and_dynamics_mut() {
 						if self.dynamics_profile_enabled {
@@ -11763,13 +13172,22 @@ impl GpuState {
 						} else {
 							sim.step_runtime_dynamics(runtime.scene, runtime.dynamics.as_readonly(), dt);
 						}
+						if let Some(rest) = &self.rest_nodes {
+							apply_constraints_after_dynamics(runtime.scene, rest);
+						}
 					}
 				}
 			}
 		}
 		let dynamics_step_ms = t_dynamics0.elapsed().as_secs_f32() * 1000.0;
 
-		let draw_scene = !wardrobe_transition_only && self.scene_meshes.as_ref().is_some_and(|m| !m.is_empty());
+		// A visibility key can hide the last mesh. Still process the next
+		// document change so a later key can bring the scene back.
+		let draw_scene = !wardrobe_transition_only
+			&& self
+				.scene_meshes
+				.as_ref()
+				.is_some_and(|m| !m.is_empty() || self.document_revision.load(Ordering::Acquire) != self.applied_document_revision);
 		let use_spout = {
 			#[cfg(windows)]
 			{
@@ -11818,18 +13236,24 @@ impl GpuState {
 		} else {
 			None
 		};
+		let frame = match frame.map(|f| ((f.texture.width(), f.texture.height()), f)) {
+			Some(((width, height), stale)) if width > 0 && height > 0 && (width, height) != (self.config.width, self.config.height) => {
+				let s = window.inner_size();
+				// 借りた絵を返してからでないと、大きさを変えられない。
+				drop(stale);
+				self.resize(if s.width == 0 { width } else { s.width }, if s.height == 0 { height } else { s.height });
+				if !use_spout {
+					return None;
+				}
+				None
+			}
+			frame => frame.map(|(_, f)| f),
+		};
 		let surface_acquire_ms = t_surface0.elapsed().as_secs_f32() * 1000.0;
 		let swap_view = if let Some(frame) = frame.as_ref() {
 			let frame_width = frame.texture.width();
 			let frame_height = frame.texture.height();
 			if frame_width == 0 || frame_height == 0 {
-				return None;
-			}
-			if frame_width != self.config.width || frame_height != self.config.height {
-				let s = window.inner_size();
-				let width = if s.width == 0 { frame_width } else { s.width };
-				let height = if s.height == 0 { frame_height } else { s.height };
-				self.resize(width, height);
 				return None;
 			}
 			Some(frame.texture.create_view(&wgpu::TextureViewDescriptor::default()))
@@ -11925,8 +13349,11 @@ impl GpuState {
 		let draw_contact_shadow = draw_scene && self.contact_shadow.is_enabled();
 		let draw_contact_shadow_in_main = draw_contact_shadow && !use_avatar_outline;
 		let document_revision = self.document_revision.load(Ordering::Acquire);
+		self.advance_fx_blends(Instant::now());
 		let expression_overrides_changed = self.expression_overrides_revision != self.applied_expression_overrides_revision;
+		self.scene_pose_dirty |= self.hand_signs.due(Instant::now());
 		let scene_pose_may_change = self.scene_pose_dirty
+			|| self.blink_playback.as_ref().is_some_and(|blink| blink.due(Instant::now()))
 			|| self.dynamics_sim.is_some()
 			|| document_revision != self.applied_document_revision
 			|| expression_overrides_changed;
@@ -11938,6 +13365,18 @@ impl GpuState {
 				self.scene_pose_dirty = false;
 			}
 		}
+		if draw_scene && let Some(meshes) = &mut self.scene_meshes {
+			let now = Instant::now();
+			let overrides = self.visibility_playback.values().flat_map(|track| {
+				let elapsed = now.saturating_duration_since(track.started).as_secs_f32();
+				track
+					.dissolves
+					.iter()
+					.filter_map(move |d| sample_60hz(&d.samples_60hz, elapsed).map(|z| (d.node_index, z)))
+			});
+			meshes.update_dissolve_overrides(&self.queue, overrides);
+		}
+		self.update_particles(draw_scene);
 		let draw_state_refresh_ms = t_draw_state0.elapsed().as_secs_f32() * 1000.0;
 		let draw_doc_lock_ms = if world_scratch_current { self.last_draw_doc_lock_ms } else { 0.0 };
 		let draw_expression_select_ms = if world_scratch_current {
@@ -11968,7 +13407,7 @@ impl GpuState {
 		}
 		let bone_collider_debug_ms = t_collider_debug0.elapsed().as_secs_f32() * 1000.0;
 		if draw_contact_shadow {
-			self.ensure_contact_shadow_pipeline();
+			self.ensure_contact_shadow_pipeline(use_avatar_outline);
 		}
 		if self.show_axes {
 			self.ensure_axes_pipeline();
@@ -12024,6 +13463,7 @@ impl GpuState {
 		if draw_scene {
 			if let Some(sm) = &self.scene_meshes {
 				sm.encode_compute_fur_cards(&mut encoder);
+				sm.encode_received_shadow(&mut encoder);
 			}
 		}
 
@@ -12042,6 +13482,8 @@ impl GpuState {
 		} else {
 			clear_color
 		};
+		let backdrop_alpha = scene_clear_color.a;
+		let scene_clear_color = crate::post_process::outline_clear(scene_clear_color, use_post && use_avatar_outline);
 
 		if draw_scene && needs_screen_refraction {
 			let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -12139,6 +13581,7 @@ impl GpuState {
 					pass.draw(0..self.bone_collider_vertex_count, 0..1);
 				}
 			}
+			self.draw_particles(&mut pass);
 			if let Some(billboard) = frame_role.wardrobe_transition_billboard() {
 				self.draw_wardrobe_billboard(&mut pass, billboard);
 			}
@@ -12197,6 +13640,7 @@ impl GpuState {
 					pass.draw(0..self.bone_collider_vertex_count, 0..1);
 				}
 			}
+			self.draw_particles(&mut pass);
 			if let Some(billboard) = frame_role.wardrobe_transition_billboard() {
 				self.draw_wardrobe_billboard(&mut pass, billboard);
 			}
@@ -12212,6 +13656,9 @@ impl GpuState {
 		if use_post {
 			{
 				let post = self.post_process.as_mut().expect("post target is initialized");
+				if let Some(msaa) = self.msaa_target.as_ref().filter(|_| use_msaa && use_ssao) {
+					post.encode_depth_resolve(&self.device, &mut encoder, msaa);
+				}
 				match self.aa {
 					AaMode::Fxaa => post.encode_fxaa(
 						&self.device,
@@ -12231,29 +13678,15 @@ impl GpuState {
 						self.bloom,
 						self.ssao,
 					),
-					AaMode::Off | AaMode::Msaa => {
-						if use_color_adjust || use_bloom || use_ssao {
-							post.encode_color_adjust(
-								&self.device,
-								&self.queue,
-								&mut encoder,
-								final_target_view,
-								self.environment_color,
-								self.bloom,
-								self.ssao,
-							);
-						} else {
-							post.encode_fxaa(
-								&self.device,
-								&self.queue,
-								&mut encoder,
-								final_target_view,
-								self.environment_color,
-								self.bloom,
-								self.ssao,
-							);
-						}
-					}
+					AaMode::Off | AaMode::Msaa => post.encode_color_adjust(
+						&self.device,
+						&self.queue,
+						&mut encoder,
+						final_target_view,
+						self.environment_color,
+						self.bloom,
+						self.ssao,
+					),
 				}
 			}
 			if draw_contact_shadow && use_avatar_outline {
@@ -12294,6 +13727,7 @@ impl GpuState {
 					final_target_view,
 					self.avatar_outline,
 					width_px,
+					backdrop_alpha,
 				);
 			}
 		}
@@ -12428,6 +13862,60 @@ fn create_depth(device: &wgpu::Device, width: u32, height: u32) -> (wgpu::Textur
 	});
 	let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 	(texture, view)
+}
+
+/// 「いまの姿」を描く先。大きさや画質の設定が変わるまで使い回す。
+struct PreviewTarget {
+	size: (u32, u32),
+	format: wgpu::TextureFormat,
+	samples: u32,
+	texture: wgpu::Texture,
+	view: wgpu::TextureView,
+	msaa: Option<crate::post_process::MsaaTarget>,
+	post: Option<PostProcess>,
+	depth_view: wgpu::TextureView,
+	staging: wgpu::Buffer,
+	row_bytes: u32,
+	pending: Option<crate::preview::ReadbackState>,
+}
+
+impl PreviewTarget {
+	fn new(device: &wgpu::Device, size: (u32, u32), format: wgpu::TextureFormat, samples: u32) -> Self {
+		let texture = device.create_texture(&wgpu::TextureDescriptor {
+			label: Some("preview-target"),
+			size: wgpu::Extent3d {
+				width: size.0,
+				height: size.1,
+				depth_or_array_layers: 1,
+			},
+			mip_level_count: 1,
+			sample_count: 1,
+			dimension: wgpu::TextureDimension::D2,
+			format,
+			usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+			view_formats: &[],
+		});
+		let row_bytes = (size.0 * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+		let staging = device.create_buffer(&wgpu::BufferDescriptor {
+			label: Some("preview-staging"),
+			size: u64::from(row_bytes) * u64::from(size.1),
+			usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+			mapped_at_creation: false,
+		});
+		Self {
+			size,
+			format,
+			samples,
+			view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
+			texture,
+			msaa: (samples > 1).then(|| crate::post_process::MsaaTarget::new(device, size.0, size.1, format, samples)),
+			post: None,
+			depth_view: create_depth(device, size.0, size.1).1,
+			staging,
+			row_bytes,
+			pending: None,
+		}
+	}
 }
 
 fn stencil_clear_ops() -> wgpu::Operations<u32> {
@@ -13535,6 +15023,47 @@ mod tests {
 		);
 	}
 
+	#[test]
+	fn accessory_loop_wraps_without_scale_drift_and_skips_hidden_parent() {
+		use un_avatar_core::{UnaAccessoryLoop, UnaAccessorySamples, UnaDocument, UnaSceneSnapshot};
+		let rest = vec![
+			test_scene_node_with_transform("parent", Mat4::IDENTITY, vec![1]),
+			test_scene_node_with_transform("bone", Mat4::from_scale(Vec3::splat(2.0)), vec![]),
+		];
+		let mut doc = UnaDocument {
+			scene: Some(UnaSceneSnapshot {
+				nodes: rest.clone(),
+				..Default::default()
+			}),
+			..Default::default()
+		};
+		for samples in [
+			UnaAccessorySamples::Translation(vec![[0.0; 3], [1.0; 3], [0.0; 3]]),
+			UnaAccessorySamples::Rotation(vec![
+				glam::Quat::IDENTITY.to_array(),
+				glam::Quat::from_rotation_y(1.0).to_array(),
+				glam::Quat::IDENTITY.to_array(),
+			]),
+		] {
+			doc.runtime_state.accessory_loops.push(UnaAccessoryLoop {
+				ancestors: vec![0],
+				node_index: 1,
+				seconds: 2.0,
+				samples,
+			});
+		}
+		for t in [0.5, 2.5, 2000.5] {
+			assert!(super::advance_accessories(&mut doc, &rest, t));
+			let m = Mat4::from_cols_array(&doc.scene.as_ref().unwrap().nodes[1].transform);
+			assert!(m.abs_diff_eq(
+				Mat4::from_scale_rotation_translation(Vec3::splat(2.0), glam::Quat::from_rotation_y(0.5), Vec3::splat(0.5)),
+				1e-5
+			));
+		}
+		doc.scene.as_mut().unwrap().nodes[0].visible = false;
+		assert!(!super::advance_accessories(&mut doc, &rest, 1.0));
+	}
+
 	fn test_scene_node_with_transform(name: &str, transform: Mat4, children: Vec<usize>) -> UnaSceneNode {
 		UnaSceneNode {
 			name: Some(name.to_string()),
@@ -14365,6 +15894,63 @@ mod tests {
 		let path = menu_graph_node_path(&nodes, 0);
 		assert!(path.truncated);
 		assert_eq!(path.labels, vec!["B".to_string(), "A".to_string()]);
+	}
+
+	#[test]
+	fn merged_menu_nested_controls_and_visibility_timing() {
+		use super::modular_avatar_external_menu_component_summaries;
+		let component = json!({"fields":{"menuToAppend":{"controls":[{"name":"Props","type":"SubMenu",
+			"subMenu":{"controls":[{"name":"Book","type":"Toggle","parameter":"Use","value":1}]}}]}}});
+		let items = modular_avatar_external_menu_component_summaries(&component, 0);
+		assert_eq!(items[1].menu_key, "external:0:0:0");
+		assert_eq!(items[1].parameter_name.as_deref(), Some("Use"));
+	}
+
+	#[test]
+	fn dissolve_interpolates_and_releases_the_draw_override() {
+		use super::sample_60hz;
+		let samples = [-0.5, 0.5, 0.0];
+		assert_eq!(sample_60hz(&samples, 0.0), Some(-0.5));
+		assert_eq!(sample_60hz(&samples, 0.5 / 60.0), Some(0.0));
+		assert_eq!(sample_60hz(&samples, 2.0 / 60.0), Some(0.0));
+		assert_eq!(sample_60hz(&samples, 3.0 / 60.0), None);
+		assert_eq!(sample_60hz(&[], 0.0), None);
+	}
+
+	#[test]
+	fn visibility_key_runs_at_boundary_and_retires() {
+		use super::{VisibilityPlayback, advance_visibility};
+		let started = std::time::Instant::now();
+		let mut doc = UnaDocument {
+			scene: Some(UnaSceneSnapshot {
+				nodes: vec![test_scene_node(vec![])],
+				..Default::default()
+			}),
+			..Default::default()
+		};
+		doc.scene.as_mut().unwrap().nodes[0].visible = false;
+		let mut tracks = BTreeMap::from([(
+			"Use".into(),
+			VisibilityPlayback {
+				trails: Vec::new(),
+				dissolves: Vec::new(),
+				started,
+				next: 0,
+				keys: vec![un_avatar_core::UnaVisibilityKey {
+					seconds: 1.0,
+					node_index: 0,
+					visible: true,
+				}],
+			},
+		)]);
+		assert!(!advance_visibility(&mut tracks, &mut doc, started));
+		assert!(advance_visibility(
+			&mut tracks,
+			&mut doc,
+			started + std::time::Duration::from_secs(1)
+		));
+		assert!(doc.scene.unwrap().nodes[0].visible);
+		assert!(tracks.is_empty());
 	}
 
 	#[test]
@@ -15364,7 +16950,7 @@ mod tests {
 
 	#[test]
 	fn high_capability_liltoon_texture_budget_covers_highest_mesh_binding() {
-		assert_eq!(HIGH_CAPABILITY_LILTOON_SAMPLED_TEXTURES_PER_STAGE, 56);
+		assert_eq!(HIGH_CAPABILITY_LILTOON_SAMPLED_TEXTURES_PER_STAGE, 57);
 	}
 
 	#[test]
@@ -15462,5 +17048,245 @@ mod tests {
 	#[test]
 	fn transparent_alpha_mode_uses_straight_alpha_when_premultiplied_is_missing() {
 		assert_eq!(transparent_alpha_mode(&[Auto, Opaque, PostMultiplied]), PostMultiplied);
+	}
+
+	#[test]
+	fn compute_scene_world_bounds_handles_rigid_skinned_and_hidden_nodes() {
+		use un_avatar_core::{UnaMeshBuffers, UnaSceneNode, UnaSceneSnapshot, UnaSkin};
+		let identity = Mat4::IDENTITY.to_cols_array();
+		let make_mesh = |positions: Vec<[f32; 3]>, joints: Option<Vec<[u16; 4]>>, weights: Option<Vec<[f32; 4]>>| UnaMeshBuffers {
+			name: None,
+			vertex_payload_id: None,
+			positions,
+			normals: None,
+			tangents: None,
+			tex_coords_0: None,
+			tex_coords_1: None,
+			tex_coords_2: None,
+			tex_coords_3: None,
+			colors_0: None,
+			joints,
+			weights,
+			indices: None,
+			material_index: None,
+			morph_targets: Vec::new(),
+			morph_target_names: Vec::new(),
+			default_morph_weights: Vec::new(),
+		};
+		let mesh_rigid = vec![make_mesh(vec![[0.0, 0.0, 0.0], [0.2, 0.7, 0.1]], None, None)];
+		let mesh_hidden = vec![make_mesh(vec![[-10.0, -10.0, -10.0], [10.0, 10.0, 10.0]], None, None)];
+		let mesh_skinned = vec![make_mesh(
+			vec![[0.0, 0.0, 0.0]],
+			Some(vec![[0, 0, 0, 0]]),
+			Some(vec![[1.0, 0.0, 0.0, 0.0]]),
+		)];
+		let scene = UnaSceneSnapshot {
+			meshes: vec![mesh_rigid, mesh_hidden, mesh_skinned],
+			materials: Vec::new(),
+			images: Vec::new(),
+			lighting: None,
+			image_sources: Vec::new(),
+			skins: vec![UnaSkin {
+				joint_nodes: vec![2],
+				inverse_bind_matrices: vec![identity],
+				skeleton_node: Some(2),
+			}],
+			nodes: vec![
+				UnaSceneNode {
+					name: Some("root_rigid".into()),
+					source_node_id: None,
+					resolved_node_id: None,
+					visible: true,
+					transform: identity,
+					children: Vec::new(),
+					mesh: Some(0),
+					skin: None,
+					probe_anchor_node: None,
+					local_bounds: None,
+				},
+				UnaSceneNode {
+					name: Some("hidden".into()),
+					source_node_id: None,
+					resolved_node_id: None,
+					visible: false,
+					transform: identity,
+					children: Vec::new(),
+					mesh: Some(1),
+					skin: None,
+					probe_anchor_node: None,
+					local_bounds: None,
+				},
+				UnaSceneNode {
+					name: Some("joint".into()),
+					source_node_id: None,
+					resolved_node_id: None,
+					visible: true,
+					transform: Mat4::from_translation(Vec3::new(0.0, 1.2, 0.0)).to_cols_array(),
+					children: Vec::new(),
+					mesh: None,
+					skin: None,
+					probe_anchor_node: None,
+					local_bounds: None,
+				},
+				UnaSceneNode {
+					name: Some("skinned".into()),
+					source_node_id: None,
+					resolved_node_id: None,
+					visible: true,
+					transform: identity,
+					children: Vec::new(),
+					mesh: Some(2),
+					skin: Some(0),
+					probe_anchor_node: None,
+					local_bounds: None,
+				},
+			],
+			roots: vec![0, 1, 2, 3],
+			node_constraints: Vec::new(),
+			asset_group_ownership: Vec::new(),
+		};
+		let world = vec![
+			Mat4::IDENTITY,
+			Mat4::IDENTITY,
+			Mat4::from_translation(Vec3::new(0.0, 1.2, 0.0)),
+			Mat4::IDENTITY,
+		];
+		let (min, max) = super::compute_scene_world_bounds(&scene, &world).expect("valid bounds");
+		assert!((min - Vec3::ZERO).length() < 1e-5);
+		assert!((max - Vec3::new(0.2, 1.2, 0.1)).length() < 1e-5);
+	}
+}
+
+fn compute_scene_world_bounds(scene: &un_avatar_core::UnaSceneSnapshot, world: &[Mat4]) -> Option<(Vec3, Vec3)> {
+	if scene.nodes.is_empty() || world.len() < scene.nodes.len() {
+		return None;
+	}
+	let mut visible = vec![false; scene.nodes.len()];
+	let roots = un_avatar_core::resolved_scene_roots(&scene.nodes, &scene.roots);
+	let mut stack: Vec<usize> = roots.iter().copied().collect();
+	while let Some(idx) = stack.pop() {
+		let Some(node) = scene.nodes.get(idx) else { continue };
+		if !node.visible || visible[idx] {
+			continue;
+		}
+		visible[idx] = true;
+		for &child in &node.children {
+			if child < scene.nodes.len() && !visible[child] {
+				stack.push(child);
+			}
+		}
+	}
+	let mut min = Vec3::splat(f32::INFINITY);
+	let mut max = Vec3::splat(f32::NEG_INFINITY);
+	let mut any = false;
+	for (node_idx, node) in scene.nodes.iter().enumerate() {
+		if !visible[node_idx] {
+			continue;
+		}
+		let Some(mesh_idx) = node.mesh else { continue };
+		let Some(primitives) = scene.meshes.get(mesh_idx) else { continue };
+		let node_world = world[node_idx];
+		let joint_mats: Option<Vec<Mat4>> = node.skin.and_then(|skin_idx| {
+			let skin = scene.skins.get(skin_idx)?;
+			let count = skin.joint_nodes.len().min(skin.inverse_bind_matrices.len());
+			if count == 0 {
+				return None;
+			}
+			let mut mats = Vec::with_capacity(count);
+			for j in 0..count {
+				let jn = skin.joint_nodes[j];
+				let jw = world.get(jn).copied().unwrap_or(Mat4::IDENTITY);
+				let ibm = Mat4::from_cols_array(&skin.inverse_bind_matrices[j]);
+				mats.push(jw * ibm);
+			}
+			Some(mats)
+		});
+		for prim in primitives {
+			let skinned = joint_mats.as_deref().filter(|_| {
+				prim.joints.as_ref().is_some_and(|j| j.len() == prim.positions.len())
+					&& prim.weights.as_ref().is_some_and(|w| w.len() == prim.positions.len())
+			});
+			for (vi, pos) in prim.positions.iter().enumerate() {
+				let p = Vec3::from_array(*pos);
+				let wp = if let Some(jm) = skinned {
+					let joints = prim.joints.as_ref().unwrap()[vi];
+					let weights = prim.weights.as_ref().unwrap()[vi];
+					let mut acc = Vec3::ZERO;
+					let mut wsum = 0.0f32;
+					for k in 0..4 {
+						let w = weights[k];
+						if w <= 0.0 || !w.is_finite() {
+							continue;
+						}
+						if let Some(m) = jm.get(joints[k] as usize) {
+							acc += m.transform_point3(p) * w;
+							wsum += w;
+						}
+					}
+					if wsum > 1e-6 { acc / wsum } else { node_world.transform_point3(p) }
+				} else {
+					node_world.transform_point3(p)
+				};
+				if wp.is_finite() {
+					min = min.min(wp);
+					max = max.max(wp);
+					any = true;
+				}
+			}
+		}
+	}
+	any.then_some((min, max))
+}
+
+#[path = "arm_pose.rs"]
+mod arm_pose;
+#[path = "devices_draw.rs"]
+mod devices_draw;
+#[path = "input_devices.rs"]
+pub(crate) mod input_devices;
+#[path = "speech.rs"]
+mod speech;
+
+#[cfg(test)]
+#[test]
+#[ignore = "synthetic UNLink host, requires private endpoint"]
+fn unlink_process() {
+	let buffer = MotionControlBuffer::default();
+	let spec: crate::options::UnmotionZenohSubscriptionOptions =
+		serde_json::from_str(&std::env::var("UNLINK_INPUT").unwrap()).unwrap();
+	let saved = toml::to_string(&spec).unwrap();
+	let read: crate::options::UnmotionZenohSubscriptionOptions = toml::from_str(&saved).unwrap();
+	assert_eq!(read, spec);
+	let topic = read.normalized_id();
+	assert_eq!(
+		un_motion_frame_link::host::Local::configured(&topic).unwrap().unwrap().subject,
+		read.subject_id
+	);
+	let mut keys = vec![topic];
+	if read.subject_id.is_none() {
+		keys.push("lip".into());
+	}
+	let input = una_link::input::Input::open(&keys, false).unwrap().unwrap();
+	buffer.state.lock().unwrap().local = Some(input);
+	let mut frames = Vec::new();
+	println!("LINK ready");
+	for line in std::io::stdin().lines() {
+		if line.unwrap() == "quit" {
+			break;
+		}
+		buffer.take_pending_frames_into(&mut frames);
+		let head = frames
+			.iter()
+			.find_map(|f| f.face.as_ref()?.head.as_ref()?.rotation)
+			.map(|q| if q.y < 0. { "left" } else { "right" })
+			.unwrap_or("-");
+		let eyes = frames.iter().any(|f| f.eyes.is_some());
+		let smile = frames.iter().any(|f| f.face.as_ref().is_some_and(|v| !v.expressions.is_empty()));
+		let mouth = frames
+			.iter()
+			.find_map(|f| f.mouth.as_ref())
+			.map(|m| format!("{:?}", m.state))
+			.unwrap_or_default();
+		println!("LINK {head} {eyes} {smile} {mouth}");
 	}
 }

@@ -1,25 +1,12 @@
 //! このパッケージの `sample-io-plugin` バイナリと [`un_avatar_plugin_host::PluginChild`] の結合テスト。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use un_avatar_io::{ExportResult, ImportResult, ReportStatus, UnaDocument};
 use un_avatar_plugin_host::{PROTOCOL_VERSION, PluginChild};
 
 fn sample_exe() -> PathBuf {
-	let key = "CARGO_BIN_EXE_sample_io_plugin";
-	if let Some(p) = std::env::var_os(key) {
-		let pb = PathBuf::from(p);
-		if pb.is_file() {
-			return pb;
-		}
-	}
-	let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
-	let file = if cfg!(windows) {
-		"sample-io-plugin.exe"
-	} else {
-		"sample-io-plugin"
-	};
-	Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target").join(profile).join(file)
+	PathBuf::from(env!("CARGO_BIN_EXE_sample-io-plugin"))
 }
 
 #[test]

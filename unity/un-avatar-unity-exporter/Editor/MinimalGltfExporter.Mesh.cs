@@ -208,7 +208,7 @@ namespace UNAvatar.UnityExporter
                     return existing;
                 }
 
-                var baseColor = ReadColor(material, "_BaseColor", ReadColor(material, "_Color", Color.white));
+                var baseColor = BaseColorOf(material);
                 var pbr = new Dictionary<string, object>
                 {
                     ["baseColorFactor"] = FloatArray(baseColor.r, baseColor.g, baseColor.b, baseColor.a),
@@ -216,10 +216,10 @@ namespace UNAvatar.UnityExporter
                     ["roughnessFactor"] = 1.0f - ReadFloat(material, "_Glossiness", 0.5f)
                 };
 
-                var mainTex = ReadTexture(material, "_BaseMap") ?? ReadTexture(material, "_MainTex");
+                var mainTextureProperty = MainTextureProperty(material);
+                var mainTex = ReadTexture(material, mainTextureProperty);
                 if (mainTex != null)
                 {
-                    var mainTextureProperty = HasProperty(material, "_BaseMap") ? "_BaseMap" : "_MainTex";
                     var textureIndex = ExportTexture(mainTex);
                     if (textureIndex >= 0)
                     {

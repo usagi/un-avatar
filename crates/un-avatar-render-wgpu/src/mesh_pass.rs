@@ -14,9 +14,10 @@ use glam::{Mat4, Vec2, Vec3, Vec4};
 use half::f16;
 use serde::Serialize;
 use un_avatar_core::{
-	UnaAlphaMode, UnaColorFactorColorSpace, UnaCullMode, UnaExpressionCatalog, UnaExpressionWeights, UnaImageRgba, UnaImageSourceMetadata,
-	UnaLilToonLikeMaterial, UnaLilToonLikeStencilState, UnaMaterialPbr, UnaMeshBuffers, UnaMtoonOutlineWidthMode, UnaSceneSnapshot,
-	UnaShadingModel, UnaTextureFilterMode, UnaTextureSampler, UnaTextureWrapMode,
+	UnaAlphaMode, UnaColorFactorColorSpace, UnaCullMode, UnaExpressionCatalog, UnaExpressionMaterialBind, UnaExpressionRules,
+	UnaExpressionWeights, UnaImageRgba, UnaImageSourceMetadata, UnaLilToonLikeMaterial, UnaLilToonLikeStencilState, UnaMaterialPbr,
+	UnaMeshBuffers, UnaMtoonOutlineWidthMode, UnaSceneSnapshot, UnaShadingModel, UnaTextureFilterMode, UnaTextureSampler,
+	UnaTextureWrapMode, apply_expression_material_binds,
 };
 use un_avatar_skeleton::{
 	DynamicsCategoryDefinition, DynamicsMeshClothAssistConfig, DynamicsMeshClothAssistJointRole, DynamicsMeshClothAssistVertex,
@@ -204,7 +205,7 @@ impl MeshPipelineRenderState {
 		Self {
 			color_blend: None,
 			color_write_mask: wgpu::ColorWrites::ALL,
-			depth_write: false,
+			depth_write: true,
 			depth_compare: wgpu::CompareFunction::Less,
 			stencil: MaterialStencilState::default(),
 			cull_mode: Some(wgpu::Face::Front),
@@ -221,6 +222,10 @@ impl MeshPipelineRenderState {
 	fn with_material_render_state(mut self, key: DrawPipelineKey) -> Self {
 		self.stencil = key.stencil;
 		self.color_write_mask = color_writes_from_unity_mask(key.color_mask);
+		self.depth_compare = depth_compare_from_unity(key.ztest);
+		if let Some(blend) = key.blend {
+			self.color_blend = Some(blend.to_wgpu());
+		}
 		self
 	}
 
@@ -238,6 +243,11 @@ const SHADER_COMPUTE_FUR_CARDS: &str = include_str!("../shaders/compute_fur_card
 const MAT_UNTOON_GEM_PROFILE: u32 = 8192;
 const MAT_UNTOON_REFRACTION_PROFILE: u32 = 16384;
 const MAT_UNTOON_ADDITIVE_BLEND: u32 = 32768;
+const MAT_LILTOON_SOURCE: u32 = 65536;
+const MAT_FUR_CULL_FRONT: u32 = 131_072;
+const MAT_FUR_CULL_BACK: u32 = 262_144;
+const MAT_MTOON: u32 = 524_288;
+const MAT_MTOON_V0: u32 = 1_048_576;
 
 fn mesh_shader_source_for_tier(variant_tier: MeshShaderVariantTier) -> Cow<'static, str> {
 	match variant_tier {
@@ -270,6 +280,7 @@ fn create_mesh_shader_module_for_features(
 fn baseline_fallback_mesh_shader_source() -> String {
 	let mut shader = SHADER_MESH.to_string();
 	for snippet in [
+		"@group(0) @binding(4) var received_shadow_tex: texture_depth_2d;\n",
 		"@group(1) @binding(24) var shadow_border_mask_tex: texture_2d<f32>;\n",
 		"@group(1) @binding(25) var shadow_blur_mask_tex: texture_2d<f32>;\n",
 		"@group(1) @binding(26) var shadow_border_mask_samp: sampler;\n",
@@ -314,6 +325,7 @@ fn baseline_fallback_mesh_shader_source() -> String {
 	] {
 		shader = shader.replace(snippet, "");
 	}
+	shader = shader.replace("textureLoad(received_shadow_tex, corner + vec2<i32>(x - 1, y - 1), 0)", "1.0");
 	shader = shader.replace(
 		"let main_color_adjust_mask = textureSample(main_color_adjust_mask_tex, base_samp, uv).r;",
 		"let main_color_adjust_mask = 1.0;",
@@ -549,13 +561,17 @@ struct MeshFrameGpu {
 	sh_c: [f32; 4],
 	time_params: [f32; 4],
 	audio_link_params: [f32; 4],
-	_pad: [[f32; 4]; 2],
+	/// On, texel in metres, texels across.
+	shadow_params: [f32; 4],
+	shadow_view_proj: [[f32; 4]; 4],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct MeshDrawTransformGpu {
 	model: [[f32; 4]; 4],
+	/// What Unity calls the object's matrix: a skinned mesh takes that of its root bone.
+	object: [[f32; 4]; 4],
 }
 
 /// `params.x` = 未使用（シェーディングはフラグメントエントリ別パイプラインで選択。0 固定）。
@@ -574,7 +590,7 @@ struct MeshDrawMaterialGpu {
 	backface_color: [f32; 4],
 	params: [f32; 4],
 	shade_color: [f32; 4],
-	shading_params: [f32; 4],
+	mtoon_params: [f32; 4],
 	shadow_params: [f32; 4],
 	shadow_ext_params: [f32; 4],
 	shadow_ao_params: [f32; 4],
@@ -690,6 +706,7 @@ struct MeshDrawMaterialGpu {
 	outline_lit_color: [f32; 4],
 	outline_lit_params: [f32; 4],
 	outline_ext_params: [f32; 4],
+	outline_tex_hsvg: [f32; 4],
 	alpha_mask_params: [f32; 4],
 	fur_params: [f32; 4],
 	fur_vector_params: [f32; 4],
@@ -703,6 +720,7 @@ struct MeshDrawMaterialGpu {
 	transparency_params: [f32; 4],
 	material_ext_params: [f32; 4],
 	light_direction_override: [f32; 4],
+	fake_shadow_vector: [f32; 4],
 	emissive_factor: [f32; 4],
 	uv_anim_params: [f32; 4],
 	uv_offset_scale: [f32; 4],
@@ -790,9 +808,9 @@ struct SharedMorphDeltaResources {
 	target_count: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<MeshFrameGpu>() == 368);
-const _: () = assert!(std::mem::size_of::<MeshDrawTransformGpu>() == 64);
-const _: () = assert!(std::mem::size_of::<MeshDrawMaterialGpu>() == 3136);
+const _: () = assert!(std::mem::size_of::<MeshFrameGpu>() == 416);
+const _: () = assert!(std::mem::size_of::<MeshDrawTransformGpu>() == 128);
+const _: () = assert!(std::mem::size_of::<MeshDrawMaterialGpu>() == 3168);
 const _: () = assert!(std::mem::size_of::<MorphMetaGpu>() == 16);
 
 #[repr(C)]
@@ -1397,6 +1415,7 @@ enum DrawPipelineKind {
 	BlendToonZWrite,
 	BlendToonAdd,
 	BlendToonAddZWrite,
+	BlendToonOutline,
 	TransparentToonBackpass,
 	TransparentToonBackpassNoZWrite,
 	LilToonGemPre,
@@ -1414,6 +1433,7 @@ impl DrawPipelineKind {
 			DrawPipelineKind::BlendToonZWrite => "mesh_blend_toon_zwrite",
 			DrawPipelineKind::BlendToonAdd => "mesh_blend_toon_add",
 			DrawPipelineKind::BlendToonAddZWrite => "mesh_blend_toon_add_zwrite",
+			DrawPipelineKind::BlendToonOutline => "mesh_blend_toon_outline",
 			DrawPipelineKind::TransparentToonBackpass => "mesh_transparent_toon_backpass",
 			DrawPipelineKind::TransparentToonBackpassNoZWrite => "mesh_transparent_toon_backpass_no_zwrite",
 			DrawPipelineKind::LilToonGemPre => "mesh_liltoon_gem_pre_toon",
@@ -1426,18 +1446,33 @@ struct DrawPipelineKey {
 	kind: DrawPipelineKind,
 	stencil: MaterialStencilState,
 	color_mask: u8,
+	/// Unity `CompareFunction` number.
+	ztest: u8,
+	blend: Option<UnityBlend>,
 }
 
 impl DrawPipelineKey {
 	fn new(kind: DrawPipelineKind, draw: &MeshDraw, opts: &SceneMeshLoadOpts) -> Self {
+		let outline = kind == DrawPipelineKind::BlendToonOutline;
 		Self {
 			kind,
-			stencil: draw.stencil_state,
+			stencil: if outline { draw.outline_stencil_state } else { draw.stencil_state },
 			color_mask: if opts.force_simple_basecolor || opts.debug_primitive_colors {
 				15
+			} else if outline {
+				draw.outline_color_mask
 			} else {
 				draw.color_mask
 			},
+			ztest: material_untoon_profile(&draw.material).map_or(4, |u| match kind {
+				DrawPipelineKind::TransparentToonBackpass | DrawPipelineKind::TransparentToonBackpassNoZWrite => u.blend_state.pre_ztest,
+				// `_OutlineZTest`: Less
+				DrawPipelineKind::BlendToonOutline => 2,
+				_ => u.blend_state.ztest,
+			}),
+			blend: matches!(kind, DrawPipelineKind::BlendToon | DrawPipelineKind::BlendToonZWrite)
+				.then(|| material_untoon_profile(&draw.material).and_then(UnityBlend::authored))
+				.flatten(),
 		}
 	}
 
@@ -1446,6 +1481,8 @@ impl DrawPipelineKey {
 			kind,
 			stencil,
 			color_mask: color_mask & 0x0f,
+			ztest: 4,
+			blend: None,
 		}
 	}
 
@@ -1488,6 +1525,66 @@ impl MaterialRenderStateKey {
 				draw.fur_color_mask
 			},
 		)
+	}
+}
+
+/// Unity `BlendMode` and `BlendOp` numbers: color source, destination and operation, then the same for alpha.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct UnityBlend([u8; 6]);
+
+impl UnityBlend {
+	/// The material's own blend, unless one of the ready-made pipelines already draws it.
+	fn authored(material: &UnaLilToonLikeMaterial) -> Option<Self> {
+		use un_avatar_core::UnaLilToonLikeSourceProfile::{Liltoon, LiltoonGem, LiltoonRefraction};
+		let state = &material.blend_state;
+		let blend = [
+			state.source_factor,
+			state.destination_factor,
+			state.operation_factor,
+			state.alpha_source_factor,
+			state.alpha_destination_factor,
+			state.alpha_operation_factor,
+		]
+		.map(|value| value.round().clamp(0.0, 255.0) as u8);
+		let ready = matches!(blend[..3], [1, 0 | 1 | 10, 0] | [5, 10, 0]);
+		(matches!(material.source_profile, Liltoon | LiltoonGem | LiltoonRefraction) && !ready).then_some(Self(blend))
+	}
+
+	fn to_wgpu(self) -> wgpu::BlendState {
+		let factor = |value: u8| match value {
+			0 => wgpu::BlendFactor::Zero,
+			2 => wgpu::BlendFactor::Dst,
+			3 => wgpu::BlendFactor::Src,
+			4 => wgpu::BlendFactor::OneMinusDst,
+			5 => wgpu::BlendFactor::SrcAlpha,
+			6 => wgpu::BlendFactor::OneMinusSrc,
+			7 => wgpu::BlendFactor::DstAlpha,
+			8 => wgpu::BlendFactor::OneMinusDstAlpha,
+			9 => wgpu::BlendFactor::SrcAlphaSaturated,
+			10 => wgpu::BlendFactor::OneMinusSrcAlpha,
+			_ => wgpu::BlendFactor::One,
+		};
+		let component = |[source, destination, operation]: [u8; 3]| {
+			let operation = match operation {
+				1 => wgpu::BlendOperation::Subtract,
+				2 => wgpu::BlendOperation::ReverseSubtract,
+				3 => wgpu::BlendOperation::Min,
+				4 => wgpu::BlendOperation::Max,
+				_ => wgpu::BlendOperation::Add,
+			};
+			// Min and max take no factors.
+			let plain = matches!(operation, wgpu::BlendOperation::Min | wgpu::BlendOperation::Max);
+			wgpu::BlendComponent {
+				src_factor: if plain { wgpu::BlendFactor::One } else { factor(source) },
+				dst_factor: if plain { wgpu::BlendFactor::One } else { factor(destination) },
+				operation,
+			}
+		};
+		let [a, b, c, d, e, f] = self.0;
+		wgpu::BlendState {
+			color: component([a, b, c]),
+			alpha: component([d, e, f]),
+		}
 	}
 }
 
@@ -1598,6 +1695,7 @@ struct UntoonShaderFeatures {
 	gem: bool,
 	refraction: bool,
 	normal_second: bool,
+	mtoon: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1646,9 +1744,10 @@ impl UntoonShaderFeatures {
 		self.gem |= other.gem;
 		self.refraction |= other.refraction;
 		self.normal_second |= other.normal_second;
+		self.mtoon |= other.mtoon;
 	}
 
-	fn shader_feature_values(self) -> [(&'static str, bool); 25] {
+	fn shader_feature_values(self) -> [(&'static str, bool); 26] {
 		[
 			("UNTOON_FEATURE_MAIN_LAYERS", self.main_layers),
 			("UNTOON_FEATURE_ALPHA_MASK", self.alpha_mask),
@@ -1675,6 +1774,7 @@ impl UntoonShaderFeatures {
 			("UNTOON_FEATURE_GEM", self.gem),
 			("UNTOON_FEATURE_REFRACTION", self.refraction),
 			("UNTOON_FEATURE_NORMAL_SECOND", self.normal_second),
+			("UNTOON_FEATURE_MTOON", self.mtoon),
 		]
 	}
 }
@@ -1706,6 +1806,7 @@ fn full_liltoon_prewarm_features() -> UntoonShaderFeatures {
 		gem: true,
 		refraction: true,
 		normal_second: true,
+		mtoon: true,
 	}
 }
 
@@ -1811,8 +1912,21 @@ fn color_writes_from_unity_mask(mask: u8) -> wgpu::ColorWrites {
 	writes
 }
 
+fn depth_compare_from_unity(value: u8) -> wgpu::CompareFunction {
+	match value {
+		1 => wgpu::CompareFunction::Never,
+		2 => wgpu::CompareFunction::Less,
+		3 => wgpu::CompareFunction::Equal,
+		5 => wgpu::CompareFunction::Greater,
+		6 => wgpu::CompareFunction::NotEqual,
+		7 => wgpu::CompareFunction::GreaterEqual,
+		0 | 8 => wgpu::CompareFunction::Always,
+		_ => wgpu::CompareFunction::LessEqual,
+	}
+}
+
 fn material_transparent_with_zwrite(material: &UnaMaterialPbr) -> bool {
-	material_untoon_profile(material).is_some_and(|liltoon_like| liltoon_like.blend_state.pre_zwrite_factor > 0.5)
+	material_untoon_profile(material).is_some_and(|liltoon_like| liltoon_like.blend_state.zwrite_factor > 0.5)
 }
 
 fn push_unique_index(indices: &mut Vec<usize>, index: usize) {
@@ -2064,6 +2178,7 @@ fn blended_pipeline_pass_order(pipeline: DrawPipelineKind) -> u8 {
 	match pipeline {
 		DrawPipelineKind::TransparentToonBackpass | DrawPipelineKind::TransparentToonBackpassNoZWrite => 0,
 		DrawPipelineKind::LilToonGemPre => 1,
+		DrawPipelineKind::BlendToonOutline => 3,
 		_ => 2,
 	}
 }
@@ -2215,6 +2330,7 @@ impl SceneMeshBufferUpload {
 }
 
 struct MeshDraw {
+	articulated_joy: Option<ArticulatedJoy>,
 	vertex_buffer: Option<wgpu::Buffer>,
 	index_buffer: Option<wgpu::Buffer>,
 	vertex_buffer_bytes: u64,
@@ -2224,6 +2340,7 @@ struct MeshDraw {
 	index_count: u32,
 	draw_transform: wgpu::Buffer,
 	draw_transform_uploaded: Option<MeshDrawTransformGpu>,
+	root_bone_node_index: Option<usize>,
 	draw_material: wgpu::Buffer,
 	bind_material: Option<wgpu::BindGroup>,
 	bind_outline_material: Option<wgpu::BindGroup>,
@@ -2746,6 +2863,16 @@ fn draw_render_order_key(draws: &[MeshDraw], draw_index: usize) -> (i32, usize) 
 	(draw_render_queue_number(&draws[draw_index]), draw_index)
 }
 
+/// Order of transparent draws. Up to queue 2500 Unity ignores small distances and takes the shaders in turn:
+/// one-pass, with outline, two-pass, two-pass with outline. Every back pass of a kind comes before its main passes.
+fn blended_draw_order_key(queue: i32, back_pass: bool, outline: bool, draw_index: usize, pass: u8) -> (i32, u8, usize, usize) {
+	if queue <= 2500 {
+		(queue, u8::from(back_pass) * 2 + u8::from(outline), usize::from(pass), draw_index)
+	} else {
+		(queue, 0, draw_index, usize::from(pass))
+	}
+}
+
 fn draw_uses_late_non_blend_queue(alpha_mode: UnaAlphaMode, render_queue: i32) -> bool {
 	!matches!(alpha_mode, UnaAlphaMode::Blend) && render_queue >= 3000
 }
@@ -2833,6 +2960,7 @@ fn material_untoon_feature_plan(material: &UnaMaterialPbr, shading: UnaShadingMo
 				gem: liltoon_like.is_gem_profile(),
 				refraction: liltoon_like.needs_screen_refraction(),
 				normal_second: lil_enabled(liltoon_like.normal.second_enabled_factor),
+				mtoon: liltoon_like.mtoon.is_some(),
 			},
 		}
 	} else {
@@ -2882,23 +3010,13 @@ fn liltoon_uses_reflection_cube_texture(liltoon_like: &un_avatar_core::UnaLilToo
 			|| (lil_enabled(liltoon_like.reflection.enabled_factor) && lil_enabled(liltoon_like.reflection.apply_reflection_factor)))
 }
 
-fn transparent_backpass_enabled(
-	alpha_mode: UnaAlphaMode,
-	transparent_with_z_write: bool,
-	shading: UnaShadingModel,
-	liltoon_backpass_enabled: bool,
-) -> bool {
-	alpha_mode == UnaAlphaMode::Blend && transparent_with_z_write && liltoon_backpass_enabled && renderer_toon_shading(shading)
+fn transparent_backpass_enabled(alpha_mode: UnaAlphaMode, shading: UnaShadingModel, back_pass: bool) -> bool {
+	alpha_mode == UnaAlphaMode::Blend && back_pass && renderer_toon_shading(shading)
 }
 
 fn draw_uses_transparent_backpass(draw: &MeshDraw, shading: UnaShadingModel) -> bool {
-	let liltoon_backpass_enabled = material_untoon_profile(&draw.material).is_none_or(|u| u.blend_state.pre_zwrite_factor > 0.5);
-	transparent_backpass_enabled(
-		draw.alpha_mode,
-		material_transparent_with_zwrite(&draw.material),
-		shading,
-		liltoon_backpass_enabled,
-	)
+	let back_pass = material_untoon_profile(&draw.material).is_some_and(|u| u.blend_state.back_pass);
+	transparent_backpass_enabled(draw.alpha_mode, shading, back_pass)
 }
 
 fn transparent_forward_zwrite_enabled(alpha_mode: UnaAlphaMode, transparent_with_z_write: bool, shading: UnaShadingModel) -> bool {
@@ -2935,6 +3053,11 @@ fn build_draw_order_for_scope(draws: &[MeshDraw], opts: &SceneMeshLoadOpts, incl
 		if !include_inactive && !draw.active() {
 			continue;
 		}
+		let zwrite = transparent_forward_zwrite_enabled(
+			draw.alpha_mode,
+			material_transparent_with_zwrite(&draw.material),
+			effective_mesh_shading(draw, opts),
+		);
 		if draw.active() {
 			state.active_draw_indices.push(draw_index);
 			if draw.morph_target_count > 0 {
@@ -2983,7 +3106,7 @@ fn build_draw_order_for_scope(draws: &[MeshDraw], opts: &SceneMeshLoadOpts, incl
 					blended_draws.push((DrawPipelineKey::new(DrawPipelineKind::LilToonGemPre, draw, opts), draw_index));
 				}
 				blended_draws.push((
-					DrawPipelineKey::new(blend_pipeline_for_draw(draw, shading, true), draw, opts),
+					DrawPipelineKey::new(blend_pipeline_for_draw(draw, shading, zwrite), draw, opts),
 					draw_index,
 				));
 			}
@@ -2992,23 +3115,34 @@ fn build_draw_order_for_scope(draws: &[MeshDraw], opts: &SceneMeshLoadOpts, incl
 					blended_draws.push((DrawPipelineKey::new(DrawPipelineKind::LilToonGemPre, draw, opts), draw_index));
 				}
 				blended_draws.push((
-					DrawPipelineKey::new(
-						blend_pipeline_for_draw(
-							draw,
-							shading,
-							transparent_forward_zwrite_enabled(draw.alpha_mode, material_transparent_with_zwrite(&draw.material), shading),
-						),
-						draw,
-						opts,
-					),
+					DrawPipelineKey::new(blend_pipeline_for_draw(draw, shading, zwrite), draw, opts),
 					draw_index,
 				));
 			}
 		}
 	}
+	if !opts.disable_geometry_outlines && !opts.force_simple_basecolor && !opts.debug_bind_pose && !opts.debug_primitive_colors {
+		let outlines: Vec<_> = blended_draws
+			.iter()
+			.map(|&(_, draw_index)| draw_index)
+			.filter(|&draw_index| draws[draw_index].alpha_mode == UnaAlphaMode::Blend && draw_has_outline(&draws[draw_index], opts))
+			.collect::<std::collections::BTreeSet<_>>()
+			.into_iter()
+			.map(|draw_index| {
+				(
+					DrawPipelineKey::new(DrawPipelineKind::BlendToonOutline, &draws[draw_index], opts),
+					draw_index,
+				)
+			})
+			.collect();
+		blended_draws.extend(outlines);
+	}
 	blended_draws.sort_by_key(|&(pipeline, draw_index)| {
-		let (render_queue, draw_index) = draw_render_order_key(draws, draw_index);
-		(render_queue, draw_index, blended_pipeline_pass_order(pipeline.kind))
+		let draw = &draws[draw_index];
+		let (back_pass, outline) =
+			material_untoon_profile(&draw.material).map_or((false, false), |u| (u.blend_state.back_pass, u.outline.enabled_factor > 0.5));
+		let pass = blended_pipeline_pass_order(pipeline.kind);
+		blended_draw_order_key(draw_render_queue_number(draw), back_pass, outline, draw_index, pass)
 	});
 	for (pipeline, draw_index) in blended_draws {
 		append_ordered_draw_batch(&mut blended_batches, pipeline, draw_index, batch_capacity);
@@ -3198,6 +3332,7 @@ impl SceneImageTextureSlot {
 		queue: &wgpu::Queue,
 		scene: Option<&UnaSceneSnapshot>,
 		gpu_texture_compression: &mut Option<GpuTextureCompressionContext>,
+		pace: Option<&UploadPace>,
 	) -> Option<wgpu::TextureView> {
 		if let Some(view) = &self.view {
 			return Some(view.clone());
@@ -3211,13 +3346,13 @@ impl SceneImageTextureSlot {
 		};
 		let upload = lazy_upload.as_ref().unwrap_or(&self.upload);
 		let texture = match upload {
-			SceneImageTextureUpload::Source(upload) => create_source_image_texture(device, queue, upload),
+			SceneImageTextureUpload::Source(upload) => create_source_image_texture(device, queue, upload, pace),
 			SceneImageTextureUpload::Payload {
 				payload,
 				format,
 				width,
 				height,
-			} => create_payload_image_texture(device, queue, payload, *format, *width, *height),
+			} => create_payload_image_texture(device, queue, payload, *format, *width, *height, pace),
 			SceneImageTextureUpload::Lazy(_) => return None,
 		};
 		let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -3259,7 +3394,7 @@ impl SceneImageTextureSlot {
 			self.prepare_lazy_upload(scene, gpu_texture_compression);
 			return None;
 		}
-		self.ensure_uploaded(device, queue, Some(scene), gpu_texture_compression)
+		self.ensure_uploaded(device, queue, Some(scene), gpu_texture_compression, None)
 	}
 
 	fn unload(&mut self) -> bool {
@@ -3303,7 +3438,7 @@ fn build_lazy_scene_cube_texture_upload(
 	cube_upload_from_image(upload_image, source_metadata, lazy.processed_texture_cache)
 }
 
-fn decode_encoded_source_image(source: &UnaImageSourceMetadata) -> Option<UnaImageRgba> {
+pub(crate) fn decode_encoded_source_image(source: &UnaImageSourceMetadata) -> Option<UnaImageRgba> {
 	let file_bytes;
 	let bytes = if let Some(bytes) = source.encoded_bytes.as_deref() {
 		bytes
@@ -3435,6 +3570,11 @@ pub(crate) struct SceneMeshes {
 	frame_uploaded: Option<MeshFrameGpu>,
 	frame_layout: wgpu::BindGroupLayout,
 	frame_bind_group: wgpu::BindGroup,
+	received_shadow: Option<crate::received_shadow::ReceivedShadow>,
+	received_shadow_fallback_view: Option<wgpu::TextureView>,
+	/// A material that is on screen takes the shadow.
+	takes_received_shadow: bool,
+	draws_received_shadow: bool,
 	material_layout: wgpu::BindGroupLayout,
 	outline_material_layout: wgpu::BindGroupLayout,
 	morph_bind_group_layout: wgpu::BindGroupLayout,
@@ -3457,6 +3597,7 @@ pub(crate) struct SceneMeshes {
 	#[allow(dead_code)]
 	_cube_textures: Vec<wgpu::Texture>,
 	draws: Vec<MeshDraw>,
+	dissolve_overrides: Vec<usize>,
 	skin_palettes: Vec<SkinPalette>,
 	outline_draw_indices: Box<[usize]>,
 	fur_draw_indices: Box<[usize]>,
@@ -3475,7 +3616,14 @@ pub(crate) struct SceneMeshes {
 	runtime_requirements: SceneMeshRuntimeRequirements,
 	visibility_scratch: Vec<bool>,
 	expression_names: Box<[String]>,
+	expression_rules: Option<UnaExpressionRules>,
 	expression_value_scratch: Vec<f32>,
+	/// 材質を変える表情。並びの中の番号と、その材質。
+	expression_materials: Box<[(usize, UnaExpressionMaterialBind)]>,
+	/// いま材質に効いている重み。
+	applied_material_weights: Vec<f32>,
+	/// 材質が元の値で書き直された。重みが同じでも、もう一度かける。
+	expression_materials_stale: bool,
 	last_morph_expression_values: Vec<f32>,
 	last_morph_expression_values_valid: bool,
 	last_morph_name_overrides: BTreeMap<String, f32>,
@@ -3804,6 +3952,15 @@ fn expanded_primitive_from_cached_payload(payload: ExpandedPrimitivePayload, ind
 	}
 }
 
+fn expression_material_binds(catalog: Option<&UnaExpressionCatalog>) -> Vec<(usize, UnaExpressionMaterialBind)> {
+	let presets = catalog.map(|c| c.presets.as_slice()).unwrap_or_default();
+	presets
+		.iter()
+		.enumerate()
+		.flat_map(|(index, preset)| preset.materials.iter().map(move |bind| (index, *bind)))
+		.collect()
+}
+
 fn expression_binding_index(catalog: Option<&UnaExpressionCatalog>) -> BTreeMap<(usize, usize), Vec<ExpressionBinding>> {
 	let Some(catalog) = catalog else {
 		return BTreeMap::new();
@@ -3822,6 +3979,181 @@ fn expression_binding_index(catalog: Option<&UnaExpressionCatalog>) -> BTreeMap<
 		}
 	}
 	index
+}
+
+// Keep the exact bilateral pose for symmetric blinks. For a wink only
+// the difference between the two eyelids needs the split Joy shapes.
+#[derive(Debug)]
+struct JoyEyelids {
+	blink: [usize; 2],
+	smile: [usize; 2],
+}
+
+impl JoyEyelids {
+	fn detect(names: &[String], positions: &[Vec<[f32; 3]>], eyes: usize) -> Option<Self> {
+		let find = |name: &str| names.iter().position(|n| n.eq_ignore_ascii_case(name));
+		let blink = [find("eyeBlinkLeft")?, find("eyeBlinkRight")?];
+		let smile = [find("Fcl_EYE_Joy_L")?, find("Fcl_EYE_Joy_R")?];
+		let both = positions.get(eyes)?;
+		if blink.iter().chain(&smile).any(|&i| positions.get(i).is_none_or(|p| p.len() != both.len())) {
+			return None;
+		}
+		// Only mix additive pairs that already move each lid towards closure.
+		let mut energy = 0.;
+		let mut residual = 0.;
+		let mut overlap = [0.; 2];
+		for (i, &delta) in both.iter().enumerate() {
+			let full = Vec3::from_array(delta);
+			let sides = smile.map(|s| Vec3::from_array(positions[s][i]));
+			energy += full.length_squared();
+			residual += (full - sides[0] - sides[1]).length_squared();
+			for side in 0..2 {
+				overlap[side] += sides[side].dot(Vec3::from_array(positions[blink[side]][i]));
+			}
+		}
+		// Allow up to 1% relative displacement error in the split.
+		(energy.is_finite() && energy > 1e-12 && residual <= energy * 1e-4 && overlap.iter().all(|&d| d.is_finite() && d > 0.))
+			.then_some(Self { blink, smile })
+	}
+}
+
+// Some FCL rigs bake an open mouth into Joy. Only split a verified additive
+// pose, so a similarly named custom expression cannot lose unrelated motion.
+#[derive(Debug)]
+struct ArticulatedJoy {
+	all: usize,
+	eyes: usize,
+	brows: usize,
+	mouth: usize,
+	eyelids: Option<JoyEyelids>,
+	visemes: [usize; 6],
+}
+
+impl ArticulatedJoy {
+	fn detect(names: &[String], positions: &[Vec<[f32; 3]>]) -> Option<Self> {
+		let find = |name: &str| names.iter().position(|n| n == name);
+		let all = find("Fcl_ALL_Joy")?;
+		let eyes = find("Fcl_EYE_Joy")?;
+		let brows = find("Fcl_BRW_Joy")?;
+		let mouth = find("Fcl_MTH_Joy")?;
+		let n = positions.get(all)?.len();
+		if [eyes, brows, mouth].iter().any(|&i| positions.get(i).is_none_or(|v| v.len() != n)) {
+			return None;
+		}
+		let mut movement = 0.0;
+		let mut error = 0.0;
+		for i in 0..n {
+			for k in 0..3 {
+				let m = positions[mouth][i][k];
+				let residual = positions[all][i][k] - positions[eyes][i][k] - positions[brows][i][k] - m;
+				movement += m * m;
+				error += residual * residual;
+			}
+		}
+		if !movement.is_finite() || movement <= 1e-12 || !error.is_finite() || error > movement * 1e-6 {
+			return None;
+		}
+		Some(Self {
+			all,
+			eyes,
+			brows,
+			mouth,
+			eyelids: JoyEyelids::detect(names, positions, eyes),
+			visemes: [
+				find("Fcl_MTH_A")?,
+				find("Fcl_MTH_I")?,
+				find("Fcl_MTH_U")?,
+				find("Fcl_MTH_E")?,
+				find("Fcl_MTH_O")?,
+				find("Fcl_MTH_Close")?,
+			],
+		})
+	}
+
+	fn apply(&self, weights: &mut [f32]) {
+		let joy = weights[self.all];
+		let speaking = joy > 0. && self.visemes.iter().any(|&i| weights[i] > 0.000001);
+		let blink = self.eyelids.as_ref().map_or([0.; 2], |lids| lids.blink.map(|i| weights[i].clamp(0., 1.)));
+		let closed = blink[0].max(blink[1]);
+		if joy > 0. && (speaking || closed > 0.) {
+			weights[self.all] = 0.;
+			for i in [self.eyes, self.brows] {
+				weights[i] = (weights[i] + joy).min(1.);
+			}
+			if !speaking {
+				weights[self.mouth] = (weights[self.mouth] + joy).min(1.);
+			}
+		}
+		if closed > 0. && let Some(lids) = &self.eyelids {
+			let smile = weights[self.eyes];
+			weights[self.eyes] = smile * (1. - closed);
+			for (i, amount) in lids.smile.into_iter().zip(blink) {
+				weights[i] = (weights[i] * (1. - amount) + smile * (closed - amount)).min(1.);
+			}
+		}
+	}
+}
+
+#[test]
+fn joy_eyelids_crossfade_independently_and_leave_the_mouth_to_speech() {
+	let names = [
+		"ALL_Joy", "EYE_Joy", "BRW_Joy", "MTH_Joy", "MTH_A", "MTH_I", "MTH_U", "MTH_E", "MTH_O", "MTH_Close",
+		"EYE_Joy_L", "EYE_Joy_R",
+	].map(|s| format!("Fcl_{s}"));
+	let mut names = names.to_vec();
+	names.extend(["eyeBlinkLeft".to_string(), "eyeBlinkRight".to_string()]);
+	let mut pos = vec![vec![[0.; 3]]; names.len()];
+	pos[0][0] = [1., 1., 2.];
+	pos[1][0] = [1., 1., 0.];
+	pos[2][0] = [0., 0., 1.];
+	pos[3][0] = [0., 0., 1.];
+	pos[10][0] = [1., 0., 0.];
+	pos[11][0] = [0., 1., 0.];
+	pos[12][0] = pos[10][0];
+	pos[13][0] = pos[11][0];
+	let joy = ArticulatedJoy::detect(&names, &pos).unwrap();
+	for (left, right) in [(1., 1.), (0.5, 0.5), (1., 0.), (0., 1.), (0.75, 0.25)] {
+		for vowel in [0., 0.5] {
+			let mut w = [0.; 14];
+			w[0] = 0.5;
+			w[4] = vowel;
+			w[12] = left;
+			w[13] = right;
+			joy.apply(&mut w);
+			assert_eq!(w[0], 0.);
+			assert_eq!(w[1] + w[10], 0.5 * (1. - left));
+			assert_eq!(w[1] + w[11], 0.5 * (1. - right));
+			assert_eq!(w[2], 0.5);
+			assert_eq!(w[3], if vowel > 0. { 0. } else { 0.5 });
+			assert_eq!(w[4], vowel);
+			assert_eq!(&w[12..], &[left, right]);
+		}
+	}
+	pos.swap(10, 11);
+	assert!(ArticulatedJoy::detect(&names, &pos).unwrap().eyelids.is_none());
+	pos[10][0] = [1., 1., 0.];
+	assert!(ArticulatedJoy::detect(&names, &pos).unwrap().eyelids.is_none());
+}
+
+#[test]
+fn articulated_joy_requires_matching_geometry_and_preserves_upper_face() {
+	let names = ["ALL_Joy", "EYE_Joy", "BRW_Joy", "MTH_Joy", "MTH_A", "MTH_I", "MTH_U", "MTH_E", "MTH_O", "MTH_Close"]
+		.map(|s| format!("Fcl_{s}"));
+	let mut pos = [6., 1., 2., 3.].map(|x| vec![[x; 3]]);
+	let joy = ArticulatedJoy::detect(&names, &pos).unwrap();
+	let mut idle = [0.45, 0.7, 0.0, 0., 0., 0., 0., 0., 0., 0.];
+	joy.apply(&mut idle);
+	assert_eq!(idle[0], 0.45);
+	for i in 4..10 {
+		let mut w = idle;
+		w[i] = 0.8;
+		joy.apply(&mut w);
+		assert_eq!(w[..4], [0., 1., 0.45, 0.]);
+		assert_eq!(w[i], 0.8);
+	}
+	assert!(ArticulatedJoy::detect(&names[..9], &pos).is_none());
+	pos[0][0][0] += 0.1;
+	assert!(ArticulatedJoy::detect(&names, &pos).is_none());
 }
 
 fn dynamic_morph_target_indices(
@@ -4629,7 +4961,96 @@ fn texture_sampler_or<'a>(
 	&samplers[sampler_index]
 }
 
-fn create_source_image_texture(device: &wgpu::Device, queue: &wgpu::Queue, upload: &SourceTextureUpload) -> wgpu::Texture {
+/// これだけ溜まるごとに GPU へ送る。1度に送るのは、多くてもこの2倍未満。
+const UPLOAD_PACE_BYTES: u64 = 16 << 20;
+
+/// 別の体を映している間の絵の送り方。まとめて送ると、次の1コマの提出にすべて載って画面が止まる。
+/// 少しずつ送り、GPU が済ませるのを待ってから次を送る。
+#[derive(Default)]
+pub(crate) struct UploadPace {
+	pending: std::cell::Cell<u64>,
+}
+
+impl UploadPace {
+	fn wrote(&self, device: &wgpu::Device, queue: &wgpu::Queue, bytes: u64) {
+		let pending = self.pending.get() + bytes;
+		if pending < UPLOAD_PACE_BYTES {
+			self.pending.set(pending);
+			return;
+		}
+		self.pending.set(0);
+		queue.submit([]);
+		let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+		let signal = Arc::clone(&done);
+		queue.on_submitted_work_done(move || signal.store(true, std::sync::atomic::Ordering::Release));
+		// `PollType::Wait` は待つ間ずっと、描画側の提出も止める。
+		let started = Instant::now();
+		while !done.load(std::sync::atomic::Ordering::Acquire) && started.elapsed() < Duration::from_secs(1) {
+			std::thread::sleep(Duration::from_millis(1));
+			device.poll(wgpu::PollType::Poll).ok();
+		}
+	}
+}
+
+/// 1段分の絵を送る。`pace` があれば、行の束に分けて送る。
+#[allow(clippy::too_many_arguments)]
+fn write_texture_level(
+	device: &wgpu::Device,
+	queue: &wgpu::Queue,
+	texture: &wgpu::Texture,
+	mip_level: u32,
+	size: (u32, u32),
+	(bytes_per_row, rows): (u32, u32),
+	data: &[u8],
+	pace: Option<&UploadPace>,
+) {
+	let (width, height) = size;
+	let row_height = texture.format().block_dimensions().1;
+	for (row, count) in upload_row_bands(bytes_per_row, rows, pace.is_some()) {
+		let start = row as usize * bytes_per_row as usize;
+		let band = &data[start..start + count as usize * bytes_per_row as usize];
+		let y = row * row_height;
+		queue.write_texture(
+			wgpu::TexelCopyTextureInfo {
+				texture,
+				mip_level,
+				origin: wgpu::Origin3d { x: 0, y, z: 0 },
+				aspect: wgpu::TextureAspect::All,
+			},
+			band,
+			wgpu::TexelCopyBufferLayout {
+				offset: 0,
+				bytes_per_row: Some(bytes_per_row),
+				rows_per_image: Some(count),
+			},
+			wgpu::Extent3d {
+				width,
+				height: (count * row_height).min(height - y),
+				depth_or_array_layers: 1,
+			},
+		);
+		if let Some(pace) = pace {
+			pace.wrote(device, queue, band.len() as u64);
+		}
+	}
+}
+
+/// 絵の行を (最初の行, 行数) の束に分ける。
+fn upload_row_bands(bytes_per_row: u32, rows: u32, paced: bool) -> impl Iterator<Item = (u32, u32)> {
+	let step = if paced {
+		(UPLOAD_PACE_BYTES / u64::from(bytes_per_row.max(1))).clamp(1, u64::from(rows.max(1))) as u32
+	} else {
+		rows.max(1)
+	};
+	(0..rows).step_by(step as usize).map(move |row| (row, step.min(rows - row)))
+}
+
+fn create_source_image_texture(
+	device: &wgpu::Device,
+	queue: &wgpu::Queue,
+	upload: &SourceTextureUpload,
+	pace: Option<&UploadPace>,
+) -> wgpu::Texture {
 	let tex = device.create_texture(&wgpu::TextureDescriptor {
 		label: Some("gltf_image_source"),
 		size: wgpu::Extent3d {
@@ -4637,32 +5058,23 @@ fn create_source_image_texture(device: &wgpu::Device, queue: &wgpu::Queue, uploa
 			height: upload.height,
 			depth_or_array_layers: 1,
 		},
-		mip_level_count: 1,
+		mip_level_count: upload.mip_count,
 		sample_count: 1,
 		dimension: wgpu::TextureDimension::D2,
 		format: upload.format,
 		usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
 		view_formats: &[],
 	});
-	queue.write_texture(
-		wgpu::TexelCopyTextureInfo {
-			texture: &tex,
-			mip_level: 0,
-			origin: wgpu::Origin3d::ZERO,
-			aspect: wgpu::TextureAspect::All,
-		},
-		&upload.data,
-		wgpu::TexelCopyBufferLayout {
-			offset: 0,
-			bytes_per_row: Some(upload.bytes_per_row),
-			rows_per_image: Some(upload.height),
-		},
-		wgpu::Extent3d {
-			width: upload.width,
-			height: upload.height,
-			depth_or_array_layers: 1,
-		},
-	);
+	let mut offset = 0;
+	for level in 0..upload.mip_count {
+		let width = (upload.width >> level).max(1);
+		let height = (upload.height >> level).max(1);
+		let row = width * (upload.bytes_per_row / upload.width);
+		let end = offset + (row as usize) * (height as usize);
+		write_texture_level(device, queue, &tex, level, (width, height), (row, height), &upload.data[offset..end], pace);
+		offset = end;
+	}
+	debug_assert_eq!(offset, upload.data.len());
 	tex
 }
 
@@ -4673,6 +5085,7 @@ fn create_payload_image_texture(
 	format: wgpu::TextureFormat,
 	width: u32,
 	height: u32,
+	pace: Option<&UploadPace>,
 ) -> wgpu::Texture {
 	let tex = device.create_texture(&wgpu::TextureDescriptor {
 		label: Some("gltf_image"),
@@ -4689,26 +5102,8 @@ fn create_payload_image_texture(
 		view_formats: &[],
 	});
 	for (mip_level, mip) in payload.mips.iter().enumerate() {
-		let (bytes_per_row, rows_per_image) = texture_mip_copy_layout(payload.kind, mip.width, mip.height);
-		queue.write_texture(
-			wgpu::TexelCopyTextureInfo {
-				texture: &tex,
-				mip_level: mip_level as u32,
-				origin: wgpu::Origin3d::ZERO,
-				aspect: wgpu::TextureAspect::All,
-			},
-			&mip.data,
-			wgpu::TexelCopyBufferLayout {
-				offset: 0,
-				bytes_per_row: Some(bytes_per_row),
-				rows_per_image: Some(rows_per_image),
-			},
-			wgpu::Extent3d {
-				width: mip.width,
-				height: mip.height,
-				depth_or_array_layers: 1,
-			},
-		);
+		let layout = texture_mip_copy_layout(payload.kind, mip.width, mip.height);
+		write_texture_level(device, queue, &tex, mip_level as u32, (mip.width, mip.height), layout, &mip.data, pace);
 	}
 	tex
 }
@@ -4756,6 +5151,7 @@ fn upload_payload_texture_slot(
 	width: u32,
 	height: u32,
 	reload_upload: SceneImageTextureUpload,
+	pace: Option<&UploadPace>,
 ) -> (SceneImageTextureSlot, Duration) {
 	let mut slot = SceneImageTextureSlot::new(SceneImageTextureUpload::Payload {
 		payload,
@@ -4764,7 +5160,7 @@ fn upload_payload_texture_slot(
 		height,
 	});
 	let upload_start = Instant::now();
-	match slot.ensure_uploaded(device, queue, None, gpu_texture_compression) {
+	match slot.ensure_uploaded(device, queue, None, gpu_texture_compression, pace) {
 		Some(view) => {
 			image_views.push(view);
 		}
@@ -4940,7 +5336,8 @@ fn create_mesh_material_bind_groups(
 	let tex_view = texture_view_or(&texture_views.images, mat.base_color_texture_index, &texture_views.white);
 	let tex_sampler = texture_sampler_or(samplers, image_sampler_indices, mat.base_color_texture_index, 0);
 	let shade_texture_index = liltoon_like.and_then(|liltoon_like| liltoon_like.shadow.color_texture_index);
-	let shade_fallback_view = if liltoon_like.is_some() {
+	// lilToon takes an empty shade texture as "the main color"; MToon takes it as white.
+	let shade_fallback_view = if liltoon_like.is_some_and(|liltoon_like| liltoon_like.mtoon.is_none()) {
 		&texture_views.transparent_black
 	} else {
 		&texture_views.white
@@ -5448,6 +5845,26 @@ fn create_mesh_material_bind_groups(
 				resource: wgpu::BindingResource::Sampler(tex_sampler),
 			},
 			wgpu::BindGroupEntry {
+				binding: 3,
+				resource: wgpu::BindingResource::TextureView(shade_view),
+			},
+			wgpu::BindGroupEntry {
+				binding: 4,
+				resource: wgpu::BindingResource::TextureView(shift_view),
+			},
+			wgpu::BindGroupEntry {
+				binding: 5,
+				resource: wgpu::BindingResource::TextureView(matcap_view),
+			},
+			wgpu::BindGroupEntry {
+				binding: 6,
+				resource: wgpu::BindingResource::TextureView(rim_view),
+			},
+			wgpu::BindGroupEntry {
+				binding: 7,
+				resource: wgpu::BindingResource::TextureView(emissive_view),
+			},
+			wgpu::BindGroupEntry {
 				binding: 8,
 				resource: wgpu::BindingResource::TextureView(outline_view),
 			},
@@ -5458,6 +5875,26 @@ fn create_mesh_material_bind_groups(
 			wgpu::BindGroupEntry {
 				binding: 10,
 				resource: source.draw_material.as_entire_binding(),
+			},
+			wgpu::BindGroupEntry {
+				binding: 14,
+				resource: wgpu::BindingResource::Sampler(shade_sampler),
+			},
+			wgpu::BindGroupEntry {
+				binding: 15,
+				resource: wgpu::BindingResource::Sampler(shift_sampler),
+			},
+			wgpu::BindGroupEntry {
+				binding: 16,
+				resource: wgpu::BindingResource::Sampler(matcap_sampler),
+			},
+			wgpu::BindGroupEntry {
+				binding: 17,
+				resource: wgpu::BindingResource::Sampler(rim_sampler),
+			},
+			wgpu::BindGroupEntry {
+				binding: 18,
+				resource: wgpu::BindingResource::Sampler(emissive_sampler),
 			},
 			wgpu::BindGroupEntry {
 				binding: 19,
@@ -5546,6 +5983,81 @@ fn storage_bind_group_layout_entry(binding: u32, visibility: wgpu::ShaderStages,
 		},
 		count: None,
 	}
+}
+
+/// Whether another part of the avatar can darken this material. Unity gives no such shadow past queue 2500.
+fn material_receives_shadow(material: &UnaMaterialPbr, alpha_mode: UnaAlphaMode) -> bool {
+	material_untoon_profile(material).is_some_and(|u| {
+		let shadow = &u.shadow;
+		let shade = shadow.receive_factor.max(shadow.second_receive_factor).max(shadow.third_receive_factor);
+		material_render_queue_number(material, alpha_mode) <= 2500
+			&& u.mtoon.is_none()
+			&& (shadow.enabled_factor > 0.5 && shade > 0.0
+				|| u.backlight.enabled_factor > 0.5 && u.backlight.receive_shadow_factor > 0.5
+				|| u.reflection.enabled_factor > 0.5 && u.reflection.apply_specular_factor > 0.5
+				|| u.outline.enabled_factor > 0.5 && u.outline.lit_color_factor[3] > 0.0 && u.outline.lit_shadow_receive_factor > 0.5)
+	})
+}
+
+fn mesh_frame_layout_entries(variant_tier: MeshShaderVariantTier) -> Vec<wgpu::BindGroupLayoutEntry> {
+	let both = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
+	let mut entries = vec![
+		uniform_bind_group_layout_entry(0, both),
+		texture_bind_group_layout_entry(1, wgpu::ShaderStages::FRAGMENT),
+		sampler_bind_group_layout_entry(2, wgpu::ShaderStages::FRAGMENT),
+		texture_bind_group_layout_entry(3, both),
+	];
+	if variant_tier.is_high_capability() {
+		entries.push(wgpu::BindGroupLayoutEntry {
+			binding: 4,
+			visibility: wgpu::ShaderStages::FRAGMENT,
+			ty: wgpu::BindingType::Texture {
+				multisampled: false,
+				view_dimension: wgpu::TextureViewDimension::D2,
+				sample_type: wgpu::TextureSampleType::Depth,
+			},
+			count: None,
+		});
+	}
+	entries
+}
+
+fn create_mesh_frame_bind_group(
+	device: &wgpu::Device,
+	layout: &wgpu::BindGroupLayout,
+	frame_buffer: &wgpu::Buffer,
+	screen_view: &wgpu::TextureView,
+	screen_sampler: &wgpu::Sampler,
+	audio_link_view: &wgpu::TextureView,
+	shadow_view: Option<&wgpu::TextureView>,
+) -> wgpu::BindGroup {
+	let mut entries = vec![
+		wgpu::BindGroupEntry {
+			binding: 0,
+			resource: frame_buffer.as_entire_binding(),
+		},
+		wgpu::BindGroupEntry {
+			binding: 1,
+			resource: wgpu::BindingResource::TextureView(screen_view),
+		},
+		wgpu::BindGroupEntry {
+			binding: 2,
+			resource: wgpu::BindingResource::Sampler(screen_sampler),
+		},
+		wgpu::BindGroupEntry {
+			binding: 3,
+			resource: wgpu::BindingResource::TextureView(audio_link_view),
+		},
+	];
+	entries.extend(shadow_view.map(|view| wgpu::BindGroupEntry {
+		binding: 4,
+		resource: wgpu::BindingResource::TextureView(view),
+	}));
+	device.create_bind_group(&wgpu::BindGroupDescriptor {
+		label: Some("mesh_frame"),
+		layout,
+		entries: &entries,
+	})
 }
 
 fn mesh_material_layout_entries(variant_tier: MeshShaderVariantTier) -> Vec<wgpu::BindGroupLayoutEntry> {
@@ -5639,6 +6151,17 @@ fn mesh_outline_material_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
 		uniform_bind_group_layout_entry(0, wgpu::ShaderStages::VERTEX),
 		texture_bind_group_layout_entry(1, wgpu::ShaderStages::FRAGMENT),
 		sampler_bind_group_layout_entry(2, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT),
+		// MToon mixes the lit color of the surface into its outline.
+		texture_bind_group_layout_entry(3, wgpu::ShaderStages::FRAGMENT),
+		texture_bind_group_layout_entry(4, wgpu::ShaderStages::FRAGMENT),
+		texture_bind_group_layout_entry(5, wgpu::ShaderStages::FRAGMENT),
+		texture_bind_group_layout_entry(6, wgpu::ShaderStages::FRAGMENT),
+		texture_bind_group_layout_entry(7, wgpu::ShaderStages::FRAGMENT),
+		sampler_bind_group_layout_entry(14, wgpu::ShaderStages::FRAGMENT),
+		sampler_bind_group_layout_entry(15, wgpu::ShaderStages::FRAGMENT),
+		sampler_bind_group_layout_entry(16, wgpu::ShaderStages::FRAGMENT),
+		sampler_bind_group_layout_entry(17, wgpu::ShaderStages::FRAGMENT),
+		sampler_bind_group_layout_entry(18, wgpu::ShaderStages::FRAGMENT),
 		texture_bind_group_layout_entry(8, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT),
 		texture_bind_group_layout_entry(9, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT),
 		uniform_bind_group_layout_entry(10, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT),
@@ -5709,7 +6232,8 @@ fn rgba_upload_uses_linear_format(role: TextureRole, source: Option<&UnaImageSou
 	if matches!(role, TextureRole::Normal | TextureRole::Occlusion) {
 		return true;
 	}
-	if matches!(role, TextureRole::Data) && source.is_none() {
+	// A plain glTF does not say how a mask or a length map was stored. Those are numbers, not colors.
+	if matches!(role, TextureRole::Data) && source.is_none_or(|source| source.srgb.is_none() && source.color_space.is_none()) {
 		return true;
 	}
 	if let Some(source) = source {
@@ -6484,11 +7008,11 @@ fn draw_has_outline(d: &MeshDraw, opts: &SceneMeshLoadOpts) -> bool {
 	match opts.avatar_outline.policy {
 		AvatarOutlinePolicy::Override => false,
 		AvatarOutlinePolicy::Authored => {
-			if !matches!(d.alpha_mode, UnaAlphaMode::Opaque | UnaAlphaMode::Mask) {
-				return false;
-			}
-			material_untoon_profile(&d.material)
-				.is_some_and(|material| material.outline.enabled_factor > 0.5 && material.outline.width_factor > 0.0)
+			material_untoon_profile(&d.material).is_some_and(|material| {
+				material.outline.enabled_factor > 0.5
+					&& material.outline.width_factor > 0.0
+					&& (matches!(d.alpha_mode, UnaAlphaMode::Opaque | UnaAlphaMode::Mask) || material.mtoon.is_none())
+			})
 		}
 		AvatarOutlinePolicy::Off => false,
 	}
@@ -7288,7 +7812,9 @@ fn material_is_fully_invisible_for_draw(mat: &UnaMaterialPbr, opts: &SceneMeshLo
 	if opts.relax_iris_alpha && iris_like_material_name(mat.name.as_deref()) && mat.base_color_factor[3] <= 0.001 {
 		return false;
 	}
-	mat.base_color_factor[3] <= 0.001 && matches!(mat.alpha_mode, UnaAlphaMode::Mask | UnaAlphaMode::Blend)
+	!mat.alpha_by_expression
+		&& mat.base_color_factor[3] <= 0.001
+		&& matches!(mat.alpha_mode, UnaAlphaMode::Mask | UnaAlphaMode::Blend)
 }
 
 fn untoon_material_uses_srgb_color_factors(liltoon_like: Option<&UnaLilToonLikeMaterial>) -> bool {
@@ -7396,6 +7922,23 @@ fn mesh_draw_material_gpu_with_profiles(
 	}
 	if liltoon_uses_additive_color_blend(mat) {
 		flags |= MAT_UNTOON_ADDITIVE_BLEND;
+	}
+	if let Some(u) = liltoon_like {
+		use un_avatar_core::UnaLilToonLikeSourceProfile::{Liltoon, LiltoonGem, LiltoonRefraction};
+		if matches!(u.source_profile, Liltoon | LiltoonGem | LiltoonRefraction) {
+			flags |= MAT_LILTOON_SOURCE;
+		}
+		if let Some(mtoon) = &u.mtoon {
+			flags |= MAT_MTOON;
+			if mtoon.version == un_avatar_core::UnaMtoonVersion::V0 {
+				flags |= MAT_MTOON_V0;
+			}
+		}
+		if u.fur.cull_factor > 1.5 {
+			flags |= MAT_FUR_CULL_BACK;
+		} else if u.fur.cull_factor > 0.5 {
+			flags |= MAT_FUR_CULL_FRONT;
+		}
 	}
 	let normal_uv_offset_scale = liltoon_like
 		.and_then(|u| texture_slot_uv_offset_scale(u, &["_BumpMap", "_NormalMap", "_BumpTex"]))
@@ -7665,7 +8208,11 @@ fn mesh_draw_material_gpu_with_profiles(
 		if let Some(liltoon_like) = liltoon_like {
 			if liltoon_like.outline.enabled_factor > 0.5 && liltoon_like.outline.width_factor > 0.0 {
 				(
-					UnaMtoonOutlineWidthMode::WorldCoordinates,
+					if liltoon_like.mtoon.is_some_and(|mtoon| mtoon.outline_in_screen) {
+						UnaMtoonOutlineWidthMode::ScreenCoordinates
+					} else {
+						UnaMtoonOutlineWidthMode::WorldCoordinates
+					},
 					liltoon_like.outline.width_factor,
 					liltoon_like.outline.color_factor,
 					liltoon_like.outline.enable_lighting_factor,
@@ -8000,7 +8547,18 @@ fn mesh_draw_material_gpu_with_profiles(
 				u.alpha_mask.mode_factor.clamp(0.0, 4.0),
 				u.alpha_mask.scale_factor,
 				u.alpha_mask.value_factor,
-				u.blend_state.alpha_boost_factor.max(0.0),
+				// lil_common_frag uses _AlphaBoostFA only for ForwardAdd. The base
+				// One / OneMinusSrcAlpha pass premultiplies by opacity alone.
+				// Keep the existing conversion for other blends (including SrcAlpha fur).
+				if UnityBlend::authored(u).is_some()
+					|| (u.blend_state.source_factor - 1.0).abs() < 0.001
+						&& (u.blend_state.destination_factor - 10.0).abs() < 0.001
+						&& u.blend_state.operation_factor.abs() < 0.001
+				{
+					1.0
+				} else {
+					u.blend_state.alpha_boost_factor.max(0.0)
+				},
 			]
 		})
 		.unwrap_or([0.0, 1.0, 0.0, 1.0]);
@@ -8104,16 +8662,24 @@ fn mesh_draw_material_gpu_with_profiles(
 			[
 				u.flip_backface_normal_factor.clamp(0.0, 1.0),
 				u.shadow.backface_force_shadow_factor.clamp(0.0, 1.0),
-				0.0,
-				0.0,
+				f32::from(u8::from(u.rendering.fake_shadow_vector_factor.is_some())),
+				u.shadow.receive_factor.clamp(0.0, 1.0),
 			]
 		})
 		.unwrap_or([0.0, 0.0, 0.0, 0.0]);
 	let light_direction_override = liltoon_like
 		.map(|u| u.rendering.light_direction_override_factor)
 		.unwrap_or([0.0, 0.0, 0.0, 0.0]);
+	let fake_shadow_vector = liltoon_like.and_then(|u| u.rendering.fake_shadow_vector_factor).unwrap_or_default();
 	let outline_ext_params = liltoon_like
-		.map(|u| [u.outline.fix_width_factor.clamp(0.0, 1.0), u.outline.z_bias_factor, 0.0, 0.0])
+		.map(|u| {
+			[
+				u.outline.fix_width_factor.clamp(0.0, 1.0),
+				u.outline.z_bias_factor,
+				u.mtoon.and_then(|mtoon| mtoon.outline_max_distance).unwrap_or(0.0),
+				u.outline.vertex_width_mode_factor,
+			]
+		})
 		.unwrap_or([0.0, 0.0, 0.0, 0.0]);
 	let rim_color_factor = liltoon_like.map(|u| u.rim.color_factor);
 	let rim_color_gpu = rim_color_factor.unwrap_or([rim_color[0], rim_color[1], rim_color[2], 1.0]);
@@ -8199,7 +8765,10 @@ fn mesh_draw_material_gpu_with_profiles(
 		})
 		.unwrap_or([0.35, 0.05, 1.0, 1.0]);
 	let backlight_shadow_params = liltoon_like
-		.map(|u| [u.backlight.receive_shadow_factor.clamp(0.0, 1.0), 0.0, 0.0, 0.0])
+		.map(|u| {
+			let receives = material_receives_shadow(mat, mat.alpha_mode);
+			[u.backlight.receive_shadow_factor.clamp(0.0, 1.0), f32::from(u8::from(receives)), 0.0, 0.0]
+		})
 		.unwrap_or([1.0, 0.0, 0.0, 0.0]);
 	let backlight_color_uv_offset_scale = liltoon_like
 		.and_then(|u| texture_slot_uv_offset_scale(u, &["_BacklightColorTex"]))
@@ -8570,7 +9139,14 @@ fn mesh_draw_material_gpu_with_profiles(
 	let shade_color_rgb = source_rgb_to_linear([shade_color[0], shade_color[1], shade_color[2]], source_srgb_color_factors);
 	let matcap_color_rgb = source_rgb_to_linear([matcap_color[0], matcap_color[1], matcap_color[2]], source_srgb_color_factors);
 	let rim_color_gpu = source_rgba_to_linear(rim_color_gpu, source_srgb_color_factors);
-	let shading_params = [0.0, 1.0, 0.0, 0.0];
+	let mtoon_params = liltoon_like.and_then(|u| u.mtoon).map_or([0.0; 4], |mtoon| {
+		[
+			mtoon.rim_lift_factor,
+			mtoon.gi_equalization_factor.clamp(0.0, 1.0),
+			mtoon.shade_texture_factor,
+			mtoon.light_color_attenuation_factor.clamp(0.0, 1.0),
+		]
+	});
 	let transparent_with_z_write = material_transparent_with_zwrite(mat);
 	let uv_anim_params = liltoon_like
 		.map(|u| {
@@ -8596,7 +9172,7 @@ fn mesh_draw_material_gpu_with_profiles(
 				0.0
 			},
 		],
-		shading_params,
+		mtoon_params,
 		shadow_params,
 		shadow_ext_params,
 		shadow_ao_params,
@@ -8722,6 +9298,7 @@ fn mesh_draw_material_gpu_with_profiles(
 		outline_lit_color: source_rgba_to_linear(outline_lit_color, source_srgb_color_factors),
 		outline_lit_params,
 		outline_ext_params,
+		outline_tex_hsvg: liltoon_like.map_or([0.0, 1.0, 1.0, 1.0], |u| u.outline.texture_hsvg_factor),
 		alpha_mask_params,
 		fur_params,
 		fur_vector_params,
@@ -8735,6 +9312,7 @@ fn mesh_draw_material_gpu_with_profiles(
 		transparency_params,
 		material_ext_params,
 		light_direction_override,
+		fake_shadow_vector,
 		emissive_factor: [mat.emissive_factor[0], mat.emissive_factor[1], mat.emissive_factor[2], 24.0],
 		uv_anim_params,
 		uv_offset_scale: mat.uv_offset_scale,
@@ -9454,6 +10032,15 @@ impl SceneMeshes {
 				"fs_toon",
 				MeshPipelineRenderState::mesh_main(additive_toon_blend, true, sample_count),
 			),
+			DrawPipelineKind::BlendToonOutline => (
+				"mesh_blend_toon_outline",
+				"vs_outline",
+				"fs_outline",
+				MeshPipelineRenderState {
+					color_blend: premultiplied_blend,
+					..MeshPipelineRenderState::outline(sample_count)
+				},
+			),
 			DrawPipelineKind::TransparentToonBackpass => (
 				"mesh_transparent_toon_backpass",
 				"vs_main",
@@ -9497,21 +10084,7 @@ impl SceneMeshes {
 	) -> MeshPipelinePrewarmSummary {
 		let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
 			label: Some("mesh_prewarm_frame"),
-			entries: &[
-				wgpu::BindGroupLayoutEntry {
-					binding: 0,
-					visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-					ty: wgpu::BindingType::Buffer {
-						ty: wgpu::BufferBindingType::Uniform,
-						has_dynamic_offset: false,
-						min_binding_size: None,
-					},
-					count: None,
-				},
-				texture_bind_group_layout_entry(1, wgpu::ShaderStages::FRAGMENT),
-				sampler_bind_group_layout_entry(2, wgpu::ShaderStages::FRAGMENT),
-				texture_bind_group_layout_entry(3, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT),
-			],
+			entries: &mesh_frame_layout_entries(shader_variant_tier),
 		});
 		let material_entries = mesh_material_layout_entries(shader_variant_tier);
 		let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -9777,6 +10350,7 @@ impl SceneMeshes {
 		texture_compression_etc2_supported: bool,
 		processed_texture_cache: bool,
 		gpu_texture_compression_enabled: bool,
+		pace: Option<UploadPace>,
 		mut progress: impl FnMut(SceneMeshBuildProgress),
 	) -> Result<Self, String> {
 		let device_limits = device.limits();
@@ -9828,44 +10402,7 @@ impl SceneMeshes {
 		let scene_layout_start = Instant::now();
 		let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
 			label: Some("mesh_frame"),
-			entries: &[
-				wgpu::BindGroupLayoutEntry {
-					binding: 0,
-					visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-					ty: wgpu::BindingType::Buffer {
-						ty: wgpu::BufferBindingType::Uniform,
-						has_dynamic_offset: false,
-						min_binding_size: None,
-					},
-					count: None,
-				},
-				wgpu::BindGroupLayoutEntry {
-					binding: 1,
-					visibility: wgpu::ShaderStages::FRAGMENT,
-					ty: wgpu::BindingType::Texture {
-						multisampled: false,
-						view_dimension: wgpu::TextureViewDimension::D2,
-						sample_type: wgpu::TextureSampleType::Float { filterable: true },
-					},
-					count: None,
-				},
-				wgpu::BindGroupLayoutEntry {
-					binding: 2,
-					visibility: wgpu::ShaderStages::FRAGMENT,
-					ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-					count: None,
-				},
-				wgpu::BindGroupLayoutEntry {
-					binding: 3,
-					visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-					ty: wgpu::BindingType::Texture {
-						multisampled: false,
-						view_dimension: wgpu::TextureViewDimension::D2,
-						sample_type: wgpu::TextureSampleType::Float { filterable: true },
-					},
-					count: None,
-				},
-			],
+			entries: &mesh_frame_layout_entries(shader_variant_tier),
 		});
 
 		let material_entries = mesh_material_layout_entries(shader_variant_tier);
@@ -10087,28 +10624,16 @@ impl SceneMeshes {
 		});
 		let audio_link_view = audio_link_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-		let frame_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-			label: Some("mesh_frame"),
-			layout: &frame_layout,
-			entries: &[
-				wgpu::BindGroupEntry {
-					binding: 0,
-					resource: frame_buffer.as_entire_binding(),
-				},
-				wgpu::BindGroupEntry {
-					binding: 1,
-					resource: wgpu::BindingResource::TextureView(&screen_grab_fallback_view),
-				},
-				wgpu::BindGroupEntry {
-					binding: 2,
-					resource: wgpu::BindingResource::Sampler(&screen_grab_sampler),
-				},
-				wgpu::BindGroupEntry {
-					binding: 3,
-					resource: wgpu::BindingResource::TextureView(&audio_link_view),
-				},
-			],
-		});
+		let received_shadow_fallback_view = crate::received_shadow::create_map(device, 1);
+		let frame_bind_group = create_mesh_frame_bind_group(
+			device,
+			&frame_layout,
+			&frame_buffer,
+			&screen_grab_fallback_view,
+			&screen_grab_sampler,
+			&audio_link_view,
+			shader_variant_tier.is_high_capability().then_some(&received_shadow_fallback_view),
+		);
 
 		let mut samplers = vec![create_mesh_sampler(device, "mesh_sampler_default", &UnaTextureSampler::default())];
 		let reflection_cube_sampler =
@@ -10329,7 +10854,7 @@ impl SceneMeshes {
 					let mut slot = SceneImageTextureSlot::new(SceneImageTextureUpload::Source(source_upload));
 					if image_resident {
 						let upload_start = Instant::now();
-						match slot.ensure_uploaded(device, queue, None, &mut gpu_texture_compression) {
+						match slot.ensure_uploaded(device, queue, None, &mut gpu_texture_compression, pace.as_ref()) {
 							Some(view) => {
 								image_views.push(view);
 							}
@@ -10475,6 +11000,7 @@ impl SceneMeshes {
 								texture_compression_bc_supported,
 								gpu_texture_compression_enabled,
 							),
+							pace.as_ref(),
 						);
 						image_prepare_timings.upload += upload_elapsed;
 						image_texture_slots.push(slot);
@@ -10570,6 +11096,7 @@ impl SceneMeshes {
 								texture_compression_bc_supported,
 								gpu_texture_compression_enabled,
 							),
+							pace.as_ref(),
 						);
 						image_prepare_timings.upload += upload_elapsed;
 						image_texture_slots.push(slot);
@@ -10697,6 +11224,7 @@ impl SceneMeshes {
 							texture_compression_bc_supported,
 							gpu_texture_compression_enabled,
 						),
+						pace.as_ref(),
 					);
 					image_prepare_timings.upload += upload_elapsed;
 					image_texture_slots.push(slot);
@@ -11036,6 +11564,7 @@ impl SceneMeshes {
 						texture_compression_bc_supported,
 						gpu_texture_compression_enabled,
 					),
+					pace.as_ref(),
 				);
 				image_prepare_timings.upload += upload_elapsed;
 				image_texture_slots.push(slot);
@@ -11099,7 +11628,8 @@ impl SceneMeshes {
 		};
 
 		let scene_has_morph_targets = scene_has_morph_targets(scene);
-		let expression_names = if scene_has_morph_targets {
+		let expression_materials = expression_material_binds(catalog);
+		let expression_names = if scene_has_morph_targets || !expression_materials.is_empty() {
 			expression_names(catalog)
 		} else {
 			Vec::new()
@@ -11443,6 +11973,7 @@ impl SceneMeshes {
 				let fur_resource_elapsed = take_gpu_scene_step_elapsed(&mut step_start);
 				let vertex_count = buffer_upload.vertices.len();
 				draws.push(MeshDraw {
+					articulated_joy: ArticulatedJoy::detect(&morph_target_names, &morph_pos),
 					vertex_buffer,
 					index_buffer,
 					vertex_buffer_bytes,
@@ -11452,6 +11983,7 @@ impl SceneMeshes {
 					index_count,
 					draw_transform,
 					draw_transform_uploaded: None,
+					root_bone_node_index: skin.and_then(|skin| skin.skeleton_node),
 					draw_material: draw_material_buffer,
 					bind_material,
 					bind_outline_material,
@@ -11741,7 +12273,11 @@ impl SceneMeshes {
 				report("gpu-upload", total_steps, format!("Creating mesh pipeline {label}"));
 				let shader_features = pipeline_shader_features_by_key.get(&key).copied().unwrap_or_default();
 				let shader = draw_shader_modules.get(&shader_features).expect("draw shader module missing");
-				let pipeline_layout = pipeline_layout.clone();
+				let pipeline_layout = if key.kind == DrawPipelineKind::BlendToonOutline {
+					outline_pipeline_layout.clone()
+				} else {
+					pipeline_layout.clone()
+				};
 				let vb_layout = vb_layout.clone();
 				pipeline_handles.push((
 					key,
@@ -11796,6 +12332,51 @@ impl SceneMeshes {
 			format!("pipeline creation count={pipeline_count} outline={needs_outline_pipeline} fur={needs_fur_pipelines}"),
 			pipeline_start.elapsed(),
 		);
+		let received_shadow = (shader_variant_tier.is_high_capability()
+			&& draws.iter().any(|draw| material_receives_shadow(&draw.material, draw.alpha_mode)))
+		.then(|| {
+			let shadow_frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+				label: Some("received_shadow_frame"),
+				size: std::mem::size_of::<MeshFrameGpu>() as u64,
+				usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+				mapped_at_creation: false,
+			});
+			let shader = create_mesh_shader_module_for_features(
+				device,
+				shader_variant_tier,
+				UntoonShaderFeatures::default(),
+				"received_shadow_shader",
+			);
+			let view = crate::received_shadow::create_map(device, crate::received_shadow::MAP_SIZE);
+			let shadow_frame_bind_group = create_mesh_frame_bind_group(
+				device,
+				&frame_layout,
+				&shadow_frame_buffer,
+				&screen_grab_fallback_view,
+				&screen_grab_sampler,
+				&audio_link_view,
+				Some(&received_shadow_fallback_view),
+			);
+			crate::received_shadow::ReceivedShadow {
+				view,
+				frame_buffer: shadow_frame_buffer,
+				frame_bind_group: shadow_frame_bind_group,
+				pipeline: crate::received_shadow::create_pipeline(device, &pipeline_layout, &shader, &vb_layout, pipeline_cache),
+				bounds: None,
+			}
+		});
+		let frame_bind_group = match &received_shadow {
+			Some(shadow) => create_mesh_frame_bind_group(
+				device,
+				&frame_layout,
+				&frame_buffer,
+				&screen_grab_fallback_view,
+				&screen_grab_sampler,
+				&audio_link_view,
+				Some(&shadow.view),
+			),
+			None => frame_bind_group,
+		};
 		let has_morph_draws = draws.iter().any(|draw| draw.morph_target_count > 0);
 		let expression_value_capacity = expression_names.len();
 
@@ -11810,6 +12391,10 @@ impl SceneMeshes {
 			frame_uploaded: None,
 			frame_layout,
 			frame_bind_group,
+			received_shadow,
+			received_shadow_fallback_view: shader_variant_tier.is_high_capability().then_some(received_shadow_fallback_view),
+			takes_received_shadow: false,
+			draws_received_shadow: false,
 			material_layout,
 			outline_material_layout,
 			morph_bind_group_layout,
@@ -11835,6 +12420,7 @@ impl SceneMeshes {
 			opaque_batches: draw_state.opaque_batches,
 			transparent_backpass_draw_indices: draw_state.transparent_backpass_draw_indices.into_boxed_slice(),
 			blended_batches: draw_state.blended_batches,
+			dissolve_overrides: Vec::new(),
 			active_draw_indices: draw_state.active_draw_indices.into_boxed_slice(),
 			active_morph_draw_indices: draw_state.active_morph_draw_indices.into_boxed_slice(),
 			needs_screen_refraction: draw_state.needs_screen_refraction,
@@ -11847,7 +12433,11 @@ impl SceneMeshes {
 			runtime_requirements: draw_state.runtime_requirements,
 			visibility_scratch: Vec::new(),
 			expression_names: expression_names.into_boxed_slice(),
+			expression_rules: catalog.and_then(UnaExpressionRules::new),
 			expression_value_scratch: Vec::with_capacity(expression_value_capacity),
+			expression_materials: expression_materials.into_boxed_slice(),
+			applied_material_weights: Vec::new(),
+			expression_materials_stale: false,
 			last_morph_expression_values: Vec::with_capacity(expression_value_capacity),
 			last_morph_expression_values_valid: false,
 			last_morph_name_overrides: BTreeMap::new(),
@@ -12026,6 +12616,14 @@ impl SceneMeshes {
 		audio_link_params: [f32; 4],
 	) {
 		let sh = spherical_harmonics;
+		let to_light = light_dir.truncate();
+		let shadow = self
+			.received_shadow
+			.as_ref()
+			.filter(|_| self.takes_received_shadow && light_color.truncate().max_element() * light_color.w > 0.0)
+			.and_then(|shadow| shadow.bounds)
+			.map(|bounds| crate::received_shadow::light_view_proj(bounds, to_light));
+		self.draws_received_shadow = shadow.is_some();
 		let f = MeshFrameGpu {
 			view_proj: view_proj.to_cols_array_2d(),
 			view: view.to_cols_array_2d(),
@@ -12042,11 +12640,59 @@ impl SceneMeshes {
 			sh_c: sh.map_or([0.0; 4], |sh| sh.c),
 			time_params: [time_secs, 0.0, 0.0, 0.0],
 			audio_link_params,
-			_pad: [[0.0; 4]; 2],
+			shadow_params: shadow.map_or([0.0; 4], |(_, texel)| [1.0, texel, crate::received_shadow::MAP_SIZE as f32, 0.0]),
+			shadow_view_proj: shadow.map_or(Mat4::IDENTITY, |(light, _)| light).to_cols_array_2d(),
 		};
 		if self.frame_uploaded != Some(f) {
 			queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&f));
+			if let (Some(shadow), Some((light, _))) = (&self.received_shadow, shadow) {
+				let seen_from_light = MeshFrameGpu {
+					view_proj: light.to_cols_array_2d(),
+					shadow_params: [0.0; 4],
+					..f
+				};
+				queue.write_buffer(&shadow.frame_buffer, 0, bytemuck::bytes_of(&seen_from_light));
+			}
 			self.frame_uploaded = Some(f);
+		}
+	}
+
+	fn received_shadow_view(&self) -> Option<&wgpu::TextureView> {
+		self.received_shadow
+			.as_ref()
+			.map(|shadow| &shadow.view)
+			.or(self.received_shadow_fallback_view.as_ref())
+	}
+
+	pub fn encode_received_shadow(&self, encoder: &mut wgpu::CommandEncoder) {
+		let Some(shadow) = self.received_shadow.as_ref().filter(|_| self.draws_received_shadow) else {
+			return;
+		};
+		let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+			label: Some("received_shadow"),
+			color_attachments: &[],
+			depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+				view: &shadow.view,
+				depth_ops: Some(wgpu::Operations {
+					load: wgpu::LoadOp::Clear(1.0),
+					store: wgpu::StoreOp::Store,
+				}),
+				stencil_ops: None,
+			}),
+			timestamp_writes: None,
+			occlusion_query_set: None,
+			multiview_mask: None,
+		});
+		pass.set_pipeline(&shadow.pipeline);
+		pass.set_bind_group(0, &shadow.frame_bind_group, &[]);
+		let mut state = DrawBindState {
+			frame_bound: true,
+			..Default::default()
+		};
+		for &draw_index in &self.active_draw_indices {
+			if material_untoon_profile(&self.draws[draw_index].material).is_none_or(|u| u.rendering.fake_shadow_vector_factor.is_none()) {
+				self.draw_inner(&mut pass, &mut state, draw_index);
+			}
 		}
 	}
 
@@ -12252,7 +12898,71 @@ impl SceneMeshes {
 		self.last_morph_name_overrides_valid = false;
 	}
 
-	fn rewrite_avatar_materials(&self, queue: &wgpu::Queue) {
+	/// Only the animated renderer gets a uniform override. Sharing the underlying
+	/// material (for example with a holster) must not propagate the dissolve.
+	pub(crate) fn update_dissolve_overrides(&mut self, queue: &wgpu::Queue, values: impl Iterator<Item = (usize, f32)>) {
+		const OFFSET: u64 = std::mem::offset_of!(MeshDrawMaterialGpu, dissolve_params) as u64 + 8;
+		let mut values = values.peekable();
+		if self.dissolve_overrides.is_empty() && values.peek().is_none() {
+			return;
+		}
+		let previous = self.dissolve_overrides.len();
+		for (node, z) in values {
+			for &index in &self.active_draw_indices {
+				let draw = &self.draws[index];
+				if draw.world_node_index == node
+					&& material_untoon_profile(&draw.material).is_some_and(|p| p.dissolve.params_factor[0] > 0.5)
+				{
+					queue.write_buffer(&draw.draw_material, OFFSET, bytemuck::bytes_of(&z));
+					self.dissolve_overrides.push(index);
+				}
+			}
+		}
+		let (old, current) = self.dissolve_overrides.split_at(previous);
+		for &index in old {
+			if current.contains(&index) {
+				continue;
+			}
+			let draw = &self.draws[index];
+			if let Some(profile) = material_untoon_profile(&draw.material) {
+				let base = profile.dissolve.params_factor[2];
+				queue.write_buffer(&draw.draw_material, OFFSET, bytemuck::bytes_of(&base));
+			}
+		}
+		self.dissolve_overrides.drain(..previous);
+	}
+
+	/// 表情の重みが変わった時だけ、その表情が変える材質を書き直す。
+	fn update_expression_materials(&mut self, queue: &wgpu::Queue) {
+		if self.expression_materials.is_empty() {
+			return;
+		}
+		let weight = |values: &[f32], at: usize| values.get(at).copied().unwrap_or(0.0);
+		let (now, before) = (&self.expression_value_scratch, &self.applied_material_weights);
+		let stale = std::mem::take(&mut self.expression_materials_stale);
+		if !stale && self.expression_materials.iter().all(|&(at, _)| weight(now, at) == weight(before, at)) {
+			return;
+		}
+		for draw in &self.draws {
+			let mut binds = self
+				.expression_materials
+				.iter()
+				.filter(|(_, bind)| draw.material_slot_index == Some(bind.material_index))
+				.map(|&(at, bind)| (bind, weight(now, at)))
+				.peekable();
+			if binds.peek().is_none() {
+				continue;
+			}
+			let mut material = draw.material.clone();
+			apply_expression_material_binds(&mut material, binds);
+			let material = mesh_draw_material_gpu_runtime(&material, &self.opts, draw.mesh_index, draw.primitive_index);
+			queue.write_buffer(&draw.draw_material, 0, bytemuck::bytes_of(&material));
+		}
+		self.applied_material_weights.clone_from(&self.expression_value_scratch);
+	}
+
+	fn rewrite_avatar_materials(&mut self, queue: &wgpu::Queue) {
+		self.expression_materials_stale = true;
 		for draw in &self.draws {
 			let material = mesh_draw_material_gpu_runtime(&draw.material, &self.opts, draw.mesh_index, draw.primitive_index);
 			queue.write_buffer(&draw.draw_material, 0, bytemuck::bytes_of(&material));
@@ -12330,6 +13040,7 @@ impl SceneMeshes {
 			changed += 1;
 		}
 		if changed > 0 {
+			self.expression_materials_stale = true;
 			self.rebuild_draw_order();
 		}
 		changed
@@ -12484,6 +13195,17 @@ impl SceneMeshes {
 		None
 	}
 
+	fn draw_blended_inner(&self, pass: &mut wgpu::RenderPass<'_>, state: &mut DrawBindState, kind: DrawPipelineKind, draw_index: usize) {
+		let draw = &self.draws[draw_index];
+		if kind != DrawPipelineKind::BlendToonOutline {
+			Self::set_draw_stencil_reference(pass, draw);
+			self.draw_inner(pass, state, draw_index);
+		} else if let Some(bind_material) = draw.bind_outline_material.as_ref() {
+			pass.set_stencil_reference(draw.outline_stencil_state.reference as u32);
+			self.draw_inner_with_material(pass, state, draw_index, bind_material);
+		}
+	}
+
 	fn draw_blended_batches_until(&self, pass: &mut wgpu::RenderPass<'_>, state: &mut DrawBindState, end: Option<(usize, usize)>) {
 		let Some((end_batch, end_pos)) = end else {
 			self.draw_blended_batches_from(pass, state, None);
@@ -12494,14 +13216,14 @@ impl SceneMeshes {
 				break;
 			}
 			pass.set_pipeline(self.pipeline_for_key(batch.pipeline));
+			*state = DrawBindState::default();
 			let len = if batch_index == end_batch {
 				end_pos
 			} else {
 				batch.draw_indices.len()
 			};
 			for &draw_index in batch.draw_indices.iter().take(len) {
-				Self::set_draw_stencil_reference(pass, &self.draws[draw_index]);
-				self.draw_inner(pass, state, draw_index);
+				self.draw_blended_inner(pass, state, batch.pipeline.kind, draw_index);
 			}
 		}
 	}
@@ -12510,10 +13232,10 @@ impl SceneMeshes {
 		let (start_batch, start_pos) = start.unwrap_or((0, 0));
 		for (batch_index, batch) in self.blended_batches.iter().enumerate().skip(start_batch) {
 			pass.set_pipeline(self.pipeline_for_key(batch.pipeline));
+			*state = DrawBindState::default();
 			let skip = if batch_index == start_batch { start_pos } else { 0 };
 			for &draw_index in batch.draw_indices.iter().skip(skip) {
-				Self::set_draw_stencil_reference(pass, &self.draws[draw_index]);
-				self.draw_inner(pass, state, draw_index);
+				self.draw_blended_inner(pass, state, batch.pipeline.kind, draw_index);
 			}
 		}
 	}
@@ -12587,7 +13309,7 @@ impl SceneMeshes {
 		let t_expression0 = Instant::now();
 		self.expression_value_scratch.clear();
 		let mut expression_values_active = false;
-		if !self.active_morph_draw_indices.is_empty() && (expr_weights.is_some() || expression_overrides.is_some()) {
+		if (!self.active_morph_draw_indices.is_empty() || !self.expression_materials.is_empty()) && (expr_weights.is_some() || expression_overrides.is_some()) {
 			self.expression_value_scratch.extend(self.expression_names.iter().map(|name| {
 				let value = expression_overrides
 					.and_then(|overrides| overrides.get(name).copied())
@@ -12596,10 +13318,14 @@ impl SceneMeshes {
 				expression_values_active |= value != 0.0;
 				value
 			}));
+			if let Some(rules) = &self.expression_rules {
+				rules.apply(&mut self.expression_value_scratch);
+			}
 			if !expression_values_active {
 				self.expression_value_scratch.clear();
 			}
 		}
+		self.update_expression_materials(queue);
 		timings.expression_values_ms = t_expression0.elapsed().as_secs_f32() * 1000.0;
 		let t_skin0 = Instant::now();
 		let mut skin_palette_write_ms = 0.0;
@@ -12683,6 +13409,9 @@ impl SceneMeshes {
 								morph_name_overrides,
 								&mut d.morph_weight_scratch,
 							);
+							if let Some(joy) = &d.articulated_joy {
+								joy.apply(&mut d.morph_weight_scratch);
+							}
 						}
 
 						if d.morph_weight_scratch.len() == d.morph_target_count {
@@ -12706,6 +13435,7 @@ impl SceneMeshes {
 			morph_weights_ms = t_morph0.elapsed().as_secs_f32() * 1000.0;
 		}
 
+		self.update_received_shadow_bounds(scene, world);
 		for &draw_index in &self.active_draw_indices {
 			let Some(d) = self.draws.get_mut(draw_index) else {
 				continue;
@@ -12713,7 +13443,11 @@ impl SceneMeshes {
 			let mesh_world = world.get(d.world_node_index).copied().unwrap_or(Mat4::IDENTITY);
 
 			let model = mesh_world.to_cols_array_2d();
-			let transform = MeshDrawTransformGpu { model };
+			let object = d.root_bone_node_index.and_then(|node| world.get(node)).unwrap_or(&mesh_world);
+			let transform = MeshDrawTransformGpu {
+				model,
+				object: object.to_cols_array_2d(),
+			};
 			let transform_changed = d.draw_transform_uploaded != Some(transform);
 			if transform_changed {
 				queue.write_buffer(&d.draw_transform, 0, bytemuck::bytes_of(&transform));
@@ -12733,6 +13467,34 @@ impl SceneMeshes {
 		timings.draw_transform_ms = t_draw0.elapsed().as_secs_f32() * 1000.0;
 		timings.morph_weights_ms = morph_weights_ms;
 		timings
+	}
+
+	fn update_received_shadow_bounds(&mut self, scene: &UnaSceneSnapshot, world: &[Mat4]) {
+		let Some(shadow) = &mut self.received_shadow else {
+			return;
+		};
+		let draws = &self.draws;
+		self.takes_received_shadow = self
+			.active_draw_indices
+			.iter()
+			.any(|&index| material_receives_shadow(&draws[index].material, draws[index].alpha_mode));
+		if !self.takes_received_shadow {
+			return;
+		}
+		let palettes = &self.skin_palettes;
+		let joints = self
+			.active_skin_palette_indices
+			.iter()
+			.filter_map(|&index| scene.skins.get(palettes[index].key.skin_index?))
+			.flat_map(|skin| skin.joint_nodes.iter().copied());
+		shadow.bounds = self
+			.active_draw_indices
+			.iter()
+			.map(|&index| draws[index].world_node_index)
+			.chain(joints)
+			.filter_map(|node| Some(world.get(node)?.w_axis.truncate()).filter(|place| place.is_finite()))
+			.map(|place| (place, place))
+			.reduce(|(min, max), (place, _)| (min.min(place), max.max(place)));
 	}
 
 	pub fn refresh_morph_defaults_from_scene(&mut self, scene: &UnaSceneSnapshot) -> usize {
@@ -12797,7 +13559,7 @@ impl SceneMeshes {
 	}
 
 	pub fn refresh_asset_group_residency(&mut self, scene: &UnaSceneSnapshot, active_asset_groups: &[String]) -> usize {
-		self.refresh_asset_group_residency_with_changes(scene, active_asset_groups)
+		self.refresh_asset_group_residency_with_changes(scene, active_asset_groups, |_| false)
 			.active_draw_state_changed_count
 	}
 
@@ -12805,6 +13567,7 @@ impl SceneMeshes {
 		&mut self,
 		scene: &UnaSceneSnapshot,
 		active_asset_groups: &[String],
+		transition_node: impl Fn(usize) -> bool,
 	) -> SceneMeshAssetResidencyRefresh {
 		let mut refresh = SceneMeshAssetResidencyRefresh::default();
 		let asset_residency = SceneAssetResidencySets::for_scene(scene, active_asset_groups);
@@ -12828,8 +13591,21 @@ impl SceneMeshes {
 				.get(draw_index)
 				.map(|draw| (draw.texture_indices.as_ref(), draw.cube_texture_indices.as_ref()))
 		});
-		let (next_image_texture_residency, next_cube_texture_residency) =
+		let (mut next_image_texture_residency, next_cube_texture_residency) =
 			texture_residency_for_active_draws(scene, &asset_residency, active_draw_texture_indices);
+		// During a dissolve both renderers may be hidden briefly. Keep already
+		// loaded textures through the gap without loading inactive outfits.
+		for draw in &self.draws {
+			if draw.asset_resident && !draw.visible && transition_node(draw.world_node_index) {
+				for &index in &draw.texture_indices {
+					if self.image_texture_residency.get(index) == Some(&true) && asset_residency.image_resident(index) {
+						if let Some(slot) = next_image_texture_residency.get_mut(index) {
+							*slot = true;
+						}
+					}
+				}
+			}
+		}
 		refresh.image_texture_load_indices = residency_load_indices(&self.image_texture_residency, &next_image_texture_residency);
 		refresh.image_texture_unload_indices = residency_unload_indices(&self.image_texture_residency, &next_image_texture_residency);
 		refresh.cube_texture_load_indices = residency_load_indices(&self.cube_texture_residency, &next_cube_texture_residency);
@@ -13175,28 +13951,15 @@ impl SceneMeshes {
 	}
 
 	pub fn set_screen_grab_view(&mut self, device: &wgpu::Device, view: &wgpu::TextureView) {
-		self.frame_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-			label: Some("mesh_frame"),
-			layout: &self.frame_layout,
-			entries: &[
-				wgpu::BindGroupEntry {
-					binding: 0,
-					resource: self.frame_buffer.as_entire_binding(),
-				},
-				wgpu::BindGroupEntry {
-					binding: 1,
-					resource: wgpu::BindingResource::TextureView(view),
-				},
-				wgpu::BindGroupEntry {
-					binding: 2,
-					resource: wgpu::BindingResource::Sampler(&self.screen_grab_sampler),
-				},
-				wgpu::BindGroupEntry {
-					binding: 3,
-					resource: wgpu::BindingResource::TextureView(&self.audio_link_view),
-				},
-			],
-		});
+		self.frame_bind_group = create_mesh_frame_bind_group(
+			device,
+			&self.frame_layout,
+			&self.frame_buffer,
+			view,
+			&self.screen_grab_sampler,
+			&self.audio_link_view,
+			self.received_shadow_view(),
+		);
 	}
 
 	pub fn reset_screen_grab_view(&mut self, device: &wgpu::Device) {
@@ -13613,6 +14376,21 @@ mod tests {
 
 		assert!(refresh.has_scoped_resource_changes());
 		assert!(!SceneMeshAssetResidencyRefresh::default().has_scoped_resource_changes());
+	}
+
+	#[test]
+	fn paced_uploads_cover_every_row_once_within_the_budget() {
+		for (bytes_per_row, rows) in [(4096 * 4, 4096), (8192 * 4, 8192), (4096, 1024), (16, 1), (u32::MAX, 3)] {
+			let bands = upload_row_bands(bytes_per_row, rows, true).collect::<Vec<_>>();
+			let mut next = 0;
+			for &(row, count) in &bands {
+				assert_eq!(row, next);
+				assert!(count == 1 || u64::from(count) * u64::from(bytes_per_row) <= UPLOAD_PACE_BYTES);
+				next += count;
+			}
+			assert_eq!(next, rows);
+			assert_eq!(upload_row_bands(bytes_per_row, rows, false).collect::<Vec<_>>(), [(0, rows)]);
+		}
 	}
 
 	#[test]
@@ -14074,12 +14852,7 @@ mod tests {
 
 		let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
 			label: Some("mesh_frame_test"),
-			entries: &[
-				uniform_bind_group_layout_entry(0, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT),
-				texture_bind_group_layout_entry(1, wgpu::ShaderStages::FRAGMENT),
-				sampler_bind_group_layout_entry(2, wgpu::ShaderStages::FRAGMENT),
-				texture_bind_group_layout_entry(3, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT),
-			],
+			entries: &mesh_frame_layout_entries(shader_variant_tier),
 		});
 		let material_entries = mesh_material_layout_entries(shader_variant_tier);
 		let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -14308,6 +15081,11 @@ mod tests {
 		};
 		assert!(rgba_upload_uses_linear_format(TextureRole::GenericColor, Some(&source)));
 		assert!(rgba_upload_uses_linear_format(TextureRole::Data, None));
+		assert!(rgba_upload_uses_linear_format(TextureRole::Data, Some(&empty_source_metadata())));
+		assert!(!rgba_upload_uses_linear_format(
+			TextureRole::GenericColor,
+			Some(&empty_source_metadata())
+		));
 		assert!(!rgba_upload_uses_linear_format(TextureRole::GenericColor, None));
 	}
 
@@ -15694,6 +16472,27 @@ mod tests {
 	}
 
 	#[test]
+	fn early_transparent_queue_draws_one_pass_shaders_first() {
+		// (name, queue, back pass, outline, draw index, pass)
+		let mut draws = [
+			("lace back", 2460, true, true, 0, 0),
+			("lace main", 2460, true, true, 0, 2),
+			("ribbon back", 2460, true, true, 1, 0),
+			("ribbon main", 2460, true, true, 1, 2),
+			("stockings", 2460, false, false, 2, 2),
+			("veil back", 3000, true, false, 3, 0),
+			("veil main", 3000, true, false, 3, 2),
+			("glass", 3000, false, false, 4, 2),
+		];
+
+		draws.sort_by_key(|&(_, queue, back, outline, index, pass)| blended_draw_order_key(queue, back, outline, index, pass));
+
+		let order = draws.map(|d| d.0);
+		assert_eq!(order[..5], ["stockings", "lace back", "ribbon back", "lace main", "ribbon main"]);
+		assert_eq!(order[5..], ["veil back", "veil main", "glass"]);
+	}
+
+	#[test]
 	fn transparent_backpass_orders_with_its_source_draw() {
 		let mut draws = vec![
 			(DrawPipelineKind::LilToonGemPre, 0usize),
@@ -15721,42 +16520,12 @@ mod tests {
 
 	#[test]
 	fn transparent_zwrite_toon_uses_backpass_before_forward_pass() {
-		assert!(transparent_backpass_enabled(
-			UnaAlphaMode::Blend,
-			true,
-			UnaShadingModel::LilToonLike,
-			true
-		));
-		assert!(!transparent_backpass_enabled(
-			UnaAlphaMode::Blend,
-			true,
-			UnaShadingModel::MToonLike,
-			true
-		));
-		assert!(!transparent_backpass_enabled(
-			UnaAlphaMode::Blend,
-			true,
-			UnaShadingModel::LitLambert,
-			true
-		));
-		assert!(!transparent_backpass_enabled(
-			UnaAlphaMode::Opaque,
-			true,
-			UnaShadingModel::LilToonLike,
-			true
-		));
-		assert!(!transparent_backpass_enabled(
-			UnaAlphaMode::Blend,
-			false,
-			UnaShadingModel::LilToonLike,
-			true
-		));
-		assert!(!transparent_backpass_enabled(
-			UnaAlphaMode::Blend,
-			true,
-			UnaShadingModel::LilToonLike,
-			false
-		));
+		let on = transparent_backpass_enabled;
+		assert!(on(UnaAlphaMode::Blend, UnaShadingModel::LilToonLike, true));
+		assert!(!on(UnaAlphaMode::Blend, UnaShadingModel::MToonLike, true));
+		assert!(!on(UnaAlphaMode::Blend, UnaShadingModel::LitLambert, true));
+		assert!(!on(UnaAlphaMode::Opaque, UnaShadingModel::LilToonLike, true));
+		assert!(!on(UnaAlphaMode::Blend, UnaShadingModel::LilToonLike, false));
 		assert!(transparent_forward_zwrite_enabled(
 			UnaAlphaMode::Blend,
 			true,
@@ -15782,9 +16551,11 @@ mod tests {
 	#[test]
 	fn liltoon_blend_state_controls_transparent_zwrite() {
 		let mut enabled_liltoon = un_avatar_core::UnaLilToonLikeMaterial::default();
-		enabled_liltoon.blend_state.pre_zwrite_factor = 1.0;
+		// The back pass's own depth write must not decide the main pass's.
+		enabled_liltoon.blend_state.pre_zwrite_factor = 0.0;
 		let mut disabled_liltoon = enabled_liltoon.clone();
-		disabled_liltoon.blend_state.pre_zwrite_factor = 0.0;
+		disabled_liltoon.blend_state.pre_zwrite_factor = 1.0;
+		disabled_liltoon.blend_state.zwrite_factor = 0.0;
 		let enabled = UnaMaterialPbr {
 			shading: UnaShadingModel::LilToonLike,
 			alpha_mode: UnaAlphaMode::Blend,
@@ -17394,7 +18165,7 @@ mod tests {
 	fn liltoon_runtime_draw_uniforms_do_not_leak_mtoon_profile_values() {
 		let mut liltoon_like = un_avatar_core::UnaLilToonLikeMaterial::default();
 		liltoon_like.main_color.main_uv_scroll_rotate_factor = [0.01, 0.02, 0.03, 0.0];
-		liltoon_like.blend_state.pre_zwrite_factor = 0.0;
+		liltoon_like.blend_state.zwrite_factor = 0.0;
 		let hostile_mtoon = UnaMtoonMaterial {
 			shading_shift_factor: 0.37,
 			shading_toony_factor: 0.42,
@@ -17422,7 +18193,7 @@ mod tests {
 
 		let draw = mesh_draw_material_gpu_runtime(&mat, &SceneMeshLoadOpts::default(), 0, 0);
 
-		assert_eq!(draw.shading_params, [0.0, 1.0, 0.0, 0.0]);
+		assert_eq!(draw.mtoon_params, [0.0; 4]);
 		assert_eq!(draw.outline_params[3], 0.0);
 		assert_eq!(draw.uv_anim_params, [0.01, 0.02, 0.03, 0.0]);
 	}
@@ -17554,18 +18325,76 @@ mod tests {
 	}
 
 	#[test]
-	fn liltoon_alpha_boost_reaches_premultiply_uniform() {
-		let mut liltoon_like = un_avatar_core::UnaLilToonLikeMaterial::default();
-		liltoon_like.blend_state.alpha_boost_factor = 10.0;
-		let mat = UnaMaterialPbr {
-			liltoon_like: Some(liltoon_like),
-			alpha_mode: UnaAlphaMode::Blend,
+	fn a_multiplying_material_keeps_its_own_blend() {
+		let mut profile = un_avatar_core::UnaLilToonLikeMaterial {
+			source_profile: un_avatar_core::UnaLilToonLikeSourceProfile::Liltoon,
 			..Default::default()
 		};
+		profile.blend_state.alpha_destination_factor = 10.0;
+		for (source, destination) in [(1.0, 0.0), (1.0, 1.0), (1.0, 10.0), (5.0, 10.0)] {
+			(profile.blend_state.source_factor, profile.blend_state.destination_factor) = (source, destination);
+			assert_eq!(UnityBlend::authored(&profile), None);
+		}
+		(profile.blend_state.source_factor, profile.blend_state.destination_factor) = (0.0, 3.0);
+		let blend = UnityBlend::authored(&profile).expect("multiply").to_wgpu();
+		assert_eq!(blend.color.src_factor, wgpu::BlendFactor::Zero);
+		assert_eq!(blend.color.dst_factor, wgpu::BlendFactor::Src);
+		assert_eq!(blend.alpha.dst_factor, wgpu::BlendFactor::OneMinusSrcAlpha);
+	}
 
-		let draw = mesh_draw_material_gpu(&mat, &SceneMeshLoadOpts::default(), 0, 0);
+	#[test]
+	fn only_what_unity_darkens_takes_the_shadow_of_the_avatar() {
+		let material = |change: fn(&mut un_avatar_core::UnaLilToonLikeMaterial)| {
+			let mut profile = un_avatar_core::UnaLilToonLikeMaterial::default();
+			change(&mut profile);
+			UnaMaterialPbr {
+				shading: UnaShadingModel::LilToonLike,
+				liltoon_like: Some(profile),
+				..Default::default()
+			}
+		};
+		let receives = |change| material_receives_shadow(&material(change), UnaAlphaMode::Opaque);
+		assert!(!receives(|_| {}));
+		assert!(!receives(|u| (u.shadow.enabled_factor, u.shadow.receive_factor) = (0.0, 1.0)));
+		assert!(receives(|u| (u.shadow.enabled_factor, u.shadow.receive_factor) = (1.0, 0.7)));
+		assert!(!receives(|u| {
+			(u.shadow.enabled_factor, u.shadow.receive_factor) = (1.0, 0.7);
+			u.rendering.render_queue_number = Some(2501);
+		}));
+		let gpu = mesh_draw_material_gpu(
+			&material(|u| {
+				(u.shadow.enabled_factor, u.shadow.receive_factor) = (1.0, 0.7);
+				u.rendering.fake_shadow_vector_factor = Some([0.6, 3.0, 0.0, 0.004]);
+			}),
+			&SceneMeshLoadOpts::default(),
+			0,
+			0,
+		);
+		assert_eq!(gpu.material_ext_params[2..], [1.0, 0.7]);
+		assert_eq!(gpu.backlight_shadow_params[1], 1.0);
+		assert_eq!(gpu.fake_shadow_vector, [0.6, 3.0, 0.0, 0.004]);
+	}
 
-		assert_eq!(draw.alpha_mask_params[3], 10.0);
+	#[test]
+	fn liltoon_base_premultiply_scale_depends_on_authored_blend() {
+		for (source, destination, boost, expected) in [
+			(1.0, 10.0, 10.0, 1.0),
+			(1.0, 10.0, 0.0, 1.0),
+			(5.0, 10.0, 10.0, 10.0),
+			(1.0, 1.0, 3.0, 3.0),
+		] {
+			let mut profile = un_avatar_core::UnaLilToonLikeMaterial::default();
+			profile.blend_state.source_factor = source;
+			profile.blend_state.destination_factor = destination;
+			profile.blend_state.alpha_boost_factor = boost;
+			let mat = UnaMaterialPbr {
+				liltoon_like: Some(profile),
+				alpha_mode: UnaAlphaMode::Blend,
+				..Default::default()
+			};
+			let draw = mesh_draw_material_gpu(&mat, &SceneMeshLoadOpts::default(), 0, 0);
+			assert_eq!(draw.alpha_mask_params[3], expected);
+		}
 	}
 
 	#[test]
@@ -17594,6 +18423,11 @@ mod tests {
 			..Default::default()
 		};
 		assert!(material_is_fully_invisible_for_draw(&mat, &SceneMeshLoadOpts::default()));
+		let shown_by_a_face = UnaMaterialPbr {
+			alpha_by_expression: true,
+			..mat.clone()
+		};
+		assert!(!material_is_fully_invisible_for_draw(&shown_by_a_face, &SceneMeshLoadOpts::default()));
 		assert!(!material_is_fully_invisible_for_draw(
 			&mat,
 			&SceneMeshLoadOpts {
@@ -17637,6 +18471,28 @@ mod tests {
 
 		assert_eq!(draw.params[1], UnaAlphaMode::Opaque.as_shader_alpha_kind());
 		assert_eq!(draw.base_color[3], 1.0);
+	}
+
+	#[test]
+	fn liltoon_back_faces_and_fur_have_their_own_flags() {
+		use un_avatar_core::{UnaLilToonLikeMaterial, UnaLilToonLikeSourceProfile};
+		let flags = |source_profile, fur_cull: f32| {
+			let mut toon = UnaLilToonLikeMaterial {
+				source_profile,
+				..Default::default()
+			};
+			toon.fur.cull_factor = fur_cull;
+			let mat = UnaMaterialPbr {
+				cull_mode: UnaCullMode::Off,
+				..Default::default()
+			};
+			mesh_draw_material_gpu_with_profiles(&mat, Some(&toon), &SceneMeshLoadOpts::default(), 0, 0).params[3].to_bits()
+		};
+		let ours = MAT_LILTOON_SOURCE | MAT_FUR_CULL_FRONT | MAT_FUR_CULL_BACK;
+		assert_eq!(flags(UnaLilToonLikeSourceProfile::Liltoon, 0.0) & ours, MAT_LILTOON_SOURCE);
+		assert_eq!(flags(UnaLilToonLikeSourceProfile::LiltoonGem, 1.0) & ours, MAT_LILTOON_SOURCE | MAT_FUR_CULL_FRONT);
+		assert_eq!(flags(UnaLilToonLikeSourceProfile::Liltoon, 2.0) & ours, MAT_LILTOON_SOURCE | MAT_FUR_CULL_BACK);
+		assert_eq!(flags(UnaLilToonLikeSourceProfile::MtoonConverted, 0.0) & ours, 0);
 	}
 
 	#[test]

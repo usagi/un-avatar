@@ -10,7 +10,7 @@ repository.workspace = true
 autobins = false
 
 [[bin]]
-name = "un-avatar"
+name = "un-avatar-cli"
 path = "src/main.rs"
 
 [dependencies]

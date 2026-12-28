@@ -40,7 +40,7 @@ dirs = "6"
 jiff = "0.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
-zenoh = { workspace = true }
+un-link-session = { workspace = true }
 tauri = { version = "2.11.1", features = [
  "tray-icon",
  "image-ico",
@@ -56,7 +56,9 @@ un-avatar-io = { path = "../../../crates/un-avatar-io" }
 un-avatar-io-gltf = { path = "../../../crates/un-avatar-io-gltf" }
 un-avatar-io-vrm = { path = "../../../crates/un-avatar-io-vrm" }
 un-avatar-skeleton = { path = "../../../crates/un-avatar-skeleton" }
+un-avatar-zenoh = { path = "../../../crates/un-avatar-zenoh" }
 midir = "0.10"
+cpal = "0.15"
 pollster = "0.4"
 regex = { workspace = true }
 # i18n: shared crate `un-i18n` (<https://github.com/usagi/un-common>). Pin `rev` on release branches.

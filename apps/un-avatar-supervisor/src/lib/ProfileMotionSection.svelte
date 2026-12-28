@@ -2,10 +2,14 @@
 	import type { MotionSetting, ProfileSettingValue } from "./profileTypes";
 	import { _ } from "svelte-i18n";
 	import ProfileLookAtMotionFields from "./ProfileLookAtMotionFields.svelte";
+	import ProfileArmPose from "./ProfileArmPose.svelte";
+	import ProfileLipSync from "./ProfileLipSync.svelte";
 	import ProfileMotionChannels from "./ProfileMotionChannels.svelte";
 	import ProfileToggleField from "./ProfileToggleField.svelte";
 
 	export let setting: MotionSetting;
+	export let listInputs: () => Promise<string[]>;
+	export let status: string | null;
 	export let busy = false;
 	export let onUpdateSettingValue: (field: string, value: ProfileSettingValue) => void | Promise<void>;
 	export let onActivate: () => void;
@@ -21,6 +25,10 @@
 	<div class="section-title-row">
 		<h3>{$_("profiles.editor.motion")}</h3>
 	</div>
+
+	<ProfileLipSync {setting} {busy} {status} {listInputs} {onUpdateSettingValue} />
+
+	<ProfileArmPose {setting} {busy} {onUpdateSettingValue} />
 
 	<ProfileMotionChannels {setting} {busy} {onUpdateSettingValue} />
 

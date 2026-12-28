@@ -1,5 +1,9 @@
 import "./styles.css";
 import "./un-series.css";
+import "./vendor/unuit/theme-preview.css";
+import "./vendor/unuit/theme-bridge.css";
+import "./vendor/unuit/theme-list.css";
+import "./vendor/unuit/theme-primary.css";
 import App from "./App.svelte";
 import { mount } from "svelte";
 import { invoke } from "@tauri-apps/api/core";

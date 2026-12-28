@@ -13,6 +13,11 @@ const SHADER_COLOR_ADJUST: &str = include_str!("../shaders/color_adjust.wgsl");
 const SHADER_FXAA: &str = include_str!("../shaders/fxaa.wgsl");
 const SHADER_SMAA: &str = include_str!("../shaders/smaa.wgsl");
 
+/// 輪郭を広げる段の歩幅。
+const JUMPS: [f32; 7] = [64.0, 32.0, 16.0, 8.0, 4.0, 2.0, 1.0];
+/// 段ごとの値を置く間隔。どの GPU でも使える揃え方。
+const OUTLINE_STRIDE: u32 = 256;
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct AvatarOutlineUniform {
@@ -112,6 +117,8 @@ pub(crate) struct PostProcess {
 	avatar_outline_mask_pipeline: Option<wgpu::RenderPipeline>,
 	avatar_outline_smooth_pipeline: Option<wgpu::RenderPipeline>,
 	avatar_outline_pipeline: Option<wgpu::RenderPipeline>,
+	avatar_outline_backdrop_pipeline: Option<wgpu::RenderPipeline>,
+	depth_resolve_pipeline: Option<wgpu::RenderPipeline>,
 	color_adjust_pipeline: Option<wgpu::RenderPipeline>,
 	fxaa_pipeline: Option<wgpu::RenderPipeline>,
 	bloom_extract_pipeline: Option<wgpu::RenderPipeline>,
@@ -224,8 +231,8 @@ impl PostProcess {
 					visibility: wgpu::ShaderStages::FRAGMENT,
 					ty: wgpu::BindingType::Buffer {
 						ty: wgpu::BufferBindingType::Uniform,
-						has_dynamic_offset: false,
-						min_binding_size: None,
+						has_dynamic_offset: true,
+						min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<AvatarOutlineUniform>() as u64),
 					},
 					count: None,
 				},
@@ -274,7 +281,7 @@ impl PostProcess {
 		});
 		let outline_uniform = device.create_buffer(&wgpu::BufferDescriptor {
 			label: Some("avatar-outline-post-uniform"),
-			size: std::mem::size_of::<AvatarOutlineUniform>() as u64,
+			size: u64::from(OUTLINE_STRIDE) * (JUMPS.len() as u64 + 1),
 			usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
 			mapped_at_creation: false,
 		});
@@ -320,6 +327,8 @@ impl PostProcess {
 			avatar_outline_mask_pipeline: None,
 			avatar_outline_smooth_pipeline: None,
 			avatar_outline_pipeline: None,
+			avatar_outline_backdrop_pipeline: None,
+			depth_resolve_pipeline: None,
 			color_adjust_pipeline: None,
 			fxaa_pipeline: None,
 			bloom_extract_pipeline: None,
@@ -417,6 +426,25 @@ impl PostProcess {
 				"avatar-outline-post",
 				"fs_main",
 				Some(wgpu::BlendState::ALPHA_BLENDING),
+			));
+		}
+		if self.avatar_outline_backdrop_pipeline.is_none() {
+			let add = |src_factor, dst_factor| wgpu::BlendComponent {
+				src_factor,
+				dst_factor,
+				operation: wgpu::BlendOperation::Add,
+			};
+			self.avatar_outline_backdrop_pipeline = Some(create_post_pipeline_with_blend(
+				device,
+				&self.outline_layout,
+				self.format,
+				SHADER_AVATAR_OUTLINE,
+				"avatar-outline-backdrop",
+				"fs_backdrop",
+				Some(wgpu::BlendState {
+					color: add(wgpu::BlendFactor::Zero, wgpu::BlendFactor::One),
+					alpha: add(wgpu::BlendFactor::OneMinusDstAlpha, wgpu::BlendFactor::One),
+				}),
 			));
 		}
 	}
@@ -745,6 +773,8 @@ impl PostProcess {
 		pass.draw(0..3, 0..1);
 	}
 
+	/// `backdrop_alpha`: [`outline_clear`] で外した、背景の不透明度。描き終えてから戻す。
+	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn encode_avatar_outline(
 		&mut self,
 		device: &wgpu::Device,
@@ -753,6 +783,7 @@ impl PostProcess {
 		target_view: &wgpu::TextureView,
 		outline: AvatarOutlineOptions,
 		width_px: f32,
+		backdrop_alpha: f64,
 	) {
 		self.ensure_outline_targets(device);
 		self.ensure_avatar_outline_pipelines(device);
@@ -771,25 +802,25 @@ impl PostProcess {
 			.expect("avatar outline post pipeline is initialized");
 		let color = outline.color.unwrap_or([0.02, 0.01, 0.03]);
 		let roundness = outline.roundness.unwrap_or(0.5).clamp(0.0, 1.0);
-		let write_uniform = |jump_step: f32| {
+		// 書き込みは描く前にまとめて済むので、段ごとに別の場所を使う。
+		for (slot, jump_step) in std::iter::once(0.0).chain(JUMPS).enumerate() {
 			let uniform = AvatarOutlineUniform {
-				color: [color[0], color[1], color[2], 1.0],
+				color: [color[0], color[1], color[2], backdrop_alpha as f32],
 				params: [width_px.clamp(0.0, 96.0), outline.lighting_mix.unwrap_or(0.0), roundness, jump_step],
 			};
-			queue.write_buffer(&self.outline_uniform, 0, bytemuck::bytes_of(&uniform));
-		};
-		write_uniform(0.0);
+			queue.write_buffer(&self.outline_uniform, u64::from(OUTLINE_STRIDE) * slot as u64, bytemuck::bytes_of(&uniform));
+		}
 		self.encode_avatar_outline_stage(
 			encoder,
 			"avatar-outline-seed",
 			&targets.mask_view,
 			avatar_outline_mask_pipeline,
 			&targets.mask_bind_group,
+			0,
 			wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
 		);
 		let mut source_is_mask = true;
-		for jump_step in [64.0, 32.0, 16.0, 8.0, 4.0, 2.0, 1.0] {
-			write_uniform(jump_step);
+		for slot in 1..=JUMPS.len() as u32 {
 			if source_is_mask {
 				self.encode_avatar_outline_stage(
 					encoder,
@@ -797,6 +828,7 @@ impl PostProcess {
 					&targets.smooth_view,
 					avatar_outline_smooth_pipeline,
 					&targets.smooth_bind_group,
+					slot,
 					wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
 				);
 			} else {
@@ -806,12 +838,12 @@ impl PostProcess {
 					&targets.mask_view,
 					avatar_outline_smooth_pipeline,
 					&targets.final_bind_group,
+					slot,
 					wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
 				);
 			}
 			source_is_mask = !source_is_mask;
 		}
-		write_uniform(0.0);
 		self.encode_avatar_outline_stage(
 			encoder,
 			"avatar-outline-post",
@@ -822,8 +854,20 @@ impl PostProcess {
 			} else {
 				&targets.final_bind_group
 			},
+			0,
 			wgpu::LoadOp::Load,
 		);
+		if backdrop_alpha > 0.0 {
+			self.encode_avatar_outline_stage(
+				encoder,
+				"avatar-outline-backdrop",
+				target_view,
+				self.avatar_outline_backdrop_pipeline.as_ref().expect("backdrop pipeline is initialized"),
+				&targets.final_bind_group,
+				0,
+				wgpu::LoadOp::Load,
+			);
+		}
 	}
 
 	fn encode_avatar_outline_stage(
@@ -833,6 +877,7 @@ impl PostProcess {
 		target_view: &wgpu::TextureView,
 		pipeline: &wgpu::RenderPipeline,
 		bind_group: &wgpu::BindGroup,
+		slot: u32,
 		load: wgpu::LoadOp<wgpu::Color>,
 	) {
 		let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -852,7 +897,45 @@ impl PostProcess {
 			multiview_mask: None,
 		});
 		pass.set_pipeline(pipeline);
-		pass.set_bind_group(0, bind_group, &[]);
+		pass.set_bind_group(0, bind_group, &[slot * OUTLINE_STRIDE]);
+		pass.draw(0..3, 0..1);
+	}
+
+	/// MSAA の奥行きを、仕上げが読む1画素1つの奥行きへ移す。
+	pub(crate) fn encode_depth_resolve(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, msaa: &MsaaTarget) {
+		let pipeline = self.depth_resolve_pipeline.get_or_insert_with(|| create_depth_resolve_pipeline(device));
+		let view = msaa.depth_texture.create_view(&wgpu::TextureViewDescriptor {
+			aspect: wgpu::TextureAspect::DepthOnly,
+			..Default::default()
+		});
+		let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+			label: Some("depth-resolve"),
+			layout: &pipeline.get_bind_group_layout(0),
+			entries: &[wgpu::BindGroupEntry {
+				binding: 0,
+				resource: wgpu::BindingResource::TextureView(&view),
+			}],
+		});
+		let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+			label: Some("depth-resolve"),
+			color_attachments: &[],
+			depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+				view: &self.depth_view,
+				depth_ops: Some(wgpu::Operations {
+					load: wgpu::LoadOp::Clear(1.0),
+					store: wgpu::StoreOp::Store,
+				}),
+				stencil_ops: Some(wgpu::Operations {
+					load: wgpu::LoadOp::Clear(0),
+					store: wgpu::StoreOp::Discard,
+				}),
+			}),
+			timestamp_writes: None,
+			occlusion_query_set: None,
+			multiview_mask: None,
+		});
+		pass.set_pipeline(pipeline);
+		pass.set_bind_group(0, &bind_group, &[]);
 		pass.draw(0..3, 0..1);
 	}
 
@@ -1122,6 +1205,40 @@ fn create_depth_texture(device: &wgpu::Device, width: u32, height: u32, sample_c
 	(texture, view)
 }
 
+fn create_depth_resolve_pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {
+	let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+		label: Some("depth-resolve"),
+		source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/depth_resolve.wgsl").into()),
+	});
+	device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+		label: Some("depth-resolve"),
+		layout: None,
+		cache: None,
+		vertex: wgpu::VertexState {
+			module: &shader,
+			entry_point: Some("vs_main"),
+			compilation_options: Default::default(),
+			buffers: &[],
+		},
+		fragment: Some(wgpu::FragmentState {
+			module: &shader,
+			entry_point: Some("fs_main"),
+			compilation_options: Default::default(),
+			targets: &[],
+		}),
+		primitive: wgpu::PrimitiveState::default(),
+		depth_stencil: Some(wgpu::DepthStencilState {
+			format: wgpu::TextureFormat::Depth24PlusStencil8,
+			depth_write_enabled: Some(true),
+			depth_compare: Some(wgpu::CompareFunction::Always),
+			stencil: wgpu::StencilState::default(),
+			bias: wgpu::DepthBiasState::default(),
+		}),
+		multisample: wgpu::MultisampleState::default(),
+		multiview_mask: None,
+	})
+}
+
 fn create_post_depth_texture(device: &wgpu::Device, width: u32, height: u32) -> (wgpu::Texture, wgpu::TextureView, wgpu::TextureView) {
 	let (texture, attachment_view) = create_depth_texture(device, width, height, 1);
 	let sample_view = texture.create_view(&wgpu::TextureViewDescriptor {
@@ -1219,7 +1336,11 @@ fn create_outline_bind_group(
 			},
 			wgpu::BindGroupEntry {
 				binding: 2,
-				resource: uniform.as_entire_binding(),
+				resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+					buffer: uniform,
+					offset: 0,
+					size: wgpu::BufferSize::new(std::mem::size_of::<AvatarOutlineUniform>() as u64),
+				}),
 			},
 		],
 	})
@@ -1311,6 +1432,14 @@ fn create_post_pipeline(
 	fragment_entry: &'static str,
 ) -> wgpu::RenderPipeline {
 	create_post_pipeline_with_blend(device, bind_layout, format, shader_source, label, fragment_entry, None)
+}
+
+/// ふちどりは、不透明度からアバターの形を探す。背景の色はそのままに、不透明度だけを 0 にして描き始める。
+pub(crate) fn outline_clear(clear: wgpu::Color, outline: bool) -> wgpu::Color {
+	wgpu::Color {
+		a: if outline { 0.0 } else { clear.a },
+		..clear
+	}
 }
 
 fn create_post_pipeline_with_blend(

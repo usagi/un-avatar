@@ -1,0 +1,15 @@
+[package]
+name = "un-motion-microphone"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/usagi/un-motion"
+
+[dependencies]
+cpal = "0.15"
+crossbeam-channel = "0.5"
+serde = { version = "1", features = ["derive"] }
+un-motion-lipsync = { path = "../un-motion-lipsync" }
+
+[lints]
+workspace = true

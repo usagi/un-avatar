@@ -609,6 +609,7 @@ export type RendererRuntimeStatus = {
 	unmotion_zenoh_key: string;
 	unmotion_zenoh_received_frames: number;
 	motion_applied_frames: number;
+	lip_sync_status?: string | null;
 	audio_link_texture_needed: boolean;
 	unmotion_zenoh_received_fps?: number;
 	motion_applied_fps?: number;
@@ -704,6 +705,8 @@ export type RendererOverviewMotionStatus = Omit<
 	Pick<
 		RendererRuntimeStatus,
 		| "unmotion_zenoh_enabled"
+		| "connected"
+		| "lip_sync_status"
 		| "unmotion_zenoh_received_frames"
 		| "unmotion_zenoh_received_fps"
 		| "motion_applied_frames"

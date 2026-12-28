@@ -1,7 +1,7 @@
 [package]
 rust-version = "1.100"
 name = "un-avatar-zenoh"
-description = "UN Avatar 側で UNMotionFrame を Zenoh から受信するための薄いランタイムラッパー。"
+description = "UN Avatar 側で UNMotionFrame を UNLink から受信するための薄いランタイムラッパー。"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -10,13 +10,11 @@ repository.workspace = true
 
 [features]
 default = ["zenoh-transport"]
-# 実 Zenoh セッション (`UnAvatarZenohReceiver::declare_zenoh_default`) を有効化する。
-# OFF にすれば In-Memory / Replay バックエンド経由のみで使えるので、テスト build や
-# Zenoh をリンクしたくない CI 用の build で軽量化できる。
-zenoh-transport = ["un-motion-frame-zenoh/zenoh-transport", "dep:zenoh", "dep:serde_json"]
+# Legacy Cargo feature spelling selects UNLink sessions.
+zenoh-transport = ["un-motion-frame-zenoh/zenoh-transport", "dep:un-link-session", "dep:serde_json"]
 
 [dependencies]
-zenoh = { workspace = true, optional = true }
+un-link-session = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 un-motion-frame = { workspace = true }
 un-motion-frame-zenoh = { workspace = true }

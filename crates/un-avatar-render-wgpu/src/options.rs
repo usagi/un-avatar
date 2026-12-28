@@ -8,8 +8,8 @@ use un_avatar_skeleton::{BoneColliderConfig, DynamicsPhysicsConfig};
 
 /// 旧プロファイル互換の primary motion source。
 ///
-/// 現在の renderer は受信した VMC / UNMotionFrame を key 単位の pending buffer に集約し、描画直前に
-/// 後着優先で適用する。値は古い manifest / CLI / IPC の読み書き互換のために残している。
+/// 現在の renderer は、受信した VMC / UNMotionFrame から部位ごとに先の送り手を選んで適用する。
+/// 値は古い manifest / CLI / IPC の読み書き互換のために残している。
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum PrimaryMotionSource {
@@ -57,6 +57,8 @@ pub const DEFAULT_UNMFZ_TCP_PORT: u16 = 47_447;
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all = "snake_case")]
 pub struct UnmotionZenohSubscriptionOptions {
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub subject_id: Option<String>,
 	pub id: String,
 	pub lan_enabled: bool,
 	pub host: Option<String>,
@@ -66,6 +68,7 @@ pub struct UnmotionZenohSubscriptionOptions {
 impl Default for UnmotionZenohSubscriptionOptions {
 	fn default() -> Self {
 		Self {
+			subject_id: None,
 			id: "un-motion/frame".to_string(),
 			lan_enabled: false,
 			host: None,
@@ -84,7 +87,8 @@ impl UnmotionZenohSubscriptionOptions {
 		}
 	}
 
-	pub fn connect_endpoint(&self) -> Option<String> {
+	/// 別の PC の `host:port`。`None` なら、この PC の中から受け取る。
+	pub fn address(&self) -> Option<String> {
 		if !self.lan_enabled {
 			return None;
 		}
@@ -92,7 +96,7 @@ impl UnmotionZenohSubscriptionOptions {
 		if host.is_empty() || self.port == 0 {
 			return None;
 		}
-		Some(format!("tcp/{host}:{}", self.port))
+		Some(format!("{host}:{}", self.port))
 	}
 }
 
@@ -102,7 +106,7 @@ pub struct UnmotionZenohOptions {
 	pub enabled: bool,
 	/// `ZenohTopicStrategy::base_key_expr` に渡すベース key。空文字なら既定 `"un-motion/frame"` を使う。
 	pub base_key_expr: String,
-	/// `None`なら従来の自動探索。`Some`ならこの`host:port`へTCPで直接接続する。
+	/// `None`なら従来の自動探索。`Some`ならこの`host:port`へ直接接続する。
 	pub connect_address: Option<String>,
 	/// 購読するUNMF/Z IDと、同じZenoh networkへ参加するためのLAN endpoint。
 	/// 空なら旧`base_key_expr` / `connect_address`を一行として扱う。
@@ -123,7 +127,7 @@ impl Default for UnmotionZenohOptions {
 impl UnmotionZenohOptions {
 	pub fn effective_subscriptions(&self) -> Vec<UnmotionZenohSubscriptionOptions> {
 		if !self.subscriptions.is_empty() {
-			return self.subscriptions.clone();
+			return self.subscriptions.iter().cloned().map(Self::localize).collect();
 		}
 		let mut subscription = UnmotionZenohSubscriptionOptions {
 			id: self.base_key_expr.clone(),
@@ -140,7 +144,14 @@ impl UnmotionZenohOptions {
 				subscription.port = port;
 			}
 		}
-		vec![subscription]
+		vec![Self::localize(subscription)]
+	}
+
+	fn localize(mut sub: UnmotionZenohSubscriptionOptions) -> UnmotionZenohSubscriptionOptions {
+		if sub.address().is_some_and(|a| un_avatar_zenoh::peers::local_endpoint(&a)) {
+			sub.lan_enabled = false;
+		}
+		sub
 	}
 
 	pub fn display_ids(&self) -> String {
@@ -628,6 +639,10 @@ pub struct AvatarWindowOptions {
 	pub manifest_path: Option<PathBuf>,
 	/// `.unavatar` 起動時に Base 適用後へ重ねる wardrobe set id。未指定なら Base のみ。
 	pub wardrobe_set: Option<String>,
+	/// 衣装 ID ごとの、小物の付け外し。
+	pub wardrobe_props: std::collections::BTreeMap<String, std::collections::BTreeMap<String, f32>>,
+	/// 衣装ごとに書き出した、同じ人のモデル。空でなければ、着替えはファイルごと差し替える。
+	pub outfit_models: Vec<OutfitModel>,
 	/// Wardrobe transition billboard anchor bone. Supported values: head / neck / spine.
 	pub wardrobe_billboard_anchor: String,
 	/// Wardrobe transition billboard vertical offset from the anchor, in meters.
@@ -739,6 +754,14 @@ pub struct AvatarWindowOptions {
 	/// manifest `[motion] apply_vmc_root_translation = true` / IPC で明示的に ON にする。
 	/// **rotation は本フラグに関わらず常に適用される**。
 	pub apply_vmc_root_translation: bool,
+	/// 動きが届かない部位を、腕を下ろして息とまばたきをする待ち姿にするか。
+	pub idle: bool,
+	/// ポーズやダンスのファイル。
+	pub motion_clips: Vec<crate::ClipFile>,
+	/// 指の形を VRChat の手の合図として読み、アバターの表情を変えるか。
+	pub hand_signs: bool,
+	/// 本物の入力に合わせて、手元に出す仮の機器。
+	pub input_devices: un_avatar_core::InputDevices,
 	/// 診断用: 全 draw を不透明 LitLambert + baseColor×texture のみに固定（UNToon variant・base_color.a を無視）。
 	pub simple_basecolor_only: bool,
 	/// ロード時にマテリアル・スキン情報を stderr へ出力。
@@ -794,6 +817,16 @@ pub struct AvatarWindowOptions {
 pub enum WardrobeBindingKind {
 	Keyboard,
 	MidiNote,
+	/// U.N. Motion が見分ける、両手や腕の合図。名前は `binding` に書く。
+	Sign,
+}
+
+/// 1着が1つのファイルになっている衣装。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct OutfitModel {
+	pub id: String,
+	pub name: String,
+	pub path: PathBuf,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -852,6 +885,8 @@ impl Default for AvatarWindowOptions {
 			gltf_path: None,
 			manifest_path: None,
 			wardrobe_set: None,
+			wardrobe_props: Default::default(),
+			outfit_models: Vec::new(),
 			wardrobe_billboard_anchor: "neck".to_string(),
 			wardrobe_billboard_y_offset_m: 0.0,
 			wardrobe_bindings: Vec::new(),
@@ -901,6 +936,10 @@ impl Default for AvatarWindowOptions {
 			// LookAt クランプはオプトイン。manifest `[motion.look_at] enabled = true` で明示的に有効化する。
 			eye_look_at_clamp_deg: None,
 			apply_vmc_root_translation: false,
+			idle: true,
+			motion_clips: Vec::new(),
+			hand_signs: false,
+			input_devices: Default::default(),
 			simple_basecolor_only: false,
 			debug_material_dump: false,
 			show_axes: false,
@@ -950,8 +989,8 @@ mod tests {
 		assert_eq!(subscriptions.len(), 2);
 		assert_eq!(subscriptions[0].normalized_id(), "un-motion/frame");
 		assert_eq!(subscriptions[1].normalized_id(), "un-motion/frame");
-		assert_eq!(subscriptions[0].connect_endpoint().as_deref(), Some("tcp/192.0.2.10:47447"));
-		assert_eq!(subscriptions[1].connect_endpoint().as_deref(), Some("tcp/192.0.2.11:47447"));
+		assert_eq!(subscriptions[0].address().as_deref(), Some("192.0.2.10:47447"));
+		assert_eq!(subscriptions[1].address().as_deref(), Some("192.0.2.11:47447"));
 	}
 
 	#[test]
@@ -965,7 +1004,11 @@ mod tests {
 		let subscriptions = options.effective_subscriptions();
 		assert_eq!(subscriptions.len(), 1);
 		assert_eq!(subscriptions[0].normalized_id(), "performer/main");
-		assert_eq!(subscriptions[0].connect_endpoint().as_deref(), Some("tcp/192.0.2.20:47448"));
+		assert_eq!(subscriptions[0].address().as_deref(), Some("192.0.2.20:47448"));
+		let local = UnmotionZenohOptions { connect_address: Some("127.0.0.1:47447".into()), ..options };
+		let rows = local.effective_subscriptions();
+		assert!(!rows[0].lan_enabled && rows[0].address().is_none());
+		assert_eq!(rows[0].normalized_id(), "performer/main");
 	}
 
 	#[test]

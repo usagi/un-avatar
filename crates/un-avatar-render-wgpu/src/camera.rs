@@ -71,7 +71,7 @@ impl OrbitCamera {
 	}
 
 	pub(crate) fn zoom(&mut self, wheel_positive_units: f32) {
-		self.radius = (self.radius * (-wheel_positive_units * 0.12).exp()).clamp(Self::MIN_RADIUS, Self::MAX_RADIUS);
+		self.radius = (self.radius * (-wheel_positive_units * unuit::controls::ZOOM_PER_NOTCH).exp()).clamp(Self::MIN_RADIUS, Self::MAX_RADIUS);
 	}
 
 	/// カメラから見た right/up 方向に target を平行移動（パン）する。
@@ -106,8 +106,66 @@ impl OrbitCamera {
 
 	/// target（pan 位置）のみを default に戻す。orbit/radius/FOV は保持する。
 	/// ミドルダブルクリックでパン操作だけリセットしたい用途。
+	#[allow(dead_code)]
 	pub(crate) fn reset_pan(&mut self) {
-		self.target = INITIAL_CAMERA_TARGET;
+		self.reset_pan_to(INITIAL_CAMERA_TARGET);
+	}
+
+	pub(crate) fn reset_pan_to(&mut self, default_target: Vec3) {
+		self.target = default_target;
+	}
+
+	/// ロード済みシーンのワールド空間 AABB に応じた初期カメラを算出する。
+	/// 退化・極小・非有限の境界では `None` を返す。
+	pub(crate) fn framed_for_bounds(min: Vec3, max: Vec3, aspect_wh: f32, diagonal_fov_deg: f32) -> Option<Self> {
+		if !min.is_finite() || !max.is_finite() {
+			return None;
+		}
+		if max.x < min.x || max.y < min.y || max.z < min.z {
+			return None;
+		}
+		let size = max - min;
+		let height = size.y;
+		if !height.is_finite() || height < 0.02 || height > 50.0 {
+			return None;
+		}
+		let aspect = if aspect_wh.is_finite() && aspect_wh > 0.1 {
+			aspect_wh.clamp(0.25, 4.0)
+		} else {
+			16.0 / 9.0
+		};
+		let fov_diag = if diagonal_fov_deg.is_finite() {
+			diagonal_fov_deg.clamp(MIN_DIAGONAL_FOV_DEG, MAX_DIAGONAL_FOV_DEG)
+		} else {
+			DEFAULT_DIAGONAL_FOV_DEG
+		};
+		let t_diag = (fov_diag.to_radians() * 0.5).tan();
+		let tan_half_fovy = (t_diag / (1.0 + aspect * aspect).sqrt()).max(1e-3);
+		let tan_half_fovx = (tan_half_fovy * aspect).max(1e-3);
+		let target = Vec3::new((min.x + max.x) * 0.5, min.y + height * 0.54, (min.z + max.z) * 0.5);
+		// Cap horizontal span so ultra-wide T-pose outstretched arms don't push the camera too far back.
+		let span_x = size.x.min(height * 1.35);
+		let r_v = (height * 0.5) / (tan_half_fovy * 0.80);
+		let r_h = (span_x * 0.5) / (tan_half_fovx * 0.84);
+		let radius = (r_v.max(r_h) + size.z * 0.35).clamp(Self::MIN_RADIUS, Self::MAX_RADIUS);
+		let def = Self::default();
+		Some(Self {
+			target,
+			longitude: def.longitude,
+			latitude: def.latitude,
+			radius,
+			diagonal_fov_deg: fov_diag,
+		})
+	}
+
+	/// 高さ `bottom..top` が画面の縦に収まる距離まで寄る。向きの左右はそのまま、上下は正面へ戻す。
+	pub(crate) fn frame_heights(&mut self, x: f32, z: f32, (bottom, top): (f32, f32), aspect_wh: f32) {
+		let aspect = if aspect_wh.is_finite() { aspect_wh.clamp(0.25, 4.0) } else { 16.0 / 9.0 };
+		let half_diagonal = (self.diagonal_fov_deg.to_radians() * 0.5).tan();
+		let half_vertical = (half_diagonal / (1.0 + aspect * aspect).sqrt()).max(1e-3);
+		self.target = Vec3::new(x, (bottom + top) * 0.5, z);
+		self.latitude = 0.05;
+		self.radius = ((top - bottom) * 0.5 / (half_vertical * 0.92)).clamp(Self::MIN_RADIUS, Self::MAX_RADIUS);
 	}
 
 	/// 対角画角を設定する（範囲外は clamp）。
@@ -139,5 +197,31 @@ mod tests {
 		camera.radius = 0.05;
 		camera.zoom(10.0);
 		assert_eq!(camera.radius, OrbitCamera::MIN_RADIUS);
+	}
+
+	#[test]
+	fn framed_for_bounds_scales_across_pika_rabbit_and_human() {
+		let aspect = 16.0 / 9.0;
+		let fov = DEFAULT_DIAGONAL_FOV_DEG;
+
+		let pika = OrbitCamera::framed_for_bounds(Vec3::new(-0.08, 0.0, -0.05), Vec3::new(0.08, 0.18, 0.05), aspect, fov)
+			.expect("pika bounds");
+		assert!((pika.target.y - 0.18 * 0.54).abs() < 1e-4);
+		assert!(pika.radius > 0.25 && pika.radius < 0.55, "pika r={}", pika.radius);
+
+		let rabbit = OrbitCamera::framed_for_bounds(Vec3::new(-0.35, 0.0, -0.15), Vec3::new(0.35, 0.70, 0.15), aspect, fov)
+			.expect("rabbit bounds");
+		assert!((rabbit.target.y - 0.70 * 0.54).abs() < 1e-4);
+		assert!(rabbit.radius > 1.1 && rabbit.radius < 1.8, "rabbit r={}", rabbit.radius);
+
+		let human = OrbitCamera::framed_for_bounds(Vec3::new(-0.80, 0.0, -0.20), Vec3::new(0.80, 1.60, 0.20), aspect, fov)
+			.expect("human bounds");
+		assert!((human.target.y - 1.60 * 0.54).abs() < 1e-4);
+		assert!(human.radius > 2.6 && human.radius < 3.8, "human r={}", human.radius);
+
+		assert!(OrbitCamera::framed_for_bounds(Vec3::ZERO, Vec3::new(0.01, 0.01, 0.01), aspect, fov).is_none());
+		assert!(OrbitCamera::framed_for_bounds(Vec3::new(0.0, f32::NAN, 0.0), Vec3::ONE, aspect, fov).is_none());
+		assert!(OrbitCamera::framed_for_bounds(Vec3::ONE, Vec3::ZERO, aspect, fov).is_none());
+		assert!(OrbitCamera::framed_for_bounds(Vec3::ZERO, Vec3::new(1.0, 100.0, 1.0), aspect, fov).is_none());
 	}
 }

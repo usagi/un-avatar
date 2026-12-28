@@ -37,3 +37,6 @@ unity/un-avatar-unity-exporter/Editor/Plugins/x86_64/libunavatar_fpng.so
 unity/un-avatar-unity-exporter/Editor/Plugins/x86_64/libunavatar_fpng.so.meta
 unity/un-avatar-unity-exporter/Editor/Plugins/x86_64/libunavatar_fpng.dylib
 unity/un-avatar-unity-exporter/Editor/Plugins/x86_64/libunavatar_fpng.dylib.meta
+
+# Legacy local theme copies from pre-MIT builds
+/apps/un-avatar/.private/

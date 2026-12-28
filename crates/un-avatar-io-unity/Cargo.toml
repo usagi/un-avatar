@@ -1,0 +1,24 @@
+[package]
+rust-version = "1.100"
+name = "un-avatar-io-unity"
+description = "UN Avatar — read avatars and outfits from .unitypackage files without Unity"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bevy_mikktspace = "1"
+flate2 = "1"
+glam = "0.32"
+image = { version = "0.25", default-features = false, features = ["bmp", "exr", "hdr", "jpeg", "png", "tga", "tiff"] }
+rayon = "1"
+serde_json = { workspace = true }
+tempfile = "3.27"
+twox-hash = { version = "1.6", default-features = false }
+ufbx = "0.11"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[lints]
+workspace = true

@@ -26,6 +26,7 @@ mod tests {
 		validate_wgsl("fxaa.wgsl", include_str!("../shaders/fxaa.wgsl"));
 		validate_wgsl("smaa.wgsl", include_str!("../shaders/smaa.wgsl"));
 		validate_wgsl("blit.wgsl", include_str!("../shaders/blit.wgsl"));
+		validate_wgsl("input_devices.wgsl", include_str!("../shaders/input_devices.wgsl"));
 		validate_wgsl("compute_fur_cards.wgsl", include_str!("../shaders/compute_fur_cards.wgsl"));
 	}
 
@@ -61,15 +62,12 @@ mod tests {
 	}
 
 	#[test]
-	fn liltoon_screen_refraction_uses_fragment_position_uv() {
+	fn liltoon_screen_refraction_uses_the_projected_position() {
 		let mesh = include_str!("../shaders/mesh.wgsl");
+		// SV_POSITION.xy を画面の大きさで割った値と同じ場所。小さく描く時も、背景の写しは元の大きさのまま使える。
 		assert!(
-			mesh.contains("textureDimensions(screen_tex, 0)"),
-			"lilToon BRP GrabPass samples use SV_POSITION.xy divided by the background texture size"
-		);
-		assert!(
-			mesh.contains("fragment_position.xy / dims"),
-			"screen refraction UV must be based on fragment framebuffer coordinates"
+			mesh.contains("clip_to_screen_uv(frame.view_proj * vec4<f32>(world_pos, 1.0))"),
+			"screen refraction UV must be the position on the screen, whatever the size of the target"
 		);
 	}
 
@@ -156,9 +154,16 @@ mod tests {
 		let mesh = include_str!("../shaders/mesh.wgsl");
 		assert!(
 			mesh.contains("fn toon_matcap_uv(")
-				&& mesh.contains("clamp(uv1, vec2<f32>(0.0), vec2<f32>(1.0)) * 2.0 - vec2<f32>(1.0)")
-				&& mesh.contains("uv_mat = uv_mat * uv_offset_scale.zw + uv_offset_scale.xy;"),
+				&& mesh.contains("clamp(vec2<f32>(uv1.x, 1.0 - uv1.y), vec2<f32>(0.0), vec2<f32>(1.0)) * 2.0 - vec2<f32>(1.0)")
+				&& mesh.contains("uv_mat = uv_mat * uv_offset_scale.zw + unity_offset;"),
 			"lilToon MatCap UV must apply _MatCapBlendUV1 and _MatCapTex_ST like lilCalcMatCapUV"
+		);
+		// Compared with lilToon in Unity: a plain port of its formula shows the picture turned by 180 degrees.
+		assert!(
+			mesh.contains("let tangent = cross(bitangent, normal_vd);")
+				&& mesh.contains("vec2<f32>(uv_offset_scale.x, 1.0 - uv_offset_scale.w - uv_offset_scale.y)")
+				&& mesh.contains("return vec2<f32>(uv_mat.x, -uv_mat.y) * 0.5 + vec2<f32>(0.5, 0.5);"),
+			"lilToon MatCap UV must turn Unity's left-handed, V-up picture into the renderer's right-handed, V-down one"
 		);
 		assert!(
 			mesh.contains("vec3<f32>(frame.view[0][2], frame.view[1][2], frame.view[2][2])")
@@ -228,22 +233,22 @@ mod tests {
 	}
 
 	#[test]
-	fn liltoon_transparent_premultiply_uses_alpha_boost_without_boosting_output_alpha() {
+	fn liltoon_transparent_premultiply_keeps_output_alpha() {
 		let mesh = include_str!("../shaders/mesh.wgsl");
 		assert!(
 			mesh.contains(
 				"fn fragment_out_alpha(alpha_kind: f32, a: f32, base_color_a: f32) -> f32 {\n\tif alpha_kind > 1.5 {\n\t\treturn clamp(a, 0.0, 1.0);"
 			),
-			"lilToon transparent output alpha remains fd.col.a; _AlphaBoostFA only affects premultiplied rgb"
+			"lilToon transparent output alpha remains fd.col.a; the uniform only affects premultiplied rgb"
 		);
 		assert!(
 			mesh.contains("return rgb * clamp(out_a * max(drawu.alpha_mask_params.w, 0.0), 0.0, 1.0);"),
-			"lilToon LIL_PREMULTIPLY multiplies transparent rgb by saturate(alpha * _AlphaBoostFA)"
+			"transparent fallback uses the material premultiply scale"
 		);
 		assert!(
 			mesh.contains("let lil_premultiply_alpha_boost = clamp(out_a * max(drawu.alpha_mask_params.w, 0.0), 0.0, 1.0);")
 				&& mesh.contains("lit = mix(lit, lit * lil_premultiply_alpha_boost, select(0.0, 1.0, lil_premultiplied_before_effects));"),
-			"main toon transparent path must use _AlphaBoostFA when it premultiplies before lighting effects"
+			"main toon path must use the material premultiply scale before lighting effects"
 		);
 	}
 
@@ -276,6 +281,16 @@ mod tests {
 		assert!(
 			mesh.contains("drawu.material_ext_params.x"),
 			"_FlipNormal must be driven from the material uniform"
+		);
+		// 裏面を必ず裏返す処理と重ねると、_FlipNormal の 0 と 1 が入れ替わる。
+		let toon = &mesh[mesh.find("fn toon_fragment(").unwrap()..mesh.find("fn fs_toon(").unwrap()];
+		assert!(
+			!toon.contains(" face_normal("),
+			"toon shading must choose the back face normal through toon_face_normal"
+		);
+		assert!(
+			toon.contains("let front_facing = raster_front_facing || fur_layer > 0.0;"),
+			"lilToon fur shades both sides as the front"
 		);
 	}
 
@@ -355,7 +370,7 @@ mod tests {
 		let mesh = include_str!("../shaders/mesh.wgsl");
 		assert!(
 			mesh.contains("shadow_mask_type >= 0.5 && shadow_mask_type < 1.5")
-				&& mesh.contains("drawt.model * vec4<f32>(0.0, 0.25, 1.0, 0.0)")
+				&& mesh.contains("drawt.object * vec4<f32>(0.0, 0.25, 1.0, 0.0)")
 				&& mesh.contains("(dot(flat_normal, l) + drawu.shadow_ao_params.z) / max(drawu.shadow_ao_params.w, 0.000001)")
 				&& mesh.contains("lil_shadow = mix(flat_shadow, lil_shadow, shadow_strength_mask.r)")
 				&& mesh.contains("primary_strength_mask = 1.0"),
@@ -658,7 +673,7 @@ mod tests {
 		assert!(
 			mesh.contains("fn apply_main_color_adjustments(color: vec3<f32>, uv: vec2<f32>) -> vec3<f32>")
 				&& mesh.contains("let main_color_adjust_mask = textureSample(main_color_adjust_mask_tex, base_samp, uv).r;")
-				&& mesh.contains("let adjusted = apply_main_gradation(apply_main_hsvg(color));")
+				&& mesh.contains("let adjusted = apply_main_gradation(lil_tone_correction(color, drawu.main_color_adjust_params));")
 				&& mesh.contains("return mix(color, adjusted, clamp(main_color_adjust_mask, 0.0, 1.0));"),
 			"_MainColorAdjustMask must limit lilToon main HSV/Gamma and gradation adjustments using fd.uvMain"
 		);
@@ -735,6 +750,24 @@ mod tests {
 	}
 
 	#[test]
+	fn liltoon_backlight_directivity_uses_head_view_and_light() {
+		let mesh = include_str!("../shaders/mesh.wgsl");
+		assert!(
+			mesh.contains("let backlight_factor = pow(clamp(-dot(v, l) * 0.5 + 0.5, 0.0, 1.0),"),
+			"lilToon fd.hl is dot(headV, L). Using the half vector dims grazing light and is undefined at L = -V."
+		);
+	}
+
+	#[test]
+	fn liltoon_backlight_without_cast_shadows_uses_unattenuated_normal_term() {
+		let mesh = include_str!("../shaders/mesh.wgsl");
+		assert!(
+			mesh.contains("let backlight_ln_raw = dot(backlight_ln_dir, backlight_n) * 0.5 + 0.5;"),
+			"the material's toon shade is not a cast shadow on the backlight"
+		);
+	}
+
+	#[test]
 	fn liltoon_backlight_color_texture_uses_slot_transform() {
 		let mesh = include_str!("../shaders/mesh.wgsl");
 		assert!(
@@ -772,6 +805,7 @@ mod tests {
 		assert!(
 			mesh.contains("fn untoon_dir_to_unity_sh_dir(n: vec3<f32>) -> vec3<f32>")
 				&& mesh.contains("return vec3<f32>(-n.x, n.y, n.z);")
+				&& mesh.contains("dot(abs(frame.sh_c.rgb), vec3<f32>(1.0))")
 				&& mesh.contains("fn unity_sh_l0_l2(n_unity: vec3<f32>) -> vec3<f32>")
 				&& mesh.contains("let v_b = n_unity.xyzz * n_unity.yzzx;"),
 			"exported raw Unity SH coefficients must be evaluated in Unity axes with lilToon/OpenLit basis terms"
@@ -836,7 +870,7 @@ mod tests {
 			"lilToon effect masks must use fd.shadowmix before _ShadowStrength is applied"
 		);
 		assert!(
-			mesh.contains("specular_reflect = specular_reflect * lil_shadowmix;"),
+			mesh.contains("specular_reflect = specular_reflect * lil_shadowmix * light_attenuation;"),
 			"lilToon screen-shadow specular path attenuates specular by fd.shadowmix"
 		);
 	}

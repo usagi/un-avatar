@@ -10,7 +10,7 @@ use std::{
 	collections::BTreeMap,
 	io,
 	net::{SocketAddr, UdpSocket},
-	time::{Duration, SystemTime, UNIX_EPOCH},
+	time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// rosc が想定する Ethernet 向け MTU（参考。Marionette 受信には [`MARIONETTE_RECV_BUFFER`] を使う）。
@@ -134,13 +134,15 @@ impl From<io::Error> for RecvApplyError {
 }
 
 fn as_f32(t: &OscType) -> Option<f32> {
-	match t {
-		OscType::Float(v) => Some(*v),
-		OscType::Double(v) => Some(*v as f32),
-		OscType::Int(v) => Some(*v as f32),
-		OscType::Long(v) => Some(*v as f32),
-		_ => None,
-	}
+	let value = match t {
+		OscType::Float(v) => *v,
+		OscType::Double(v) => *v as f32,
+		OscType::Int(v) => *v as f32,
+		OscType::Long(v) => *v as f32,
+		_ => return None,
+	};
+	// 見失った時に数でない値を送る物がある。使うと、体ごと消える。
+	value.is_finite().then_some(value)
 }
 
 fn as_string(t: &OscType) -> Option<String> {
@@ -356,6 +358,49 @@ fn vmc_finger_bone_route(name: &str) -> Option<(VmcHandSide, Finger, usize)> {
 	Some((side, finger, joint_index))
 }
 
+/// The assembler snapshots all bones. A head update must not renew a lost arm.
+/// Keep only current arm samples when the renderer owns idle poses.
+pub fn retain_observed_arms(frame: &mut UNMotionFrame, events: &[VmcEvent]) {
+	use HumanoidBone::*;
+	const ARMS: [HumanoidBone; 6] = [LeftUpperArm, LeftLowerArm, LeftHand, RightUpperArm, RightLowerArm, RightHand];
+	let mut fresh = [false; 6];
+	let mut fingers = [[0u8; 6]; 2];
+	let index = |f| match f {
+		Finger::Thumb => 0, Finger::Index => 1, Finger::Middle => 2, Finger::Ring => 3, Finger::Little => 4, Finger::Unknown => 5,
+	};
+	for e in events {
+		if let VmcEvent::BonePos { bone_name, .. } = e {
+			if let Some((side, finger, joint)) = vmc_finger_bone_route(bone_name) {
+				fingers[usize::from(side == VmcHandSide::Right)][index(finger)] |= 1 << joint;
+			} else if let Some(bone) = vmc_bone_name_to_humanoid(bone_name)
+				&& let Some(i) = ARMS.iter().position(|b| *b == bone)
+			{
+				fresh[i] = true;
+			}
+		}
+	}
+	if let Some(pose) = frame.body.as_mut().and_then(|b| b.humanoid.as_mut()) {
+		pose.bones.retain(|b| ARMS.iter().position(|key| *key == b.bone).is_none_or(|i| fresh[i]));
+	}
+	for (hand, masks) in [&mut frame.left_hand, &mut frame.right_hand].into_iter().zip(fingers) {
+		if let Some(h) = hand {
+			h.fingers.retain_mut(|f| {
+				let mask = masks[index(f.finger)];
+				for (i, t) in f.joints.iter_mut().enumerate() {
+					if mask & (1 << i) == 0 {
+						t.rotation = None;
+						t.translation = None;
+					}
+				}
+				mask != 0
+			});
+			if h.fingers.is_empty() && h.wrist.is_none() {
+				*hand = None;
+			}
+		}
+	}
+}
+
 fn hand_motion_from_vmc_finger_bones(bones: &BTreeMap<String, BonePoseLocal>, side: VmcHandSide) -> Option<HandMotion> {
 	let mut finger_poses = Vec::with_capacity(5);
 	for finger in [Finger::Thumb, Finger::Index, Finger::Middle, Finger::Ring, Finger::Little] {
@@ -529,7 +574,13 @@ pub struct VmcMarionette {
 	socket: UdpSocket,
 	buf: Vec<u8>,
 	assembler: VmcMotionAssembler,
+	/// 骨と表情が、最後に届いた時。
+	heard: BTreeMap<(bool, String), Instant>,
+	root_heard: Option<Instant>,
 }
+
+/// 届かなくなった部位を、まだ動いている物として送り続ける時間。
+const KEEP: Duration = Duration::from_secs(1);
 
 impl VmcMarionette {
 	pub fn bind(addr: SocketAddr) -> io::Result<Self> {
@@ -539,6 +590,8 @@ impl VmcMarionette {
 			socket,
 			buf: vec![0u8; MARIONETTE_RECV_BUFFER],
 			assembler: VmcMotionAssembler::default(),
+			heard: BTreeMap::new(),
+			root_heard: None,
 		})
 	}
 
@@ -557,9 +610,17 @@ impl VmcMarionette {
 		let slice = &self.buf[..n];
 		match decode_vmcp_osc_bytes(slice) {
 			Ok(events) => {
+				let now = Instant::now();
 				for e in &events {
 					self.assembler.apply_event(e);
+					match e {
+						VmcEvent::RootPos { .. } => self.root_heard = Some(now),
+						VmcEvent::BonePos { bone_name, .. } => drop(self.heard.insert((true, bone_name.clone()), now)),
+						VmcEvent::BlendVal { name, .. } => drop(self.heard.insert((false, name.clone()), now)),
+						VmcEvent::BlendApply | VmcEvent::RelativeTime { .. } => {}
+					}
 				}
+				self.forget(now);
 				Ok((from, n, events))
 			}
 			Err(err) => Err(RecvApplyError::Decode {
@@ -568,6 +629,21 @@ impl VmcMarionette {
 				err,
 				payload_head_hex: hex_preview(slice, 64),
 			}),
+		}
+	}
+
+	/// 時刻だけや、ほかの部位だけが届き続ける間に、途切れた部位が居座らないようにする。
+	fn forget(&mut self, now: Instant) {
+		let gone = |at: &Instant| now.saturating_duration_since(*at) >= KEEP;
+		if self.root_heard.take_if(|at| gone(at)).is_some() {
+			self.assembler.root = None;
+		}
+		for ((is_bone, name), _) in self.heard.extract_if(.., |_, at| gone(at)) {
+			if is_bone {
+				self.assembler.bones.remove(&name);
+			} else {
+				self.assembler.blend_shapes.remove(&name);
+			}
 		}
 	}
 
@@ -688,6 +764,26 @@ mod tests {
 	}
 
 	#[test]
+	fn head_and_right_arm_cannot_renew_cached_left_arm_or_fingers() {
+		let mut asm = VmcMotionAssembler::default();
+		let events = ["LeftUpperArm", "LeftIndexIntermediate", "Head", "RightLowerArm"].map(|name| VmcEvent::BonePos {
+			bone_name: name.into(),
+			pose: BonePoseLocal { px: 0., py: 0., pz: 0., qx: 0., qy: 0., qz: 0., qw: 1. },
+		});
+		for event in &events {
+			asm.apply_event(event);
+		}
+		let mut frame = asm.to_un_motion_frame(3, 123);
+		assert!(frame.left_hand.is_some());
+		retain_observed_arms(&mut frame, &events[2..]);
+		assert!(frame.left_hand.is_none());
+		let bones = frame.body.unwrap().humanoid.unwrap().bones;
+		assert_eq!(bones.len(), 2);
+		assert!(bones.iter().any(|b| b.bone == HumanoidBone::RightLowerArm));
+		assert!(bones.iter().any(|b| b.bone == HumanoidBone::Head));
+	}
+
+	#[test]
 	fn assembler_maps_vmc_finger_bones_to_typed_hand_motion() {
 		let mut asm = VmcMotionAssembler::default();
 		asm.apply_event(&VmcEvent::BonePos {
@@ -722,6 +818,24 @@ mod tests {
 		let rotation = index.joints[1].rotation.expect("intermediate rotation");
 		assert!((rotation.z - 0.25).abs() < 1e-5);
 		assert!(frame.left_hand.is_none());
+	}
+
+	#[test]
+	fn a_part_that_stops_arriving_is_dropped_while_others_go_on() {
+		let mut m = VmcMarionette::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+		let to = m.local_addr().unwrap();
+		let out = UdpSocket::bind("127.0.0.1:0").unwrap();
+		let mut say = |name: &str, value: f32| {
+			let args = vec![OscType::String(name.into()), OscType::Float(value)];
+			out.send_to(&encode(OscMessage { addr: ADDR_BLEND_VAL.to_string(), args }), to).unwrap();
+			m.recv_and_apply().is_ok()
+		};
+		say("Joy", 1.);
+		// 見失った時の、数でない値は受け取らない。
+		say("Fun", f32::NAN);
+		std::thread::sleep(KEEP + Duration::from_millis(50));
+		say("A", 0.5);
+		assert_eq!(m.assembler().blend_shapes.keys().collect::<Vec<_>>(), ["A"]);
 	}
 
 	#[test]

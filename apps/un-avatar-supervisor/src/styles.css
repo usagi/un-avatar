@@ -6415,3 +6415,7 @@ pre {
  .animator-transition-row input[type="range"] { min-width: 0; width: 100%; }
  .animator-profile-browser, .animator-selected-panel, .animator-action-list { min-width: 0; }
 }
+
+/* Destructive controls remain distinct from the shared primary action. */
+#app[data-un-theme="midnight-sun"] { --danger: #a32437; }
+#app[data-un-theme="annular-eclipse"] { --danger: #ff8d96; }

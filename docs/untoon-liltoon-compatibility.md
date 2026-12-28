@@ -5,7 +5,7 @@ UNToon v2 は lilToon 互換を基準にする。v1 の MToon 互換 shader は�
 ## Reference
 
 - lilToon reference: `jp.lilxyzw.liltoon` 2.3.2, MIT License
-- Local reference package: `<Unity project>/Packages/jp.lilxyzw.liltoon`
+- Local reference package: `Packages/jp.lilxyzw.liltoon`
 - Primary shader files:
   - `Shader/Includes/lil_common_functions.hlsl`
   - `Shader/Includes/lil_pass_forward_normal.hlsl`
@@ -159,9 +159,9 @@ Status legend:
   - remaining: Unity/lilToon の active pass list と keyword dependency を直接反映した variant classifier へ強化する。
 - `[~]` alpha mode: Opaque / Cutout / Transparent / Transparent ZWrite
   - done: lilToon shader name、renderQueue、`_ZWrite` から Opaque / Mask / Blend / Transparent ZWrite の基本を推定する。
-  - done: Transparent ZWrite は `_PreCull` / `_Cutoff` / `_SubpassCutoff` に従う FORWARD_BACK 相当の color+depth pass を描いた後、`_ZWrite` 有効の FORWARD color pass を描く。
+  - done: FORWARD_BACK は本家と同じく `TwoPassTransparent` の shader だけで描き、`_PreCull` / `_PreCutoff` / `_PreZWrite` / `_PreZTest` に従う。FORWARD の奥行きは `_ZWrite` / `_ZTest` に従い、`_PreZWrite` とは独立に決める。
   - done: lilToon Transparent color pass でも本家同様に `clip(alpha - _Cutoff)` を適用する。
-  - remaining: `_TransparentMode`、two-pass variants、refraction/fur variants、`_PreZWrite` / `_PreColorMask` / `_PreSrcBlend` などの prepass state を本家仕様に沿って分類する。
+  - remaining: `_TransparentMode`、refraction/fur variants、`_PreColor` / `_PreColorMask` / `_PreSrcBlend` などの prepass state を本家仕様に沿って分類する。
 - `[~]` blend state: lilToon premultiply path for transparent materials
 	- done: Transparent 系は shader-side premultiply + premultiplied blend path へ寄せ始めている。
 	- done: `_SrcBlend` / `_DstBlend` / `_BlendOp` / `_SrcBlendAlpha` / `_DstBlendAlpha` / `_BlendOpAlpha` / `_SrcBlendAlphaFA` / `_DstBlendAlphaFA` / `_BlendOpAlphaFA` / `_AlphaBoostFA` を lilToon-like material に保持する。`_AlphaBoostFA` は forward-add 系の値なので、通常 transparent color pass の alpha には掛けない。
@@ -177,7 +177,7 @@ Status legend:
   - done: light color correction は本家 `LIL_CORRECT_LIGHTCOLOR_*` と同じく `_LightMinLimit` / `_LightMaxLimit` clamp 後に `_MonochromeLighting` を適用する。
   - remaining: vertex light、GSAA、MatCap/specular/rim 個別 lighting path の min/max 適用を本家に合わせる。
 - `[~]` render queue ordering: Unity renderQueue / lilToon queue conventions
-  - done: `UN_avatar_material.renderQueue` を lilToon-like material に保持し、Transparent / Transparent ZWrite の draw color path を source renderQueue 昇順で並べる。
+  - done: `UN_avatar_material.renderQueue` を lilToon-like material に保持し、Transparent / Transparent ZWrite の draw color path を source renderQueue 昇順で並べる。2500 以下で同順位の物は、Unity エディターの実測に合わせて 1回描き → outline → TwoPass → TwoPass + outline の順に描き、同じ種類の FORWARD_BACK を先にまとめる。
   - remaining: Opaque / Mask queue、transparent distance sorting、outline / fur / refraction subpass ordering、stencil / offset との相互作用を Unity/lilToon に合わせる。
 - `[~]` stencil / color mask / offset
   - done: Unity Exporter report に non-default stencil / color mask / offset / outline color mask / outline offset を unsupported material render state として集約出力する。
@@ -598,8 +598,9 @@ Status legend:
   - done: `_BacklightColorTex` を exporter / importer / current high-capability renderer へ接続した。最低保証 fallback は resource 上限維持のため white fallback。
   - done: Renderer は `_BacklightColorTex` の slot 別 Tiling / Offset を、本家 `LIL_SAMPLE_2D_ST(..., fd.uvMain)` 相当で sampling UV に使う。
   - done: field_drape の `Mat_Hair_Yellow2` / `Mat_Hair_Yellow2_Base` で `_UseBacklight = 1` が出たため、Backlight を renderer に接続する。
-  - done: `_BacklightReceiveShadow` を renderer に接続し、Unity attenuation の代替として UNA の toon shadow `shading` 係数を backlight LN 入力へ混ぜる。
-  - remaining: Unity attenuation / `fd.origL` 相当入力と `headV` はまだ近似。
+  - done: 単眼描画の指向性は lilToon の `fd.hl = dot(fd.headV, fd.L)` に合わせ、画素からカメラへの単位ベクトルと光方向の内積で評価する。`L - V * _BacklightViewStrength` がゼロのときは方向項をゼロとする。
+  - done: 投影影のない描画では減衰を 1 とし、材質の toon shadow による Backlight の二重減衰を解消した。
+  - remaining: `_BacklightReceiveShadow` は uniform まで保持する。投影影を実装する際は受影時の attenuation と `distance(fd.L, fd.origL)` を LN のトゥーン化前に適用する。
 
 ### Emission
 
@@ -721,6 +722,8 @@ Status legend:
   - done: CLI diagnose が fur variant を feature として分類し、scene/material report に出す。
   - done: Unity Exporter / glTF importer / `UnaLilToonLikeMaterial` が `_UseFur` / `_FurLayerNum` / `_FurVector` / `_FurVectorScale` / `_FurGravity` / `_FurAO` / `_FurRootOffset` / `_FurCutoutLength` / `_FurRandomize` / `_FurNoiseTiling` / `_FurNoiseOffset` と `_FurVectorTex` / `_FurLengthMask` / `_FurNoiseMask` / `_FurMask` の source slot を保持する。
   - done: Renderer は fur material を別 draw list に分類し、Compute Fur Cards (`compute_fur_cards.wgsl`) で lilToon Geometry Shader `AppendFur()` 相当の root/tip card topology を生成する。
+  - done: 毛の表裏は `_FurCull`（既定 0 = 両面）で決め、本体の `_Cull` と分ける。本家の毛のパスは facing を受け取らないため、裏面も表として陰影を付け、`_FlipNormal` と裏面色は適用しない。
+  - done: 本体の裏面法線は `_FlipNormal=1` の時だけ反転し、影などに使う `origN` は反転しない。Gem の裏面は常に反転する。MToon と glTF PBR の両面素材は、見ている側へ反転する従来の扱いを保つ。
   - done: `_FurLayerNum` 1/2/3 を本家 `AppendFur` の sample count 4/7/13 に対応させ、固定 barycentric sequence、頂点単位 fur vector、`_FurVectorTex` / `_FurLengthMask` / `_FurGravity` / `_FurRandomize` を Compute 生成へ接続する。
   - done: current high-capability Fur fragment は `_FurNoiseMask` / `_FurMask` / `_FurRootOffset` / `_FurAO` を Fur layer alpha / AO へ接続し、最低保証 fallback は high-capability Fur textures を落として resource budget を維持する。
   - done: Fur / FurCutout / FurTwoPass 相当の pre pass / transparent pass、Fur 専用 alpha / AO / rim を Compute Fur Cards の generated buffers で描く。

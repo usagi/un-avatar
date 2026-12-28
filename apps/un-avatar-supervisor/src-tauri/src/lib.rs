@@ -77,7 +77,7 @@ static DYNAMICS_AUTHORED_PARAMS_CACHE: OnceLock<Mutex<DynamicsAuthoredParamsCach
 type AvatarSettingCache = BTreeMap<String, (u64, u128, AvatarSetting)>;
 static AVATAR_SETTING_CACHE: OnceLock<Mutex<AvatarSettingCache>> = OnceLock::new();
 static RUNTIME_SESSION_ID: OnceLock<String> = OnceLock::new();
-static RUNTIME_CONTROL_SESSION: OnceLock<Mutex<Option<zenoh::Session>>> = OnceLock::new();
+static RUNTIME_CONTROL_SESSION: OnceLock<Mutex<Option<un_link_session::Session>>> = OnceLock::new();
 const SUPERVISOR_LAUNCH_RENDERER_MANIFEST_ARG: &str = "--launch-renderer-manifest";
 const SUPERVISOR_OPEN_PROFILE_MANIFEST_ARG: &str = "--open-profile-manifest";
 #[cfg(not(feature = "isolated-review"))]
@@ -385,6 +385,8 @@ struct RendererRuntimeStatus {
 	motion_applied_frames: u64,
 	#[serde(default)]
 	audio_link_texture_needed: bool,
+	#[serde(default)]
+	lip_sync_status: Option<String>,
 	/// `"vmc"` / `"unmotion_zenoh"`。VMC と UNMotion 同時受信時の primary 選択値。
 	#[serde(default)]
 	primary_motion_source: String,
@@ -839,6 +841,8 @@ struct RendererRuntimeTelemetry {
 	motion_applied_frames: u64,
 	#[serde(default)]
 	audio_link_texture_needed: bool,
+	#[serde(default)]
+	lip_sync_status: Option<String>,
 	#[serde(default)]
 	primary_motion_source: String,
 	#[serde(default)]
@@ -1443,6 +1447,8 @@ enum RendererControlCommand {
 	SetApplyVmcRootTranslation {
 		enabled: bool,
 	},
+	ReloadArmPose { pose: un_avatar_core::ArmPose },
+	ReloadLipSync,
 	/// VMC と UNMF/Z 両方を受信できる構成での primary 選択。
 	/// `source` は `"vmc"` か `"unmotion_zenoh"`（`crate::options::PrimaryMotionSource` と同じ）。
 	SetPrimaryMotionSource {
@@ -1591,6 +1597,16 @@ struct AvatarSetting {
 	unmotion_zenoh_key: Option<String>,
 	unmotion_zenoh_connect: Option<String>,
 	unmotion_zenoh_subscriptions: Vec<UnmotionZenohSubscriptionSetting>,
+	arm_pose_mode: un_avatar_core::ArmPoseMode,
+	arm_pose_height: f32,
+	arm_pose_depth: f32,
+	arm_pose_elbow: f32,
+	arm_pose_roll: f32,
+	arm_pose_pitch: f32,
+	arm_pose_width: f32,
+	lip_sync_enabled: bool,
+	lip_sync_device: Option<String>,
+	lip_sync_gain: f32,
 	audio_link_source: String,
 	audio_link_input_device_id: Option<String>,
 	audio_link_input_device_name_hint: Option<String>,
@@ -2070,6 +2086,14 @@ struct ManifestMotion {
 	/// VMC と UNMF/Z 両方を受信可能なときに、どちらをアバターに反映させるか。
 	/// 旧 manifest 互換の primary source。現在の renderer は姿勢入力を key 単位で後着優先マージする。
 	primary_source: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ManifestLipSync {
+	enabled: bool,
+	device: Option<String>,
+	gain: Option<f32>,
 }
 
 #[derive(Default, Deserialize)]
@@ -2611,6 +2635,8 @@ struct AvatarManifestSummary {
 	vmc_address: Option<String>,
 	vmc_port: Option<u16>,
 	motion: Option<ManifestMotion>,
+	arm_pose: Option<un_avatar_core::ArmPose>,
+	lip_sync: Option<ManifestLipSync>,
 	audio_link: Option<ManifestAudioLink>,
 	physics: Option<ManifestPhysics>,
 	output: Option<ManifestOutput>,
@@ -3031,6 +3057,9 @@ pub fn run() {
 			set_renderer_show_axes,
 			set_renderer_show_bone_colliders,
 			set_renderer_camera_lock,
+			list_lip_sync_inputs,
+			reload_renderer_arm_pose,
+			reload_renderer_lip_sync,
 			set_renderer_apply_vmc_root_translation,
 			set_renderer_motion_receivers,
 			set_renderer_dynamics,
@@ -7008,7 +7037,7 @@ fn avatar_setting_field_domain(field: &str) -> Option<AvatarSettingFieldDomain> 
 		"icon_path" => Some(AvatarSettingFieldDomain::IconPath),
 		"dynamics_enabled" | "spring_bones" => Some(AvatarSettingFieldDomain::Physics),
 		_ if field.starts_with("profile.") => Some(AvatarSettingFieldDomain::Profile),
-		_ if field.starts_with("motion.") => Some(AvatarSettingFieldDomain::Motion),
+		_ if field.starts_with("motion.") || field.starts_with("arm_pose.") || field.starts_with("lip_sync.") => Some(AvatarSettingFieldDomain::Motion),
 		_ if field.starts_with("audio_link.") => Some(AvatarSettingFieldDomain::AudioLink),
 		_ if field.starts_with("render_quality.") => Some(AvatarSettingFieldDomain::RenderQuality),
 		_ if field.starts_with("runtime.") => Some(AvatarSettingFieldDomain::Runtime),
@@ -7679,6 +7708,19 @@ fn apply_motion_setting_value(
 	value: serde_json::Value,
 ) -> Result<(), String> {
 	match field {
+		"arm_pose.mode" => {
+			let mode = json_string(&value, field)?;
+			if !matches!(mode.as_str(), "off" | "desk" | "gamepad") {
+				return Err(format!("unknown arm pose: {mode}"));
+			}
+			set_nested_string(manifest, &["arm_pose", "mode"], mode)
+		}
+		"arm_pose.height" | "arm_pose.depth" | "arm_pose.width" | "arm_pose.elbow" | "arm_pose.roll" | "arm_pose.pitch" => {
+			set_nested_float(manifest, &["arm_pose", &field["arm_pose.".len()..]], json_f32(&value, field)?.clamp(-20., 20.))
+		}
+		"lip_sync.enabled" => set_nested_json_bool(manifest, &["lip_sync", "enabled"], &value, field),
+		"lip_sync.device" => set_optional_nested_string(manifest, &["lip_sync", "device"], json_string(&value, field)?),
+		"lip_sync.gain" => set_nested_float(manifest, &["lip_sync", "gain"], json_f32(&value, field)?.clamp(0.1, 4.)),
 		"motion.vmc_udp.enabled" => {
 			let enabled = json_bool(&value, field)?;
 			set_nested_bool(manifest, &["motion", "vmc_udp", "enabled"], enabled)?;
@@ -9107,6 +9149,28 @@ fn set_renderer_apply_vmc_root_translation(id: u32, enabled: bool, state: State<
 }
 
 #[tauri::command]
+fn list_lip_sync_inputs() -> Result<Vec<String>, String> {
+	use cpal::traits::{DeviceTrait, HostTrait};
+	let mut names = cpal::default_host()
+		.input_devices()
+		.map_err(|e| e.to_string())?
+		.filter_map(|d| d.name().ok())
+		.collect::<Vec<_>>();
+	names.sort();
+	Ok(names)
+}
+
+#[tauri::command]
+fn reload_renderer_arm_pose(id: u32, pose: un_avatar_core::ArmPose, state: State<'_, Mutex<SupervisorState>>) -> Result<(), String> {
+	send_renderer_command_by_id(id, state.inner(), RendererControlCommand::ReloadArmPose { pose })
+}
+
+#[tauri::command]
+fn reload_renderer_lip_sync(id: u32, state: State<'_, Mutex<SupervisorState>>) -> Result<(), String> {
+	send_renderer_command_by_id(id, state.inner(), RendererControlCommand::ReloadLipSync)
+}
+
+#[tauri::command]
 fn set_renderer_motion_receivers(
 	id: u32,
 	vmc_address: Option<String>,
@@ -9926,6 +9990,7 @@ fn runtime_status_from_renderer(renderer: &ManagedRenderer) -> RendererRuntimeSt
 			.unwrap_or_else(|| info.unmotion_zenoh_key.clone().unwrap_or_default()),
 		unmotion_zenoh_received_frames: telemetry.as_ref().map_or(0, |telemetry| telemetry.unmotion_zenoh_received_frames),
 		motion_applied_frames: telemetry.as_ref().map_or(0, |telemetry| telemetry.motion_applied_frames),
+		lip_sync_status: telemetry.as_ref().and_then(|t| t.lip_sync_status.clone()),
 		audio_link_texture_needed: telemetry.as_ref().is_some_and(|telemetry| telemetry.audio_link_texture_needed),
 		primary_motion_source: telemetry
 			.as_ref()
@@ -10292,7 +10357,7 @@ fn read_runtime_telemetry_stream(
 	cache: &Arc<Mutex<RendererRuntimeTelemetryCache>>,
 	stop: &AtomicBool,
 ) -> Result<(), String> {
-	use zenoh::Wait as _;
+	use un_link_session::Wait as _;
 	let diagnose = env::var_os("UN_AVATAR_RUNTIME_BUS_DIAGNOSTICS").is_some();
 	if diagnose {
 		eprintln!("runtime-bus review open begin: {base_key}");
@@ -10860,11 +10925,13 @@ fn runtime_control_request(command: &RendererControlCommand) -> Result<RuntimeBu
 	})
 }
 
-fn runtime_control_session() -> Result<zenoh::Session, String> {
+// Unit tests must not advertise peers on the LAN or discover live renderers.
+// The separate transport probe exercises discovery explicitly.
+
+fn runtime_control_session() -> Result<un_link_session::Session, String> {
 	if review_environment::ENABLED && !review_environment::RUNTIME_ENABLED {
 		return Err("Renderer bus disabled in isolated UI review".into());
 	}
-	use zenoh::Wait as _;
 	let cell = RUNTIME_CONTROL_SESSION.get_or_init(|| Mutex::new(None));
 	// Serialize first initialization too: concurrent status/prewarm callers must
 	// not open several transient peer sessions before keeping only one.
@@ -10872,9 +10939,11 @@ fn runtime_control_session() -> Result<zenoh::Session, String> {
 	if let Some(session) = session.as_ref() {
 		return Ok(session.clone());
 	}
-	let opened = zenoh::open(zenoh::Config::default())
-		.wait()
-		.map_err(|e| format!("open renderer control bus: {e}"))?;
+	#[cfg(not(test))]
+	let opened = un_avatar_zenoh::open_sender();
+	#[cfg(test)]
+	let opened = un_link_session::isolated();
+	let opened = opened.map_err(|e| format!("open renderer control bus: {e}"))?;
 	*session = Some(opened.clone());
 	Ok(opened)
 }
@@ -10897,8 +10966,8 @@ fn publish_runtime_control_request(base_key: &str, request: &RuntimeBusControlRe
 	publish_ready_runtime_control(&session, &control_key, request_json)
 }
 
-fn publish_ready_runtime_control(session: &zenoh::Session, control_key: &str, request_json: String) -> Result<(), String> {
-	use zenoh::Wait as _;
+fn publish_ready_runtime_control(session: &un_link_session::Session, control_key: &str, request_json: String) -> Result<(), String> {
+	use un_link_session::Wait as _;
 	let publisher = session
 		.declare_publisher(control_key)
 		.wait()
@@ -10932,7 +11001,7 @@ fn send_renderer_control_bus_one_way(base_key: &str, command: &RendererControlCo
 }
 
 fn send_renderer_control_bus(base_key: &str, command: &RendererControlCommand) -> Result<(), String> {
-	use zenoh::Wait as _;
+	use un_link_session::Wait as _;
 	let request = runtime_control_request(command)?;
 	let response_key = format!("{base_key}/control/response/{}", request.request_id);
 	let session = runtime_control_session()?;
@@ -11239,6 +11308,8 @@ fn read_avatar_setting_inner(path: &Path, storage: ProfileStorage, include_model
 	let scene_cache = profile.scene_cache.as_ref();
 	let file_stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("avatar");
 	let motion = motion_settings(manifest.motion.unwrap_or_default(), manifest.vmc_address, manifest.vmc_port);
+	let pose = manifest.arm_pose.unwrap_or_default();
+	let lip_sync = manifest.lip_sync.unwrap_or_default();
 	let audio_link = audio_link_settings(manifest.audio_link.unwrap_or_default());
 	let output = output_settings(manifest.output, manifest.spout);
 	let target_fps = runtime_target_fps(manifest.runtime);
@@ -11292,6 +11363,16 @@ fn read_avatar_setting_inner(path: &Path, storage: ProfileStorage, include_model
 		unmotion_zenoh_key: motion.unmotion_zenoh_key,
 		unmotion_zenoh_connect: motion.unmotion_zenoh_connect,
 		unmotion_zenoh_subscriptions: motion.unmotion_zenoh_subscriptions,
+		arm_pose_mode: pose.mode,
+		arm_pose_height: pose.height.clamp(-20., 20.),
+		arm_pose_depth: pose.depth.clamp(-20., 20.),
+		arm_pose_elbow: pose.elbow.clamp(-20., 20.),
+		arm_pose_roll: pose.roll.clamp(-20., 20.),
+		arm_pose_pitch: pose.pitch.clamp(-20., 20.),
+		arm_pose_width: pose.width.clamp(-20., 20.),
+		lip_sync_enabled: lip_sync.enabled,
+		lip_sync_device: lip_sync.device,
+		lip_sync_gain: lip_sync.gain.filter(|v| v.is_finite()).unwrap_or(1.).clamp(0.1, 4.),
 		audio_link_source: audio_link.source,
 		audio_link_input_device_id: audio_link.input_device_id,
 		audio_link_input_device_name_hint: audio_link.input_device_name_hint,
@@ -16146,6 +16227,7 @@ enabled = true
 			unmotion_zenoh_received_frames: 0,
 			motion_applied_frames: 0,
 			audio_link_texture_needed: false,
+			lip_sync_status: None,
 			primary_motion_source: "vmc".to_string(),
 			show_axes: false,
 			show_bone_colliders: false,
@@ -16405,20 +16487,10 @@ enabled = true
 	}
 
 	fn collect_literal_frontend_invokes_from_text(text: &str, out: &mut BTreeSet<String>) {
-		for marker in ["invoke(\"", "invoke('"] {
-			let quote = marker.as_bytes()[marker.len() - 1] as char;
-			let mut rest = text;
-			while let Some(pos) = rest.find(marker) {
-				let command_start = pos + marker.len();
-				let after = &rest[command_start..];
-				let Some(command_end) = after.find(quote) else { break };
-				let command = &after[..command_end];
-				if !command.is_empty() && !command.contains("${") {
-					out.insert(command.to_string());
-				}
-				rest = &after[command_end + quote.len_utf8()..];
-			}
-		}
+		// Include typed calls such as invoke<Result>("command", args).
+		static CALL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+		let call = CALL.get_or_init(|| regex::Regex::new(r#"\binvoke(?:<[^;()]+>)?\s*\(\s*["'](\w+)["']"#).unwrap());
+		out.extend(call.captures_iter(text).map(|capture| capture[1].to_owned()));
 	}
 
 	fn collect_dev_ipc_mock_cases_from_text(text: &str) -> BTreeSet<String> {
@@ -18290,7 +18362,7 @@ display_name = "Mizuki"
 
 	#[test]
 	fn runtime_status_stream_updates_cache() {
-		use zenoh::Wait as _;
+		use un_link_session::Wait as _;
 		let key = format!(
 			"un-avatar/test/runtime-status/{}",
 			std::time::SystemTime::now()
@@ -18299,7 +18371,7 @@ display_name = "Mizuki"
 				.as_nanos()
 		);
 		let (cache, stop) = spawn_runtime_status_stream(key.clone(), 1, String::new());
-		let session = zenoh::open(zenoh::Config::default()).wait().unwrap();
+		let session = super::runtime_control_session().unwrap();
 		let started = Instant::now();
 		loop {
 			let _ = session.put(
@@ -18824,16 +18896,17 @@ display_name = "Mizuki"
 	fn static_supervisor_startup_is_separate_from_runtime_polling() {
 		let app_svelte = fs::read_to_string(repo_root().join("apps").join("un-avatar-supervisor").join("src").join("App.svelte"))
 			.expect("App.svelte should be readable");
-		let startup = app_svelte
+		let mut startup_hooks = app_svelte
 			.split("onMount(() => {")
 			.skip(1)
-			.filter_map(|rest| rest.split("\n\t});").next())
-			.find(|body| body.contains("await loadBackendAppSettings();"))
-			.expect("Supervisor startup onMount should exist");
-		assert!(
-			startup.contains("await loadBackendAppSettings();") && startup.contains("await refreshAll();"),
-			"Supervisor startup data load should run once from onMount"
-		);
+			.map(|rest| rest.split("\n\t});").next().unwrap())
+			.filter(|hook| hook.contains("await loadBackendAppSettings();") || hook.contains("await refreshAll();"));
+		let startup = startup_hooks.next().expect("Supervisor startup onMount should exist");
+		assert!(startup_hooks.next().is_none(), "only one startup hook should load initial data");
+		let (_, after_settings) = startup
+			.split_once("await loadBackendAppSettings();")
+			.expect("load settings at startup");
+		assert!(after_settings.contains("await refreshAll();"), "refresh after loading settings");
 
 		let polling = app_svelte
 			.split("let timer: number | null = null;")
@@ -20270,6 +20343,39 @@ id = "test"
 		let parsed = read_avatar_setting(&path, ProfileStorage::User).unwrap();
 		let _ = fs::remove_file(path);
 		assert!(parsed.contact_parameter_emission);
+	}
+
+	#[test]
+	fn arm_pose_is_opt_in_and_validates_adjustments() {
+		let setting = read_avatar_setting(&repo_root().join("profiles").join("main.toml"), ProfileStorage::Seed).unwrap();
+		assert_eq!(setting.arm_pose_mode, un_avatar_core::ArmPoseMode::Off);
+		let mut manifest = parse_manifest_value("title='Test'", Path::new("test.toml")).unwrap();
+		for (key, v) in [("mode", serde_json::json!("desk")), ("height", serde_json::json!(30))] {
+			apply_avatar_setting_value(&mut manifest, &setting, &format!("arm_pose.{key}"), v).unwrap();
+		}
+		assert_eq!(manifest["arm_pose"]["height"].as_float(), Some(20.));
+		assert!(apply_avatar_setting_value(&mut manifest, &setting, "arm_pose.mode", serde_json::json!("unknown")).is_err());
+	}
+
+	#[test]
+	fn lip_sync_profile_is_opt_in_and_separate_from_audio_link() {
+		let setting = read_avatar_setting(&repo_root().join("profiles").join("main.toml"), ProfileStorage::Seed).unwrap();
+		assert!(!setting.lip_sync_enabled);
+		assert_eq!(setting.lip_sync_gain, 1.);
+		let mut manifest = parse_manifest_value("title='Test'", Path::new("test.toml")).unwrap();
+		for (key, value) in [
+			("lip_sync.enabled", serde_json::json!(true)),
+			("lip_sync.device", serde_json::json!("Test Mic")),
+			("lip_sync.gain", serde_json::json!(1.5)),
+		] {
+			apply_avatar_setting_value(&mut manifest, &setting, key, value).unwrap();
+		}
+		assert_eq!(manifest["lip_sync"]["enabled"].as_bool(), Some(true));
+		assert_eq!(manifest["lip_sync"]["device"].as_str(), Some("Test Mic"));
+		assert_eq!(manifest["lip_sync"]["gain"].as_float(), Some(1.5));
+		assert!(manifest.get("audio_link").is_none());
+		apply_avatar_setting_value(&mut manifest, &setting, "lip_sync.device", serde_json::json!("")).unwrap();
+		assert!(manifest["lip_sync"].get("device").is_none());
 	}
 
 	#[test]
@@ -22273,6 +22379,19 @@ simulation_hz = 120
 		assert!((item.get("drag_scale").and_then(toml::Value::as_float).unwrap_or_default() - 0.6).abs() < 1e-6);
 		assert!((item.get("xpbd_compliance").and_then(toml::Value::as_float).unwrap_or_default() - 0.02).abs() < 1e-6);
 		assert_eq!(item.get("constraint_iterations").and_then(toml::Value::as_integer), Some(5));
+
+		let before = manifest.clone();
+		for draft in [serde_json::json!({"name": "draft rule"}), serde_json::json!({})] {
+			let error = apply_avatar_setting_value(
+				&mut manifest,
+				&setting,
+				"physics.dynamics.solver.match_overrides",
+				serde_json::json!([{"source_id_contains": ["new"]}, draft]),
+			)
+			.expect_err("a missing matcher must reject the whole change");
+			assert!(error.contains("match_overrides[1] requires a source_id"));
+			assert_eq!(manifest, before);
+		}
 
 		let error = apply_avatar_setting_value(
 			&mut manifest,

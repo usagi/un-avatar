@@ -9,7 +9,7 @@ export type AppSettings = {
 	stop_all_on_console_exit: boolean;
 	renderer_close_hotkey: string;
 	quit_behavior: "ask" | "stop_renderers" | "leave_renderers";
-	theme_mode: ThemeMode;
+	theme_mode: string; // Preserve unknown values written by newer versions.
 	jump_to_renderers_on_quick_run: boolean;
 	auto_launch_selected_on_startup: boolean;
 	show_developer_controls: boolean;
@@ -51,7 +51,7 @@ function appSettingsFromPartial(parsed: Partial<AppSettings>): AppSettings {
 		system_tray_enabled:
 			typeof parsed.system_tray_enabled === "boolean" ? parsed.system_tray_enabled : defaultAppSettings.system_tray_enabled,
 		theme_mode:
-			parsed.theme_mode === "system" || parsed.theme_mode === "light" || parsed.theme_mode === "dark"
+			typeof parsed.theme_mode === "string"
 				? parsed.theme_mode
 				: defaultAppSettings.theme_mode,
 		quit_behavior:
@@ -98,15 +98,12 @@ function appSettingsFromPartial(parsed: Partial<AppSettings>): AppSettings {
 
 export function loadAppSettings(storageKey: string, legacyThemeModeStorageKey: string): AppSettings {
 	if (typeof window === "undefined") return defaultAppSettings;
-	const saved = window.localStorage.getItem(storageKey);
-	if (!saved) {
-		const legacyTheme = window.localStorage.getItem(legacyThemeModeStorageKey);
-		return {
-			...defaultAppSettings,
-			theme_mode: legacyTheme === "light" || legacyTheme === "dark" ? legacyTheme : "system",
-		};
-	}
 	try {
+		const saved = window.localStorage.getItem(storageKey);
+		if (saved === null) {
+			const legacyTheme = window.localStorage.getItem(legacyThemeModeStorageKey);
+			return { ...defaultAppSettings, theme_mode: legacyTheme ?? "system" };
+		}
 		return appSettingsFromPartial(JSON.parse(saved) as Partial<AppSettings>);
 	} catch {
 		return defaultAppSettings;
@@ -115,6 +112,17 @@ export function loadAppSettings(storageKey: string, legacyThemeModeStorageKey: s
 
 export function saveAppSettings(storageKey: string, legacyThemeModeStorageKey: string, settings: AppSettings): void {
 	if (typeof window === "undefined") return;
-	window.localStorage.setItem(storageKey, JSON.stringify(settings));
-	window.localStorage.removeItem(legacyThemeModeStorageKey);
+	const previous = window.localStorage.getItem(storageKey);
+	if (previous !== null) {
+		const record = JSON.parse(previous);
+		if (!record || typeof record !== "object" || Array.isArray(record) ||
+			("theme_mode" in record && typeof record.theme_mode !== "string")) {
+			throw new Error("Invalid Supervisor settings retained");
+		}
+	}
+	const next = JSON.stringify(settings);
+	window.localStorage.setItem(storageKey, next);
+	if (window.localStorage.getItem(storageKey) !== next) throw new Error("Settings read-back failed");
+	const legacy = window.localStorage.getItem(legacyThemeModeStorageKey);
+	if (legacy === "light" || legacy === "dark" || legacy === "system") window.localStorage.removeItem(legacyThemeModeStorageKey);
 }

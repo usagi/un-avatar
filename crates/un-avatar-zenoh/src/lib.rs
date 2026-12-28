@@ -26,31 +26,73 @@ use un_motion_frame::UNMotionFrame;
 use un_motion_frame_zenoh::{Error, Subscriber, SubscriberBackend, ZenohTopicStrategy};
 
 #[cfg(feature = "zenoh-transport")]
-use un_motion_frame_zenoh::{ZenohSessionConfig, ZenohSubscriberBackend};
+use un_motion_frame_zenoh::{
+	ZenohSubscriberBackend,
+	local::{self, Lan, Place, Role},
+};
 
-/// Explicit motion endpoints are upstreams, not peer mesh discovery hints.
-#[cfg(feature = "zenoh-transport")]
-fn open_motion_backend(config: &ZenohSessionConfig) -> Result<ZenohSubscriberBackend, Error> {
-	use zenoh::Wait as _;
-	let Some(endpoints) = config.connect_endpoints().filter(|e| !e.is_empty()) else {
-		return ZenohSubscriberBackend::open(config);
-	};
-	let mut direct = zenoh::Config::default();
-	for (key, value) in [
-		("mode", if endpoints.len() > 1 { "\"peer\"" } else { "\"client\"" }.to_string()),
-		("listen/endpoints", "[]".to_string()),
-		("scouting/gossip/enabled", "false".to_string()),
-		(
-			"connect/endpoints",
-			serde_json::to_string(endpoints).map_err(|e| Error::transport(e.to_string()))?,
-		),
-		("scouting/multicast/enabled", "false".to_string()),
-		("connect/timeout_ms", "5000".to_string()),
-		("connect/exit_on_failure", "true".to_string()),
-	] {
-		direct.insert_json5(key, &value).map_err(|e| Error::transport(e.to_string()))?;
+/// Only a renderer assigned a single dedicated subscription may take
+/// companion motion. The shared tracking key, guests and other windows
+/// must never receive it, even when a publisher sets a matching id.
+pub fn accepts_subject(frame: &UNMotionFrame, dedicated_key: Option<&str>) -> bool {
+	use un_motion_frame::SubjectKind;
+	match frame.subject.kind {
+		SubjectKind::Owner => true,
+		SubjectKind::Companion => dedicated_key.is_some_and(|key| {
+			let key = key.trim().trim_end_matches('/');
+			!key.is_empty()
+				&& key != "un-motion/frame"
+				&& !key.contains('*')
+				&& frame.subject.id.as_deref() == Some(key)
+		}),
+		_ => false,
 	}
-	let session = zenoh::open(direct).wait().map_err(|e| Error::transport(e.to_string()))?;
+}
+
+#[cfg(feature = "zenoh-transport")]
+pub mod peers;
+#[cfg(feature = "zenoh-transport")]
+pub use un_motion_frame_zenoh::lan;
+
+/// Names the private place where the window of U.N. Avatar waits for the renderers it started.
+pub const WINDOW_BUS_ENV: &str = "UN_AVATAR_WINDOW_BUS";
+
+/// The window's side of the bus to the renderers it starts. `name` must be unique on this PC.
+#[cfg(feature = "zenoh-transport")]
+pub fn open_window(name: &str) -> Result<un_link_session::Session, Error> {
+	let opened = local::open_in(&Place::new(name, 1)?, &[], Role::Sender, None)?;
+	match (opened.seat, opened.refused) {
+		(Some(_), _) => Ok(opened.session),
+		(None, Some(error)) => Err(error.into()),
+		(None, None) => Err(Error::transport(format!("the place {name} is taken"))),
+	}
+}
+
+/// A renderer. It takes no seat, so any number of avatars leave the seats free for the apps that send to them.
+#[cfg(feature = "zenoh-transport")]
+pub fn open_renderer(window: Option<&str>) -> Result<un_link_session::Session, Error> {
+	let opened = match window {
+		Some(name) => local::open_in(&Place::new(name, 1)?, &[Place::shared()], Role::Receiver, None),
+		None => local::open(Role::Receiver, None),
+	}?;
+	Ok(opened.session)
+}
+
+/// An app that sends to renderers.
+#[cfg(feature = "zenoh-transport")]
+pub fn open_sender() -> Result<un_link_session::Session, Error> {
+	let opened = local::open(Role::Sender, None)?;
+	if opened.seat.is_none() {
+		let reason = opened.refused.map_or_else(|| "every seat is taken".to_string(), |e| e.to_string());
+		eprintln!("[un-avatar-zenoh] no seat among the U.N. apps on this PC: {reason}");
+	}
+	Ok(opened.session)
+}
+
+/// Explicit motion endpoints replace the senders on this PC, so nobody else moves the avatar.
+#[cfg(feature = "zenoh-transport")]
+fn open_motion_backend(lan: &Lan) -> Result<ZenohSubscriberBackend, Error> {
+	let session = if lan.connect.is_empty() { open_renderer(None)? } else { local::open_lan(lan)? };
 	Ok(ZenohSubscriberBackend::from_session(session))
 }
 
@@ -73,24 +115,24 @@ impl UnAvatarZenohReceiver {
 	/// 実 Zenoh セッションを既定設定で開いて Subscriber を作る。
 	#[cfg(feature = "zenoh-transport")]
 	pub fn declare_zenoh_default(strategy: ZenohTopicStrategy) -> Result<Self, Error> {
-		let backend = ZenohSubscriberBackend::open_default()?;
+		let backend = open_motion_backend(&Lan::default())?;
 		Self::declare_with_backend(backend, strategy)
 	}
 
-	/// 指定したZenoh session設定でSubscriberを作る。
+	/// `lan` の相手からだけ受け取る。相手が書かれていなければ、この PC の中から。
 	#[cfg(feature = "zenoh-transport")]
-	pub fn declare_zenoh(config: &ZenohSessionConfig, strategy: ZenohTopicStrategy) -> Result<Self, Error> {
-		let backend = open_motion_backend(config)?;
+	pub fn declare_zenoh(lan: &Lan, strategy: ZenohTopicStrategy) -> Result<Self, Error> {
+		let backend = open_motion_backend(lan)?;
 		Self::declare_with_backend(backend, strategy)
 	}
 
 	/// 一つのZenoh sessionを共有し、複数のUNMF/Z keyを購読する。
 	#[cfg(feature = "zenoh-transport")]
 	pub fn declare_zenoh_many(
-		config: &ZenohSessionConfig,
+		lan: &Lan,
 		strategies: impl IntoIterator<Item = ZenohTopicStrategy>,
 	) -> Result<Vec<Self>, Error> {
-		let backend = open_motion_backend(config)?;
+		let backend = open_motion_backend(lan)?;
 		let session = backend.session().clone();
 		strategies
 			.into_iter()
@@ -105,7 +147,7 @@ impl UnAvatarZenohReceiver {
 	where
 		B: SubscriberBackend + Send + 'static,
 	{
-		let subscriber = Subscriber::declare(&mut backend, strategy.clone())?;
+		let subscriber = Subscriber::declare_with_v1(&mut backend, strategy.clone())?;
 		// backend 自身を thread へ移し replicas / cleanup を握ってもらう (一部 backend は drop されると
 		// subscription が消えるので保持しておく)。
 		Self::start(subscriber, backend, strategy)
@@ -252,7 +294,23 @@ mod tests {
 	use un_motion_frame::{MotionSourceInfo, MotionSourceKind, TrackingState};
 	use un_motion_frame_zenoh::{InMemoryBackend, Publisher, ZenohTopicStrategy};
 
-	fn make_frame(seq: u64) -> UNMotionFrame {
+	#[test]
+	fn companion_needs_its_own_subscription() {
+		use un_motion_frame::SubjectKind;
+		let mut frame = UNMotionFrame::new(0);
+		assert!(accepts_subject(&frame, None));
+		frame.subject.kind = SubjectKind::Companion;
+		for key in ["", "un-motion/frame", "un-motion/frame/**", "un-motion/frame/ai"] {
+			frame.subject.id = Some(key.into());
+			assert!(!accepts_subject(&frame, None));
+			assert!(!accepts_subject(&frame, Some("un-motion/frame/other")));
+			assert_eq!(accepts_subject(&frame, Some(key)), key.ends_with("/ai"));
+		}
+		frame.subject.kind = SubjectKind::Other;
+		assert!(!accepts_subject(&frame, Some("un-motion/frame/ai")));
+	}
+
+	pub(crate) fn make_frame(seq: u64) -> UNMotionFrame {
 		let mut frame = UNMotionFrame::new(seq);
 		frame.sources.push(MotionSourceInfo {
 			source_id: "test:cam0".to_string(),
@@ -432,20 +490,100 @@ mod tests {
 		}
 		panic!("recv_batch_timeout did not collect published frames");
 	}
+	#[cfg(all(windows, feature = "zenoh-transport"))]
+	#[test]
+	fn a_renderer_reaches_its_window() {
+		use un_link_session::Wait as _;
+		let name = format!("un-avatar-test.window.{}", std::process::id());
+		let window = open_window(&name).unwrap();
+		assert!(open_window(&name).is_err(), "a second window must not share the place");
+		let renderer = local::open_in(&Place::new(&name, 1).unwrap(), &[], Role::Receiver, None).unwrap().session;
+		let heard = window.declare_subscriber("un-avatar-test/local").wait().unwrap();
+		let arrived = (0..80).any(|_| {
+			renderer.put("un-avatar-test/local", "hi").wait().unwrap();
+			matches!(heard.recv_timeout(Duration::from_millis(100)), Ok(Some(_)))
+		});
+		assert!(arrived, "the renderer must reach the window");
+	}
+
+	/// Use an isolated place for each startup order.
+	#[cfg(all(windows, feature = "zenoh-transport"))]
+	#[test]
+	fn motion_reaches_the_avatar_whichever_starts_first() {
+		use un_motion_frame_zenoh::ZenohSessionBackend;
+		for motion_first in [true, false] {
+            let place=Place::new(format!("startup-{}-{motion_first}",std::process::id()), 4).unwrap();
+            let join=|role|local::open_in(&place,&[],role,None).unwrap().session;
+			let strategy = ZenohTopicStrategy {
+				base_key_expr: format!("un-avatar-test/{motion_first}"),
+				..Default::default()
+			};
+			// 1人目は版2 だけ、2人目は版1 も送る。版2 が来ている間、版1 の写しは届かない。
+			let open_motion = |v1: bool| {
+				Publisher::new(ZenohSessionBackend::from_session(join(Role::Sender)))
+					.with_strategy(strategy.clone())
+					.with_v1(v1)
+			};
+			let early = motion_first.then(|| [open_motion(false), open_motion(true)]);
+			let receiver = UnAvatarZenohReceiver::declare_with_backend(un_motion_frame_zenoh::ZenohSubscriberBackend::from_session(join(Role::Receiver)),strategy.clone()).unwrap();
+			if !motion_first {
+				std::thread::sleep(Duration::from_secs(3));
+			}
+			let started = Instant::now();
+			let mut motion = early.unwrap_or_else(|| [open_motion(false), open_motion(true)]);
+			let mut seen = std::collections::HashMap::<u64, usize>::new();
+			let mut arrived = [false; 2];
+			for seq in 0..100 {
+				for (i, sender) in motion.iter_mut().enumerate() {
+					sender.send(&make_frame(seq * 2 + i as u64)).unwrap();
+				}
+				for frame in receiver.recv_batch_timeout(8, Duration::from_millis(100)) {
+					let sequence = frame.header.sequence;
+					*seen.entry(sequence).or_default() += 1;
+					if !std::mem::replace(&mut arrived[(sequence % 2) as usize], true) {
+						println!("motion_first={motion_first} sender {} arrived in {:?}", sequence % 2, started.elapsed());
+					}
+				}
+				if arrived == [true; 2] && seq > 10 {
+					break;
+				}
+			}
+			assert_eq!(arrived, [true; 2], "motion_first={motion_first}");
+			assert!(seen.values().all(|n| *n == 1), "a frame sent in both versions must arrive once");
+		}
+	}
+
+	#[test]
+	fn a_sender_that_only_speaks_version_1_still_arrives() {
+		let backend = InMemoryBackend::new();
+		let strategy = ZenohTopicStrategy::default();
+		let receiver = UnAvatarZenohReceiver::declare_with_backend(backend.clone(), strategy.clone()).unwrap();
+		let mut frame = make_frame(7);
+		frame.mouth = Some(un_motion_frame::MouthMotion {
+			origin: un_motion_frame::MouthOrigin::Voice,
+			state: un_motion_frame::MouthState::Active,
+			vowels: [0.5, 0., 0., 0., 0.],
+			..Default::default()
+		});
+		let payload = un_motion_frame_zenoh::encode_frame_v1(&frame).unwrap().unwrap();
+		un_motion_frame_zenoh::PublisherBackend::put(
+			&mut backend.clone(),
+			&strategy.with_schema_major(1).key_expr_for_frame(&frame),
+			&payload,
+		)
+		.unwrap();
+		let got = receiver.recv_batch_timeout(1, Duration::from_secs(2)).pop().expect("a version 1 frame");
+		assert_eq!((got.header.sequence, got.mouth, got.face), (7, frame.mouth, None));
+	}
+
 	#[cfg(feature = "zenoh-transport")]
 	#[test]
 	fn explicit_upstream_delivers_multiple_streams_without_discovery() {
-		use zenoh::Wait as _;
-		let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-		let endpoint = format!("tcp/{}", reservation.local_addr().unwrap());
+		let pass = un_link_session::lan::Pass::new(&un_link_session::lan::Code::parse("ABCD-EFGH-JKMN").unwrap()).unwrap();
+		let reservation = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+		let endpoint = format!("quic/{}", reservation.local_addr().unwrap());
 		drop(reservation);
-		let mut config = zenoh::Config::default();
-		config
-			.insert_json5("listen/endpoints", &serde_json::to_string(&[&endpoint]).unwrap())
-			.unwrap();
-		config.insert_json5("scouting/multicast/enabled", "false").unwrap();
-		config.insert_json5("scouting/gossip/enabled", "false").unwrap();
-		let publisher = zenoh::open(config).wait().unwrap();
+		let publisher = un_link_session::local::open_lan(&Lan {pass: Some(pass.clone()),listen: vec![endpoint.clone()],..Default::default()}).unwrap();
 		let strategies: Vec<_> = ["test/body", "test/face"]
 			.into_iter()
 			.map(|key| ZenohTopicStrategy {
@@ -453,18 +591,17 @@ mod tests {
 				..Default::default()
 			})
 			.collect();
-		let receivers =
-			UnAvatarZenohReceiver::declare_zenoh_many(&ZenohSessionConfig::default().with_connect_endpoint(endpoint), strategies.clone())
-				.unwrap();
+		let upstream = Lan {
+			pass:Some(pass),
+			connect: vec![endpoint],
+			..Default::default()
+		};
+		let receivers = UnAvatarZenohReceiver::declare_zenoh_many(&upstream, strategies.clone()).unwrap();
 		let mut seen = [false; 2];
 		for seq in 1..=50 {
 			for (i, strategy) in strategies.iter().enumerate() {
 				publisher
-					.put(
-						strategy.subscribe_key_expr(),
-						un_motion_frame_zenoh::encode_frame(&make_frame(seq)).unwrap(),
-					)
-					.wait()
+					.motion(&strategy.subscribe_key_expr(), &un_motion_frame_zenoh::encode_frame(&make_frame(seq)).unwrap())
 					.unwrap();
 				seen[i] |= !receivers[i].recv_batch_timeout(4, Duration::from_millis(20)).is_empty();
 			}
@@ -478,36 +615,26 @@ mod tests {
 	#[cfg(feature = "zenoh-transport")]
 	#[test]
 	fn explicit_endpoints_receive_from_two_isolated_publishers() {
-		use zenoh::Wait as _;
+		let pass = un_link_session::lan::Pass::new(&un_link_session::lan::Code::parse("ABCD-EFGH-JKMN").unwrap()).unwrap();
 		let mut publishers = Vec::new();
-		let mut receiver_config = ZenohSessionConfig::default();
+		let mut upstream = Lan{pass:Some(pass.clone()),..Default::default()};
 		for _ in 0..2 {
-			let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-			let endpoint = format!("tcp/{}", port.local_addr().unwrap());
+			let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+			let endpoint = format!("quic/{}", port.local_addr().unwrap());
 			drop(port);
-			let mut config = zenoh::Config::default();
-			config
-				.insert_json5("listen/endpoints", &serde_json::to_string(&[&endpoint]).unwrap())
-				.unwrap();
-			config.insert_json5("scouting/multicast/enabled", "false").unwrap();
-			config.insert_json5("scouting/gossip/enabled", "false").unwrap();
-			publishers.push(zenoh::open(config).wait().unwrap());
-			receiver_config = receiver_config.with_connect_endpoint(endpoint);
+			publishers.push(un_link_session::local::open_lan(&Lan {pass: Some(pass.clone()),listen: vec![endpoint.clone()],..Default::default()}).unwrap());
+			upstream.connect.push(endpoint);
 		}
 		let strategy = ZenohTopicStrategy {
 			base_key_expr: "test/isolated".into(),
 			..Default::default()
 		};
-		let receiver = UnAvatarZenohReceiver::declare_zenoh(&receiver_config, strategy.clone()).unwrap();
+		let receiver = UnAvatarZenohReceiver::declare_zenoh(&upstream, strategy.clone()).unwrap();
 		let mut seen = [false; 2];
 		for _ in 0..50 {
 			for (i, publisher) in publishers.iter().enumerate() {
 				publisher
-					.put(
-						strategy.subscribe_key_expr(),
-						un_motion_frame_zenoh::encode_frame(&make_frame(i as u64)).unwrap(),
-					)
-					.wait()
+					.motion(&strategy.subscribe_key_expr(), &un_motion_frame_zenoh::encode_frame(&make_frame(i as u64)).unwrap())
 					.unwrap();
 			}
 			for frame in receiver.recv_batch_timeout(8, Duration::from_millis(50)) {

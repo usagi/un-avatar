@@ -47,8 +47,6 @@ const DYNAMICS_SCAN_REQUIRED_SOURCE_PARAM_KEYS: &[&str] = &[
 	"pullCurve",
 	"spring",
 	"springCurve",
-	"momentum",
-	"momentumCurve",
 	"stiffness",
 	"stiffnessCurve",
 	"gravityFalloff",
@@ -305,10 +303,8 @@ struct DynamicsResponseAuditMode {
 	average_max_stretch_response: f32,
 	average_max_squish_response: f32,
 	average_stretch_motion_response: f32,
-	average_damping_half_life_ms: Option<f32>,
 	average_parent_motion_follow: f32,
 	average_orientation_follow: f32,
-	xpbd_group_count: usize,
 	category_count: usize,
 	categories: Vec<DynamicsResponseCategorySummary>,
 	groups: Vec<DynamicsResponseGroupSummary>,
@@ -362,13 +358,11 @@ struct DynamicsMotionTraceFindingDetail {
 struct DynamicsMotionTraceResponseOverrideHint {
 	source_id: String,
 	#[serde(skip_serializing_if = "Option::is_none")]
-	rest_response: Option<f32>,
+	rest_response_scale: Option<f32>,
 	#[serde(skip_serializing_if = "Option::is_none")]
-	damping_half_life_ms: Option<f32>,
+	swing_time_scale: Option<f32>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	stretch_range_scale: Option<f32>,
-	#[serde(skip_serializing_if = "Option::is_none")]
-	stretch_motion: Option<f32>,
 }
 
 #[derive(Serialize)]
@@ -672,6 +666,7 @@ struct DiagnoseReport {
 	expressions: Option<DiagnoseExpressionSummary>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	actions: Option<DiagnoseActionSummary>,
+	props: un_avatar_io_gltf::UnavatarProps,
 	#[serde(skip_serializing_if = "Vec::is_empty")]
 	menu_action_candidates: Vec<DiagnoseMenuActionCandidate>,
 	#[serde(skip_serializing_if = "Vec::is_empty")]
@@ -767,10 +762,12 @@ fn diagnose_node_constraint_kind(kind: &UnaNodeConstraintKind) -> &'static str {
 		UnaNodeConstraintKind::Roll { .. } => "roll",
 		UnaNodeConstraintKind::Aim { .. } => "aim",
 		UnaNodeConstraintKind::Rotation => "rotation",
-		UnaNodeConstraintKind::Parent { .. } => "parent",
+		UnaNodeConstraintKind::Parent { .. } | UnaNodeConstraintKind::UnityParent => "parent",
 		UnaNodeConstraintKind::UnityAim { .. } => "unity_aim",
 		UnaNodeConstraintKind::UnityRotation { .. } => "unity_rotation",
 		UnaNodeConstraintKind::UnityPosition { .. } => "unity_position",
+		UnaNodeConstraintKind::UnityScale { .. } => "unity_scale",
+		UnaNodeConstraintKind::Vrchat(_) => "vrchat",
 	}
 }
 
@@ -2069,8 +2066,6 @@ enum Commands {
 				"firm",
 				"rest-low",
 				"rest-high",
-				"shape-low",
-				"shape-high",
 				"bounce-low",
 				"bounce-high",
 				"follow-low",
@@ -2081,8 +2076,8 @@ enum Commands {
 				"stretch-off",
 				"stretch-low",
 				"stretch-high",
-				"damping-long",
-				"damping-short"
+				"swing-long",
+				"swing-short"
 			]
 		)]
 		tuning: String,
@@ -2132,8 +2127,6 @@ enum Commands {
 				"firm",
 				"rest-low",
 				"rest-high",
-				"shape-low",
-				"shape-high",
 				"bounce-low",
 				"bounce-high",
 				"follow-low",
@@ -2144,8 +2137,8 @@ enum Commands {
 				"stretch-off",
 				"stretch-low",
 				"stretch-high",
-				"damping-long",
-				"damping-short"
+				"swing-long",
+				"swing-short"
 			]
 		)]
 		tuning: String,
@@ -3093,7 +3086,7 @@ fn dynamics_import_node_constraint_counts(scene: Option<&UnaSceneSnapshot>) -> (
 	let mut parent_source_count = 0usize;
 	let mut parent_multi_source_count = 0usize;
 	for constraint in &scene.node_constraints {
-		if matches!(constraint.kind, UnaNodeConstraintKind::Parent { .. }) {
+		if constraint.kind.is_parent() {
 			parent_count += 1;
 			let source_count = if constraint.sources.is_empty() {
 				1
@@ -3891,26 +3884,22 @@ fn dynamics_response_audit_config(params: DynamicsPhysicsParams) -> DynamicsPhys
 
 fn dynamics_soft_audit_params() -> DynamicsPhysicsParams {
 	DynamicsPhysicsParams {
-		rest_response: Some(0.04),
-		shape_preservation: Some(0.02),
+		rest_response_scale: Some(0.4),
 		bounce_scale: Some(0.45),
 		stretch_range_scale: Some(0.5),
-		stretch_motion: Some(0.05),
-		motion_coupling: Some(0.25),
-		damping_half_life_ms: Some(95.0),
+		motion_coupling_scale: Some(0.5),
+		swing_time_scale: Some(1.5),
 		..Default::default()
 	}
 }
 
 fn dynamics_firm_audit_params() -> DynamicsPhysicsParams {
 	DynamicsPhysicsParams {
-		rest_response: Some(0.28),
-		shape_preservation: Some(0.22),
+		rest_response_scale: Some(1.7),
 		bounce_scale: Some(0.35),
 		stretch_range_scale: Some(1.5),
-		stretch_motion: Some(0.85),
-		motion_coupling: Some(0.82),
-		damping_half_life_ms: Some(80.0),
+		motion_coupling_scale: Some(1.5),
+		swing_time_scale: Some(0.6),
 		..Default::default()
 	}
 }
@@ -3923,28 +3912,14 @@ fn dynamics_motion_trace_tuning_config(tuning: &str) -> Result<(String, Dynamics
 		"rest-low" => Ok((
 			"rest-low".to_string(),
 			dynamics_response_audit_config(DynamicsPhysicsParams {
-				rest_response: Some(0.04),
+				rest_response_scale: Some(0.4),
 				..Default::default()
 			}),
 		)),
 		"rest-high" => Ok((
 			"rest-high".to_string(),
 			dynamics_response_audit_config(DynamicsPhysicsParams {
-				rest_response: Some(0.28),
-				..Default::default()
-			}),
-		)),
-		"shape-low" => Ok((
-			"shape-low".to_string(),
-			dynamics_response_audit_config(DynamicsPhysicsParams {
-				shape_preservation: Some(0.02),
-				..Default::default()
-			}),
-		)),
-		"shape-high" => Ok((
-			"shape-high".to_string(),
-			dynamics_response_audit_config(DynamicsPhysicsParams {
-				shape_preservation: Some(0.22),
+				rest_response_scale: Some(1.7),
 				..Default::default()
 			}),
 		)),
@@ -3965,14 +3940,14 @@ fn dynamics_motion_trace_tuning_config(tuning: &str) -> Result<(String, Dynamics
 		"follow-low" => Ok((
 			"follow-low".to_string(),
 			dynamics_response_audit_config(DynamicsPhysicsParams {
-				motion_coupling: Some(0.25),
+				motion_coupling_scale: Some(0.5),
 				..Default::default()
 			}),
 		)),
 		"follow-high" => Ok((
 			"follow-high".to_string(),
 			dynamics_response_audit_config(DynamicsPhysicsParams {
-				motion_coupling: Some(0.82),
+				motion_coupling_scale: Some(1.5),
 				..Default::default()
 			}),
 		)),
@@ -4001,7 +3976,6 @@ fn dynamics_motion_trace_tuning_config(tuning: &str) -> Result<(String, Dynamics
 			"stretch-off".to_string(),
 			dynamics_response_audit_config(DynamicsPhysicsParams {
 				stretch_range_scale: Some(0.0),
-				stretch_motion: Some(0.0),
 				..Default::default()
 			}),
 		)),
@@ -4009,7 +3983,6 @@ fn dynamics_motion_trace_tuning_config(tuning: &str) -> Result<(String, Dynamics
 			"stretch-low".to_string(),
 			dynamics_response_audit_config(DynamicsPhysicsParams {
 				stretch_range_scale: Some(0.25),
-				stretch_motion: Some(0.1),
 				..Default::default()
 			}),
 		)),
@@ -4017,21 +3990,20 @@ fn dynamics_motion_trace_tuning_config(tuning: &str) -> Result<(String, Dynamics
 			"stretch-high".to_string(),
 			dynamics_response_audit_config(DynamicsPhysicsParams {
 				stretch_range_scale: Some(1.5),
-				stretch_motion: Some(0.85),
 				..Default::default()
 			}),
 		)),
-		"damping-long" => Ok((
-			"damping-long".to_string(),
+		"swing-long" => Ok((
+			"swing-long".to_string(),
 			dynamics_response_audit_config(DynamicsPhysicsParams {
-				damping_half_life_ms: Some(220.0),
+				swing_time_scale: Some(2.0),
 				..Default::default()
 			}),
 		)),
-		"damping-short" => Ok((
-			"damping-short".to_string(),
+		"swing-short" => Ok((
+			"swing-short".to_string(),
 			dynamics_response_audit_config(DynamicsPhysicsParams {
-				damping_half_life_ms: Some(80.0),
+				swing_time_scale: Some(0.5),
 				..Default::default()
 			}),
 		)),
@@ -4079,26 +4051,18 @@ fn dynamics_response_audit_mode(name: &str, doc: &UnaDocument, config: DynamicsP
 	let mut max_stretch = 0.0f32;
 	let mut max_squish = 0.0f32;
 	let mut stretch_motion = 0.0f32;
-	let mut damping = 0.0f32;
-	let mut damping_weight = 0usize;
 	let mut motion = 0.0f32;
 	let mut orientation = 0.0f32;
-	let mut xpbd_group_count = 0usize;
 	for category in &categories {
 		let weight = category.joint_count as f32;
 		joint_count += category.joint_count;
 		group_count += category.group_count;
-		xpbd_group_count += category.xpbd_group_count;
 		rest += category.average_rest_response * weight;
 		shape += category.average_shape_preservation * weight;
 		bounce += category.average_bounce_response * weight;
 		max_stretch += category.average_max_stretch_response * weight;
 		max_squish += category.average_max_squish_response * weight;
 		stretch_motion += category.average_stretch_motion_response * weight;
-		if let Some(half_life) = category.average_damping_half_life_ms {
-			damping += half_life * weight;
-			damping_weight += category.joint_count;
-		}
 		motion += category.average_parent_motion_follow * weight;
 		orientation += category.average_orientation_follow * weight;
 	}
@@ -4113,10 +4077,8 @@ fn dynamics_response_audit_mode(name: &str, doc: &UnaDocument, config: DynamicsP
 		average_max_stretch_response: max_stretch / denom,
 		average_max_squish_response: max_squish / denom,
 		average_stretch_motion_response: stretch_motion / denom,
-		average_damping_half_life_ms: (damping_weight > 0).then_some(damping / damping_weight as f32),
 		average_parent_motion_follow: motion / denom,
 		average_orientation_follow: orientation / denom,
-		xpbd_group_count,
 		category_count: categories.len(),
 		categories,
 		groups,
@@ -4153,9 +4115,6 @@ fn collect_dynamics_response_bounds_evidence(mode: &DynamicsResponseAuditMode, o
 		0.0,
 		1.0,
 	);
-	if let Some(half_life) = mode.average_damping_half_life_ms {
-		check(out, "average_damping_half_life_ms", half_life, 0.0, f32::MAX);
-	}
 	for category in &mode.categories {
 		let prefix = format!("{} category {}", mode.name, category.category);
 		let check_category = |out: &mut Vec<String>, key: &str, value: f32, min: f32, max: f32| {
@@ -4218,31 +4177,19 @@ fn dynamics_response_audit_report(
 	for mode in [&authored, &soft, &firm] {
 		collect_dynamics_response_bounds_evidence(mode, &mut missing_response_evidence);
 	}
-	if !(soft.average_rest_response < firm.average_rest_response) {
+	if authored.average_rest_response > 0.0 && !(soft.average_rest_response < firm.average_rest_response) {
 		missing_response_evidence.push(format!(
-			"rest_response override did not separate soft={} firm={}",
+			"rest_response_scale override did not separate soft={} firm={}",
 			soft.average_rest_response, firm.average_rest_response
 		));
 	}
-	if !(soft.average_shape_preservation < firm.average_shape_preservation) {
+	if authored.average_parent_motion_follow > 0.0 && !(soft.average_parent_motion_follow < firm.average_parent_motion_follow) {
 		missing_response_evidence.push(format!(
-			"shape_preservation override did not separate soft={} firm={}",
-			soft.average_shape_preservation, firm.average_shape_preservation
-		));
-	}
-	if !(soft.average_parent_motion_follow < firm.average_parent_motion_follow) {
-		missing_response_evidence.push(format!(
-			"motion_coupling override did not separate soft={} firm={}",
+			"motion_coupling_scale override did not separate soft={} firm={}",
 			soft.average_parent_motion_follow, firm.average_parent_motion_follow
 		));
 	}
-	if !(soft.average_damping_half_life_ms.unwrap_or_default() > firm.average_damping_half_life_ms.unwrap_or(f32::MAX)) {
-		missing_response_evidence.push(format!(
-			"damping_half_life_ms override did not separate soft={:?} firm={:?}",
-			soft.average_damping_half_life_ms, firm.average_damping_half_life_ms
-		));
-	}
-	if !(soft.average_bounce_response > firm.average_bounce_response) {
+	if authored.average_bounce_response > 0.0 && !(soft.average_bounce_response > firm.average_bounce_response) {
 		missing_response_evidence.push(format!(
 			"bounce_scale override did not separate soft={} firm={}",
 			soft.average_bounce_response, firm.average_bounce_response
@@ -4253,12 +4200,6 @@ fn dynamics_response_audit_report(
 		missing_response_evidence.push(format!(
 			"stretch_range_scale override did not separate max_stretch soft={} firm={}",
 			soft.average_max_stretch_response, firm.average_max_stretch_response
-		));
-	}
-	if has_authored_stretch_range && !(soft.average_stretch_motion_response < firm.average_stretch_motion_response) {
-		missing_response_evidence.push(format!(
-			"stretch_motion override did not separate soft={} firm={}",
-			soft.average_stretch_motion_response, firm.average_stretch_motion_response
 		));
 	}
 	Ok(DynamicsResponseAuditReport {
@@ -4316,7 +4257,7 @@ fn run_dynamics_response_audit(
 	println!("dynamics: groups={} joints={}", report.group_count, report.joint_count);
 	for mode in &report.modes {
 		println!(
-			"response[{name}]: groups={} joints={} categories={} rest={} shape={} bounce={} stretch={} squish={} stretchMotion={} motion={} orientation={} xpbd_groups={}",
+			"response[{name}]: groups={} joints={} categories={} rest={} shape={} bounce={} stretch={} squish={} stretchMotion={} motion={} orientation={}",
 			mode.group_count,
 			mode.joint_count,
 			mode.category_count,
@@ -4328,7 +4269,6 @@ fn run_dynamics_response_audit(
 			mode.average_stretch_motion_response,
 			mode.average_parent_motion_follow,
 			mode.average_orientation_follow,
-			mode.xpbd_group_count,
 			name = mode.name
 		);
 		for category in mode.categories.iter().take(DIAGNOSE_TEXT_LIST_LIMIT) {
@@ -4969,10 +4909,9 @@ fn collect_motion_trace_finding_details(
 					tuning_hint: Some("compare --tuning stretch-low and --tuning stretch-off before changing response terms".to_string()),
 					response_override_hint: Some(DynamicsMotionTraceResponseOverrideHint {
 						source_id: group.source_id.clone(),
-						rest_response: None,
-						damping_half_life_ms: None,
+						rest_response_scale: None,
+						swing_time_scale: None,
 						stretch_range_scale: Some(0.25),
-						stretch_motion: Some(0.1),
 					}),
 				},
 			);
@@ -5024,14 +4963,13 @@ fn collect_motion_trace_finding_details(
 					mesh_subtree_node_count: Some(group.mesh_subtree_node_count),
 					interaction_metadata_only: Some(group.interaction_metadata_only),
 					tuning_hint: Some(
-						"compare --recovery-frames 96/240 and damping-short/rest-high before changing response terms".to_string(),
+						"compare --recovery-frames 96/240 and swing-short/rest-high before changing response terms".to_string(),
 					),
 					response_override_hint: Some(DynamicsMotionTraceResponseOverrideHint {
 						source_id: group.source_id.clone(),
-						rest_response: Some(0.28),
-						damping_half_life_ms: Some(80.0),
+						rest_response_scale: Some(1.7),
+						swing_time_scale: Some(0.5),
 						stretch_range_scale: None,
-						stretch_motion: None,
 					}),
 				},
 			);
@@ -6651,13 +6589,7 @@ fn dynamics_vertex_probe_constraint_node_samples(
 		for source in &constraint.sources {
 			node_indices.insert(source.source_node);
 		}
-		if let UnaNodeConstraintKind::UnityAim {
-			world_up_node: Some(world_up_node),
-			..
-		} = &constraint.kind
-		{
-			node_indices.insert(*world_up_node);
-		}
+		node_indices.extend(constraint.kind.clone().world_up_node_mut().copied());
 	}
 	let mut out = Vec::new();
 	for node_index in node_indices {
@@ -7558,8 +7490,8 @@ fn run_dynamics_motion_trace_audit(
 	for finding in report.finding_details.iter().take(DIAGNOSE_TEXT_LIST_LIMIT) {
 		if let Some(hint) = &finding.response_override_hint {
 			println!(
-				"motion_finding_response_hint[{}]: source_id={} rest_response={:?} damping_half_life_ms={:?} stretch_range_scale={:?} stretch_motion={:?}",
-				finding.kind, hint.source_id, hint.rest_response, hint.damping_half_life_ms, hint.stretch_range_scale, hint.stretch_motion
+				"motion_finding_response_hint[{}]: source_id={} rest_response_scale={:?} swing_time_scale={:?} stretch_range_scale={:?}",
+				finding.kind, hint.source_id, hint.rest_response_scale, hint.swing_time_scale, hint.stretch_range_scale
 			);
 		}
 	}
@@ -10535,7 +10467,7 @@ fn build_diagnose_report(
 		for constraint in &sc.node_constraints {
 			let kind = diagnose_node_constraint_kind(&constraint.kind);
 			bump_count(&mut node_constraint_kind_counts, kind.to_string());
-			if matches!(constraint.kind, UnaNodeConstraintKind::Parent { .. }) {
+			if constraint.kind.is_parent() {
 				let source_count = if constraint.sources.is_empty() {
 					1
 				} else {
@@ -11033,6 +10965,7 @@ fn build_diagnose_report(
 		humanoid,
 		expressions,
 		actions,
+		props: un_avatar_io_gltf::unavatar_props(&doc),
 		menu_action_candidates,
 		menu_wardrobe_candidates,
 		dynamics,
@@ -11690,6 +11623,18 @@ fn run_diagnose(
 		);
 	}
 	println!("runtime.resolver_cache_key: {:?}", report.runtime.resolver_cache_key);
+	for prop in &report.props.items {
+		println!("prop[{}]: on={} label={:?} folder={:?}", prop.id, prop.on, prop.label, prop.folder);
+	}
+	for dial in &report.props.dials {
+		println!("props.dial: {} = {:.2}", dial.label, dial.value);
+	}
+	if !report.props.outdated_dials.is_empty() {
+		println!("props.dials_need_new_export: {}", report.props.outdated_dials.join(", "));
+	}
+	if !report.props.unsupported.is_empty() {
+		println!("props.unsupported: {}", report.props.unsupported.join(", "));
+	}
 	if let Some(actions) = &report.actions {
 		println!(
 			"actions: actions={} triggers={} effects={} target_write_collisions={} restore_readiness={} restore_baseline_candidates={} restore_baseline_capture_plan={} restore_apply_plan={} trigger_kinds={:?} effect_kinds={:?}",
@@ -11983,17 +11928,14 @@ fn run_diagnose(
 		report.dynamics.source_interaction_parameter_count
 	);
 	let response_range = |average: f32, min: f32, max: f32| format!("{average}[{min}..{max}]");
-	let damping_label = |value: Option<f32>| value.map(|value| value.to_string()).unwrap_or_else(|| "-".to_string());
 	for category in &report.dynamics.response_categories {
 		println!(
-			"  dynamics_response_category[{}]: groups={} joints={} matched={} exact={} xpbd={} compliance={} rest={} shape={} bounce={} stretch={} squish={} stretchMotion={} drag={} damp={} follow={} orient={}",
+			"  dynamics_response_category[{}]: groups={} joints={} matched={} exact={} rest={} shape={} bounce={} stretch={} squish={} stretchMotion={} drag={} follow={} orient={}",
 			category.category,
 			category.group_count,
 			category.joint_count,
 			category.matched_override_group_count,
 			category.group_override_group_count,
-			category.xpbd_group_count,
-			category.average_xpbd_compliance,
 			response_range(
 				category.average_rest_response,
 				category.min_rest_response,
@@ -12025,7 +11967,6 @@ fn run_diagnose(
 				category.max_stretch_motion_response
 			),
 			category.average_drag_force,
-			damping_label(category.average_damping_half_life_ms),
 			response_range(
 				category.average_parent_motion_follow,
 				category.min_parent_motion_follow,
@@ -12047,15 +11988,13 @@ fn run_diagnose(
 		};
 		let group_override = if group.group_override_applied { " exact_override=true" } else { "" };
 		println!(
-			"  dynamics_response_group[{}]: category={} visual={} visibleJoints={} visibleMeshSubtrees={} joints={} solver={:?} compliance={} rest={} shape={} bounce={} stretch={} squish={} stretchMotion={} drag={} damp={} follow={} orient={}{}{}{}",
+			"  dynamics_response_group[{}]: category={} visual={} visibleJoints={} visibleMeshSubtrees={} joints={} rest={} shape={} bounce={} stretch={} squish={} stretchMotion={} drag={} follow={} orient={}{}{}{}",
 			group.source_id,
 			group.category,
 			group.visual_target,
 			group.skinned_joint_count,
 			group.mesh_subtree_node_count,
 			group.joint_count,
-			group.solver,
-			group.xpbd_compliance,
 			response_range(group.average_rest_response, group.min_rest_response, group.max_rest_response),
 			response_range(
 				group.average_shape_preservation,
@@ -12079,7 +12018,6 @@ fn run_diagnose(
 				group.max_stretch_motion_response
 			),
 			group.average_drag_force,
-			damping_label(group.average_damping_half_life_ms),
 			response_range(
 				group.average_parent_motion_follow,
 				group.min_parent_motion_follow,
@@ -13313,8 +13251,6 @@ mod tests {
 								"pullCurve": [],
 								"spring": 0.35,
 								"springCurve": [],
-								"momentum": 0.45,
-								"momentumCurve": [],
 								"stiffness": 0.55,
 								"stiffnessCurve": [],
 								"gravityFalloff": 0.65,
@@ -13330,8 +13266,6 @@ mod tests {
 								"pullCurve": [],
 								"spring": 0.2,
 								"springCurve": [],
-								"momentum": 0.3,
-								"momentumCurve": [],
 								"stiffness": 0.4,
 								"stiffnessCurve": [],
 								"gravityFalloff": 0.5,
@@ -13439,8 +13373,6 @@ mod tests {
 								"pullCurve": {"keys": [{"time": 0.0, "value": 1.0}, {"time": 1.0, "value": 0.5}]},
 								"spring": 0.15,
 								"springCurve": {"keys": []},
-								"momentum": 0.35,
-								"momentumCurve": {"keys": [{"time": 0.0, "value": 1.0}, {"time": 1.0, "value": 0.5}]},
 								"stiffness": 0.45,
 								"stiffnessCurve": {"keys": [{"time": 0.0, "value": 1.0}, {"time": 1.0, "value": 0.25}]},
 								"gravityFalloff": 0.6,
@@ -13464,8 +13396,6 @@ mod tests {
 								"pullCurve": {"keys": []},
 								"spring": 0.15,
 								"springCurve": {"keys": []},
-								"momentum": 0.35,
-								"momentumCurve": {"keys": []},
 								"stiffness": 0.45,
 								"stiffnessCurve": {"keys": []},
 								"gravityFalloff": 0.6,
@@ -13502,7 +13432,7 @@ mod tests {
 		assert_eq!(report.parent_node_constraint_multi_source_count, 0);
 		assert!(report.missing_runtime_evidence.is_empty());
 		assert_eq!(report.runtime_ranges["pull"].min, 0.25);
-		assert!((report.runtime_ranges["spring"].max - 0.35).abs() < 1e-6);
+		assert!((report.runtime_ranges["spring"].max - 0.15).abs() < 1e-6);
 		assert_eq!(report.sample_counts["pullSamples"], 2);
 		assert_eq!(report.sample_counts["stiffnessSamples"], 2);
 	}
@@ -14315,8 +14245,6 @@ mod tests {
 							"pullCurve": {"keys": []},
 							"spring": 0.6,
 							"springCurve": {"keys": []},
-							"momentum": 0.6,
-							"momentumCurve": {"keys": []},
 							"stiffness": 0.1,
 							"stiffnessCurve": {"keys": []},
 							"gravityFalloff": 0.0,
@@ -14340,8 +14268,6 @@ mod tests {
 							"pullCurve": {"keys": []},
 							"spring": 0.6,
 							"springCurve": {"keys": []},
-							"momentum": 0.6,
-							"momentumCurve": {"keys": []},
 							"stiffness": 0.1,
 							"stiffnessCurve": {"keys": []},
 							"gravityFalloff": 0.0,
@@ -14553,7 +14479,6 @@ mod tests {
 		let hint = stretch.response_override_hint.as_ref().unwrap();
 		assert_eq!(hint.source_id, "physbone:hand");
 		assert_eq!(hint.stretch_range_scale, Some(0.25));
-		assert_eq!(hint.stretch_motion, Some(0.1));
 	}
 
 	#[test]
@@ -14748,11 +14673,8 @@ mod tests {
 		let (_, stretch_high) = dynamics_motion_trace_tuning_config("stretch-high").unwrap();
 
 		assert_eq!(stretch_off.overrides[0].params.stretch_range_scale, Some(0.0));
-		assert_eq!(stretch_off.overrides[0].params.stretch_motion, Some(0.0));
 		assert_eq!(stretch_low.overrides[0].params.stretch_range_scale, Some(0.25));
-		assert_eq!(stretch_low.overrides[0].params.stretch_motion, Some(0.1));
 		assert_eq!(stretch_high.overrides[0].params.stretch_range_scale, Some(1.5));
-		assert_eq!(stretch_high.overrides[0].params.stretch_motion, Some(0.85));
 	}
 
 	#[test]
@@ -14776,6 +14698,7 @@ mod tests {
 					stiffness: 0.2,
 					pull: 0.2,
 					spring: 0.5,
+					immobile: 0.3,
 					drag_force: 0.4,
 					limit: Some(un_avatar_core::UnaDynamicsLimit {
 						max_stretch: 0.4,
@@ -14800,12 +14723,9 @@ mod tests {
 		assert_eq!(soft.categories.len(), 1);
 		assert_eq!(soft.categories[0].category, "ears");
 		assert!(soft.average_rest_response < firm.average_rest_response);
-		assert!(soft.average_shape_preservation < firm.average_shape_preservation);
 		assert!(soft.average_bounce_response > firm.average_bounce_response);
 		assert!(soft.average_max_stretch_response < firm.average_max_stretch_response);
-		assert!(soft.average_stretch_motion_response < firm.average_stretch_motion_response);
 		assert!(soft.average_parent_motion_follow < firm.average_parent_motion_follow);
-		assert!(soft.average_damping_half_life_ms > firm.average_damping_half_life_ms);
 	}
 
 	#[test]
@@ -16053,6 +15973,7 @@ mod tests {
 							stretch_motion: None,
 							max_stretch_samples: Vec::new(),
 							max_squish_samples: Vec::new(),
+							limit_rotation_samples: Vec::new(),
 							stretch_motion_samples: Vec::new(),
 						}),
 						interaction: Some(un_avatar_core::UnaDynamicsInteraction {
@@ -16286,6 +16207,7 @@ mod tests {
 						stretch_motion: Some(0.5),
 						max_stretch_samples: Vec::new(),
 						max_squish_samples: Vec::new(),
+						limit_rotation_samples: Vec::new(),
 						stretch_motion_samples: Vec::new(),
 					}),
 					..Default::default()

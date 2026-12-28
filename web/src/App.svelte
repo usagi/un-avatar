@@ -102,7 +102,7 @@
           <a class="button primary" href={releaseUrl}>
             Download {latestRelease}
           </a>
-          <a class="button" href="https://github.com/usagi/un-avatar/blob/main/docs/v2-getting-started.md">
+          <a class="button" href="https://github.com/usagi/un-avatar/blob/main/docs/vrc-avatar.ja.md">
             Getting Started
           </a>
         </div>

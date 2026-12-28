@@ -15,6 +15,18 @@ U.N. Avatar の開発とリリース前確認で使う最小限の運用メモ�
 
 ## ローカル検証
 
+### Vulkan 描画の長時間計測
+
+通常の開発テストでは検証レイヤーを有効にする。配布版に近い負荷を測る場合は、まず release 相当の隔離ビルドを使う。
+最適化した dev でも debug assertions が有効なら、wgpu は Vulkan の検証レイヤーを要求する。
+Windows では同一モデルでも検証レイヤーの有無で CPU 負荷とプロセスの専用メモリの増え方が変わる。
+
+- 比較には同じ実行ファイル、モデル、フレーム上限、入力を使う。診断用の対照では対応する Vulkan Loader で子プロセスだけに `VK_LOADER_LAYERS_DISABLE=VK_LAYER_KHRONOS_validation` を渡す。常用設定やユーザー環境変数には保存しない。
+- Windows では Renderer の読み込みモジュールに `VkLayer_khronos_validation.dll` があるか両条件で確認する。Rust の生存割当量、専用メモリ、GPU 全体の使用量を区別する。
+- 3,600 フレームごとの状態更新を複数回含め、平均 fps と最長フレーム間隔、画像採取の有無、衣装・揺れもの設定の変更後に状態表示が追従するかを記録する。
+
+### 通常の検査
+
 push 前または大きな変更後は、リポジトリルートで次を実行する。
 
 ```sh
@@ -105,9 +117,24 @@ cargo xtask unity-exporter-vcc --version <version>
 
 `unity-exporter-vcc` は `target/unity/vcc/network.usagi.un-avatar.unity-exporter-<version>.zip` と `docs/vcc/index.json` を生成する。生成後に VCC zip 内の `package.json`、主要 Editor scripts、native `unavatar_fpng.dll`、license file の必須 entry と `zipSHA256` を検査する。既定の download URL は `https://github.com/usagi/un-avatar/releases/download/<version>/...` で、UN Avatar の git tag / release title と同じく `v` prefix は付けない。生成した zip を同じ GitHub Release asset に添付し、更新された `docs/vcc/index.json` を commit / push すれば、VCC の Package Manager で更新候補として表示される。
 
+### 配布物を作る
+
+配布する ZIP は `make-unpm-package` で作ります。取得や公開は行いません。
+
+```sh
+cargo xtask make-unpm-package --manager-zip <un-packagemanager-2.10.0-windows-x86_64.zip> --version <version>
+```
+
+- 必要な物：公式の UNPM 2.10.0 の Windows 版 ZIP、`extrude-licenses` 2.1.0 以上、`cargo xtask spout2` で用意した Spout2
+- 中身は `unpm-catalog.toml` の一覧と一致しなければ失敗します。画像を変えた時は `sha256` も直します。
+- 作った人のフォルダー名が実行ファイルや文書に残っていれば失敗します。
+- 同じ版のタグがあれば失敗します。手元の試作には `--rehearsal` を付けます。出力先は `target/review/unpm-dist` です。
+
+`release-package` と `release-audit` は、2.4 までの窓（`un-avatar-supervisor.exe`）の ZIP を扱う以前のコマンドです。`release-package` は `--previous-window` を付けた時だけ動きます。
+
 ### Windows 配布方針
 
-v2 の Windows 配布正本は portable zip とする。Installer（MSI / NSIS / WiX / cargo-wix 等）は v2 では未対応・対応未定であり、release pipeline の必須成果物にしない。
+Windows の配布正本は `make-unpm-package` の ZIP とする。Installer（MSI / NSIS / WiX / cargo-wix 等）は v2 では未対応・対応未定であり、release pipeline の必須成果物にしない。
 
 Authenticode 署名も v2 では未対応・対応未定とする。自己署名証明書は Windows 一般ユーザー向けの信頼問題を解決せず、証明書導入を求める運用は逆に負担になるため採用しない。UN Avatar は OSS / MIT として、配布物の透明性は source、build 手順、release notes、hash / checksum の公開で担保する。
 
@@ -122,7 +149,7 @@ v2 は `.unavatar` / VRC 由来機能を含むため、VRM だけでなく軽量
 - `cargo xtask unity-exporter-vcc --version <version>` が VCC zip、repo listing、zipSHA256、必須 Unity Exporter entry 検査を通すこと
 - current Unity Exporter で再出力した `target/tmp/usagi.unavatar`、`target/tmp/blanca.unavatar`、`target/tmp/mizuki.unavatar` が `cargo xtask unphysics-exporter-audit` を通し、UNPhysics / UNDynamics sourceParams の必須 term 欠落が無いこと
 - 同じ3件が `cargo xtask unphysics-importer-audit --require-node-constraints --require-parent-node-constraints` を通し、sourceParams が Importer/lowering 後の runtime dynamics group / response group まで消失せず到達し、node constraint / parent constraint counts も同じ import report から取得できること
-- 同じ3件が `cargo xtask unphysics-response-audit --require-visual-response-evidence` を通し、UNPhysics response の `rest_response` / `shape_preservation` / `bounce_response` / `damping_half_life_ms` / `motion_coupling` が soft / firm profile override で分離し、active response group が weighted visible skin joint または visible mesh subtree へ届くこと。summary は mode ごとに `top` / `top_visual` / `top_nonvisual` と `top_group` / `top_visual_group` / `top_nonvisual_group` を出し、可視 target へ届くカテゴリ・source group と非可視制御・interaction 系に偏るカテゴリ・source group を分けて読めること
+- 同じ3件が `cargo xtask unphysics-response-audit --require-visual-response-evidence` を通し、UNPhysics response の `rest_response` / `bounce_response` / `motion_coupling` の倍率が soft / firm で効き、active response group が weighted visible skin joint または visible mesh subtree へ届くこと。summary は mode ごとに `top` / `top_visual` / `top_nonvisual` と `top_group` / `top_visual_group` / `top_nonvisual_group` を出し、可視 target へ届くカテゴリ・source group と非可視制御・interaction 系に偏るカテゴリ・source group を分けて読めること
 - `cargo xtask unphysics-motion-audit` が solver motion trace で soft / firm tuning、cloth、ears preset、bounce、source-authored shape intent と soft response の分離による step 出力差を確認すること
 - 同じ3件が `cargo xtask unphysics-motion-trace-audit --require-known-finding-visibility --require-no-visible-findings` を通し、実 `.unavatar` 上でカテゴリ別および source_id group 別の motion lag、回復後 lag、自然静止 baseline との差分、残留 motion、`findingKinds` / `findingTop` / `visualFindingTop` / `visualFindings` / `nonvisualFindings` / `unknownVisibilityFindings` 分類、`top` / `top_visual` / `top_nonvisual` / `top_group` / `top_visual_group` / `top_nonvisual_group` 要約を取得できること。xtask は CLI を `--require-motion-evidence` 付きで呼ぶため、`missing_motion_evidence` が空でない場合は release gate 失敗である。可視 target を持たない制御・interaction 系は `nonvisual_control_motion` として分け、override seed にしないこと。可視 target ありの motion finding は `visualFindings > 0`、finding の可視性分類漏れは `unknownVisibilityFindings > 0` として失敗扱いにすること
 - Supervisor diagnostics から dynamics tuning を作る場合、まず `match_overrides` の semantic match rule または exact `source_id` match rule として扱い、`group_overrides` は source id 単位の final pin が本当に必要な場合だけ使うこと。diagnostics seed は特定衣装名の runtime 分岐や自動 pin にしないこと

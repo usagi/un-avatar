@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
@@ -13,6 +14,57 @@ namespace UNAvatar.UnityExporter
 {
     public sealed partial class UNAvatarExporterWindow
     {
+        // Preserve the descriptor's actual shapes, including non-standard names.
+        // What changes how an avatar looks or sounds, and that the renderer has no way to show. Only counted,
+        // so that the app can say so. crates/un-avatar-io-unity/src/payload.rs has the same list.
+        private static readonly HashSet<string> NotCarried =
+            new HashSet<string> { "AudioSource", "Camera", "Cloth", "Light", "LineRenderer", "TrailRenderer" };
+
+        private static Dictionary<string, object> LeftOut(GameObject root)
+        {
+            return root.GetComponentsInChildren<Component>(true)
+                .Where(c => c != null && NotCarried.Contains(c.GetType().Name))
+                .GroupBy(c => c.GetType().Name)
+                .ToDictionary(g => g.Key, g => (object)g.Count());
+        }
+
+        private static Dictionary<string, object> FaceInputs(GameObject root)
+        {
+            var result = new Dictionary<string, object>();
+            var descriptor = FirstVrcAvatarDescriptor(root.GetComponents<Component>());
+            if (descriptor == null) return result;
+            object Field(object obj, string key) => obj == null ? null : ReadMember(obj.GetType(), obj, key);
+            void Bind(string key, SkinnedMeshRenderer renderer, int index)
+            {
+                if (renderer == null || !renderer.transform.IsChildOf(root.transform)) return;
+                var mesh = renderer.sharedMesh;
+                if (mesh == null || index < 0 || index >= mesh.blendShapeCount) return;
+                result[key] = new Dictionary<string, object>
+                {
+                    ["path"] = AnimationUtility.CalculateTransformPath(renderer.transform, root.transform),
+                    ["shape"] = mesh.GetBlendShapeName(index)
+                };
+            }
+            if (Field(descriptor, "lipSync")?.ToString() == "JawFlapBlendShape"
+                && Field(descriptor, "VisemeSkinnedMesh") is SkinnedMeshRenderer mouth && mouth.sharedMesh != null
+                && Field(descriptor, "MouthOpenBlendShapeName") is string name && !string.IsNullOrEmpty(name))
+                Bind("mouthOpen", mouth, mouth.sharedMesh.GetBlendShapeIndex(name));
+            if (Field(descriptor, "lipSync")?.ToString() == "VisemeBlendShape"
+                && Field(descriptor, "VisemeSkinnedMesh") is SkinnedMeshRenderer face && face.sharedMesh != null
+                && Field(descriptor, "VisemeBlendShapes") is string[] names)
+            {
+                // Index zero is silence. Preserve the SDK order for explicit Viseme inputs.
+                for (int i = 1; i < names.Length; i++)
+                    if (!string.IsNullOrEmpty(names[i]))
+                        Bind("viseme" + i.ToString(CultureInfo.InvariantCulture), face, face.sharedMesh.GetBlendShapeIndex(names[i]));
+            }
+            var eyes = Field(descriptor, "customEyeLookSettings");
+            if (Field(descriptor, "enableEyeLook") is true && Field(eyes, "eyelidType")?.ToString() == "Blendshapes"
+                && Field(eyes, "eyelidsBlendshapes") is int[] lids && lids.Length > 0)
+                Bind("blink", Field(eyes, "eyelidsSkinnedMesh") as SkinnedMeshRenderer, lids[0]);
+            return result;
+        }
+
         private Dictionary<string, object> BuildExtensionPayload(
             List<VariantRecord> variants,
             Dictionary<string, string> humanoid,
@@ -40,6 +92,7 @@ namespace UNAvatar.UnityExporter
                     ["createdUtc"] = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture)
                 },
                 ["humanoid"] = humanoid,
+                ["faceInputs"] = FaceInputs(registryRoot),
                 ["nodes"] = BuildNodeRegistryPayload(registryRoot),
                 ["nodeConstraints"] = nodeConstraintsPayload ?? new List<object>(),
                 ["dynamics"] = dynamicsPayload ?? new List<object>(),
@@ -48,6 +101,9 @@ namespace UNAvatar.UnityExporter
                 ["sceneLighting"] = BuildSceneLightingPayload(),
                 ["variants"] = VariantsToJson(variants),
                 ["wardrobe"] = BuildWardrobePayload(variants, exportBaseSnapshot, exportWardrobeSets, registryRoot, rendererAssets, dynamicsPayload),
+                ["particles"] = BuildParticlesPayload(registryRoot.transform, exportedMaterials),
+                ["particleProfiles"] = ParticleProfiles(registryRoot.transform),
+                ["leftOut"] = LeftOut(registryRoot),
                 ["animator"] = BuildAnimatorPayload(registryRoot),
                 ["modularAvatar"] = BuildModularAvatarPayload(registryRoot, textureAssets),
                 ["provenance"] = new Dictionary<string, object>
@@ -433,8 +489,10 @@ namespace UNAvatar.UnityExporter
         private Dictionary<string, object> BuildMaterialAlphaDiagnosticItem(Renderer renderer, int slot, Material material)
         {
             var shaderName = material != null && material.shader != null ? material.shader.name : "";
-            var baseColor = ReadMaterialColor(material, "_BaseColor", ReadMaterialColor(material, "_Color", Color.white));
-            var mainTextureProperty = material != null && material.HasProperty("_BaseMap") ? "_BaseMap" : "_MainTex";
+            var lilToon = shaderName.IndexOf("lilToon", StringComparison.OrdinalIgnoreCase) >= 0;
+            var baseColor = ReadMaterialColor(material, "_Color", Color.white);
+            if (!lilToon) baseColor = ReadMaterialColor(material, "_BaseColor", baseColor);
+            var mainTextureProperty = !lilToon && material != null && material.HasProperty("_BaseMap") ? "_BaseMap" : "_MainTex";
             var mainTexture = material != null && material.HasProperty(mainTextureProperty) ? material.GetTexture(mainTextureProperty) : null;
             return new Dictionary<string, object>
             {

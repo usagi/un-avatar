@@ -23,7 +23,7 @@ UNPhysics / UNDynamics 向けの current exporter 出力は、`.unavatar` 生成
 cargo run -p un-avatar-cli -- dynamics-scan target/tmp/avatar.unavatar --require-current-exporter --json
 ```
 
-このコマンドは importer や renderer を通さず GLB JSON chunk の `sourceParams` だけを検査する。`pull`、`spring`、`momentum`、`stiffness`、`gravityFalloff`、`immobile`、`immobileType`、`integrationType`、`limitRotation` と各 curve が dynamics source ごとに揃わない場合は失敗する。描画や solver 挙動の確認は別途 `diagnose`、Renderer runtime status、Supervisor diagnostics で行う。
+このコマンドは importer や renderer を通さず GLB JSON chunk の `sourceParams` だけを検査する。`pull`、`spring`、`stiffness`、`gravityFalloff`、`immobile`、`immobileType`、`integrationType`、`limitRotation` と各 curve が dynamics source ごとに揃わない場合は失敗する。描画や solver 挙動の確認は別途 `diagnose`、Renderer runtime status、Supervisor diagnostics で行う。
 
 ## 2. Repo 配置
 

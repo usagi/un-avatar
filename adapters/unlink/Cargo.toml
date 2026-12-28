@@ -1,0 +1,13 @@
+[package]
+name = "una-link"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+[dependencies]
+un-motion-frame-link = { version = "=0.1.0" }
+
+toml_edit="0.25"
+
+[lints]
+workspace = true

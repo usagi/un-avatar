@@ -111,6 +111,20 @@ namespace UNAvatar.UnityExporter
                 return shaderName.IndexOf("lilToon", StringComparison.OrdinalIgnoreCase) >= 0;
             }
 
+            /// lilToon draws with _Color. Its _BaseColor is a copy kept for other shaders, and it
+            /// stays behind when a material was changed without the lilToon inspector.
+            private Color BaseColorOf(Material material)
+            {
+                var color = ReadColor(material, "_Color", Color.white);
+                return IsLilToonMaterial(material) ? color : ReadColor(material, "_BaseColor", color);
+            }
+
+            /// Same rule as the color: lilToon draws with _MainTex and only carries _BaseMap along.
+            private string MainTextureProperty(Material material)
+            {
+                return !IsLilToonMaterial(material) && ReadTexture(material, "_BaseMap") != null ? "_BaseMap" : "_MainTex";
+            }
+
             private bool IsDoubleSidedMaterial(Material material)
             {
                 var cull = ReadFloat(material, "_Cull", ReadFloat(material, "_CullMode", -1.0f));

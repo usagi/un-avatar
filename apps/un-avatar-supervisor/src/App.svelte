@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { createDailyTheme } from "./vendor/unuit/theme-daily";
+	import SetupGuide from "./lib/SetupGuide.svelte";
 	import DeletedProfiles from "./lib/DeletedProfiles.svelte";
 	import ReviewProfileStop from "./lib/ReviewProfileStop.svelte";
 	import ProfileOrderRecovery, {type OrderRecoveryEntry} from "./lib/ProfileOrderRecovery.svelte";
@@ -40,7 +42,7 @@
 		window.addEventListener("un-series-profile-example", open);
 		return () => window.removeEventListener("un-series-profile-example", open);
 	});
-	import type { AvatarFeature } from "./lib/avatarFeatureCatalog";
+	import { avatarFeatures, type AvatarFeature } from "./lib/avatarFeatureCatalog";
 	import { _, locale } from "svelte-i18n";
 	import { setUiLocale } from "@usagi.network/un-i18n-svelte";
 	import ProfileAvatarSection from "./lib/ProfileAvatarSection.svelte";
@@ -104,7 +106,7 @@
 		formatUptime,
 		textureModeLabel,
 	} from "./lib/formatting";
-	import { detectOsTheme, hasTauriRuntime } from "./lib/environment";
+	import { hasTauriRuntime } from "./lib/environment";
 	import { browserDownloadText } from "./lib/browserDownload";
 	import { fieldSetHas, fieldSetIncludes, fieldSetIncludesAny, fieldSetStartsWith } from "./lib/fieldSets";
 	import { normalizedPathKey, sameNormalizedPath } from "./lib/paths";
@@ -353,7 +355,6 @@
 		offsetX: 0,
 		offsetY: 0,
 	});
-	let osTheme = $state<"light" | "dark">(detectOsTheme());
 	let appSettings = $state<AppSettings>(loadAppSettings(appSettingsStorageKey, legacyThemeModeStorageKey));
 	let colorDisplayMode = $state<ColorDisplayMode>(loadColorDisplayMode(COLOR_DISPLAY_MODE_KEY));
 	let backendAppSettingsReady = $state(!hasTauriRuntime());
@@ -467,7 +468,6 @@
 	const runningCount = $derived(rendererStatusCounts.running);
 	let runtimeCommandFailures = $state<{ rendererId: number; name: string; command: string; error: string }[]>([]);
 	const issueCount = $derived(rendererStatusCounts.issues + notificationErrorCount + runtimeCommandFailures.length);
-	const resolvedTheme = $derived(appSettings.theme_mode === "system" ? osTheme : appSettings.theme_mode);
 	const rendererCacheTotalLabel = $derived(
 		rendererCacheStatus
 			? `${formatCacheBytes(rendererCacheStatus.total_bytes)} / ${$_("app.cache_files", {
@@ -552,6 +552,8 @@
 			unmotion_zenoh_key: null,
 			unmotion_zenoh_connect: null,
 			unmotion_zenoh_subscriptions: [{ id: "un-motion/frame", lan_enabled: false, host: null, port: 47447 }],
+			arm_pose_mode: "off", arm_pose_height: 0, arm_pose_depth: 0, arm_pose_elbow: 0, arm_pose_roll: 0, arm_pose_pitch: 0, arm_pose_width: 0,
+			lip_sync_enabled: false, lip_sync_device: null, lip_sync_gain: 1,
 			audio_link_source: "none",
 			audio_link_input_device_id: null,
 			audio_link_input_device_name_hint: null,
@@ -695,6 +697,8 @@
 			unmotion_zenoh_key: null,
 			unmotion_zenoh_connect: null,
 			unmotion_zenoh_subscriptions: [{ id: "un-motion/frame", lan_enabled: false, host: null, port: 47447 }],
+			arm_pose_mode: "off", arm_pose_height: 0, arm_pose_depth: 0, arm_pose_elbow: 0, arm_pose_roll: 0, arm_pose_pitch: 0, arm_pose_width: 0,
+			lip_sync_enabled: false, lip_sync_device: null, lip_sync_gain: 1,
 			audio_link_source: "none",
 			audio_link_input_device_id: null,
 			audio_link_input_device_name_hint: null,
@@ -818,13 +822,15 @@
 		},
 	];
 
-	async function openFeature(feature: AvatarFeature): Promise<void> {
+	async function openFeature(feature: AvatarFeature, receiver = false): Promise<void> {
 		setActiveTab(feature.destination, "feature-map");
 		await tick();
 		if (feature.section) {
 			scrollProfileSection(feature.section);
 			const section = document.querySelector<HTMLElement>(`[data-profile-section="${feature.section}"]`);
-			section?.focus({ preventScroll: true });
+			const input = receiver ? section?.querySelector<HTMLInputElement>("#setup-unmf-receiver") : null;
+			if (input) input.scrollIntoView({ block: "center" });
+			(input ?? section)?.focus({ preventScroll: true });
 		}
 	}
 	function scrollProfileSection(id: ProfileSectionId): void {
@@ -2619,6 +2625,19 @@
 		setting: AvatarSetting,
 		renderersToApply: RendererInstance[]
 	): Promise<void> {
+		if (fields.some((field) => field.startsWith("arm_pose."))) {
+			// Saving can rename the profile while the renderer still has its startup path.
+			await applyRendererCommand(renderersToApply, "reload_renderer_arm_pose", () => ({
+				pose: {
+					mode: setting.arm_pose_mode, height: setting.arm_pose_height, depth: setting.arm_pose_depth,
+					width: setting.arm_pose_width, elbow: setting.arm_pose_elbow, pitch: setting.arm_pose_pitch, roll: setting.arm_pose_roll,
+				},
+			}));
+		}
+		if (fields.some((field) => field.startsWith("lip_sync."))) {
+			const applied = await applyRendererCommand(renderersToApply, "reload_renderer_lip_sync", () => ({}));
+			if (applied > 0) await refreshRendererRuntimeViewAfterApply();
+		}
 		if (fieldSetIncludes(fields, "motion.apply_vmc_root_translation")) {
 			const applied = await applyRendererCommand(renderersToApply, "set_renderer_apply_vmc_root_translation", () => ({
 				enabled: setting.apply_vmc_root_translation,
@@ -3771,18 +3790,19 @@
 		};
 	});
 
-	$effect(() => {
-		document.documentElement.dataset.theme = resolvedTheme;
-		document.documentElement.dataset.themeMode = appSettings.theme_mode;
+	let osTheme = $state("dark");
+	const daily = createDailyTheme((theme) => {
+		document.documentElement.dataset.theme = osTheme = theme === "midnight-sun" ? "light" : "dark";
+		const app = document.getElementById("app")!;
+		app.dataset.unTheme = theme;
+		app.dataset.unBridge = "series";
 	});
-
 	$effect(() => {
-		const query = window.matchMedia("(prefers-color-scheme: dark)");
-		const updateOsTheme = () => (osTheme = query.matches ? "dark" : "light");
-		updateOsTheme();
-		query.addEventListener("change", updateOsTheme);
-		return () => query.removeEventListener("change", updateOsTheme);
+		const mode = appSettings.theme_mode;
+		document.documentElement.dataset.themeMode = mode;
+		daily.set(mode === "light" ? "midnight-sun" : mode === "dark" ? "annular-eclipse" : "system");
 	});
+	$effect(() => daily.dispose);
 
 	$effect(() => () => {
 		cancelDeleteHold();
@@ -3861,10 +3881,11 @@
 			{/if}
 		</div>
 		<div class="header-actions">
+			<SetupGuide target={selectedSetting ? `${selectedSetting.name} · ${selectedSetting.id}` : ""} language={$locale ?? "ja-JP"} onOpen={openFeature} />
 			<ThemeModeSwitch
 				className="theme-switch"
 				mode={appSettings.theme_mode}
-				title={appSettings.theme_mode === "system"
+				title={appSettings.theme_mode !== "light" && appSettings.theme_mode !== "dark"
 					? $_("theme.defaulting_to_os", { values: { os: osTheme } })
 					: $_("theme.override_saved")}
 				onChange={setThemeMode}
@@ -4052,6 +4073,13 @@
 					/>
 
 					<RendererDetailsPanel
+						onReviewMotion={selectedRenderer && settingForRenderer(selectedRenderer) && !busy ? () => {
+							const target = selectedRenderer && settingForRenderer(selectedRenderer);
+							const motion = avatarFeatures.find(item => item.id === "motion");
+							if (!target || !motion) return;
+							selectProfileForEditing(target.id);
+							void openFeature(motion, true);
+						} : undefined}
 						renderer={selectedRenderer}
 						runtimeStatus={selectedRuntimeStatus}
 						{rendererPaneTab}
@@ -4313,6 +4341,13 @@
 						<section class="panel operations-proposal-runtime" aria-label={$_("supervisor_operations.runtime_aria")}>
 							<h2>{$_("supervisor_operations.runtime_heading", {values:{name:selectedSetting.name,count:renderersForSetting(selectedSetting).length}})}</h2>
 							{#if isolatedDesignPreview}<p>隔離試作 · 操作は模擬個体のみ</p>{/if}
+							{#if !selectedSetting.avatar_path?.trim()}
+								<p>{$_("profiles.editor.no_avatar")}</p>
+								<button disabled={busy} onclick={() => {
+									scrollProfileSection("avatar");
+									document.querySelector<HTMLInputElement>('[data-profile-section="avatar"] input')?.focus({preventScroll:true});
+								}}>{$_("profiles.editor.choose_avatar")}</button>
+							{/if}
 							<button class="primary" disabled={busy} onclick={() => launchSetting(selectedSetting.id, false)}>{$_("supervisor_operations.launch")}</button>
 							{#each renderersForSetting(selectedSetting) as renderer (renderer.id)}
 								<article>
@@ -4393,6 +4428,8 @@
 
 								{#key selectedSetting.id}
 								<ProfileMotionSection
+									listInputs={() => invoke<string[]>("list_lip_sync_inputs")}
+									status={runtimeStatuses[rendererForSetting(selectedSetting)?.id ?? -1]?.lip_sync_status ?? null}
 									setting={selectedSetting}
 									{busy}
 									onUpdateSettingValue={profileUpdaterFor(selectedSetting)}

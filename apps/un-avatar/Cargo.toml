@@ -1,0 +1,46 @@
+[package]
+rust-version = "1.100"
+name = "un-avatar"
+description = "U.N. Avatar — Native UNUIT Desktop Console"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "un-avatar"
+path = "src/main.rs"
+
+[dependencies]
+cpal = "0.15"
+midir = "0.10"
+muda = "0.17"
+png = "0.18.1"
+rfd = "0.17"
+serde = { workspace = true }
+serde_json = { workspace = true }
+jiff = { workspace = true }
+softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen"] }
+sys-locale = "0.3"
+toml = { workspace = true }
+toml_edit = "0.25"
+tray-icon = "0.21"
+un-avatar-core = { path = "../../crates/un-avatar-core" }
+un-avatar-io-unity = { path = "../../crates/un-avatar-io-unity" }
+un-avatar-zenoh = { path = "../../crates/un-avatar-zenoh" }
+un-packagemanager = { workspace = true }
+un-artdesign-theme = "=0.4.0"
+unuit = { workspace = true, features = ["layout", "input", "theme", "motion"] }
+unuit-ui = { workspace = true, features = ["forms", "routing", "controls", "clipboard", "system-fonts", "i18n-toml", "expressive"] }
+winit = { version = "0.30.13", default-features = false, features = ["x11", "rwh_06"] }
+un-link-session = { workspace = true }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[lints]
+workspace = true

@@ -329,6 +329,7 @@ MVP control command:
 現在対応済み:
 
 - `set_wardrobe` runtime control command は正規化済み set id を受け、適用失敗理由を control response に返す。
+- `set_prop`（`{"command":"set_prop","id":"HeadAcce=1","on":true}`）は、いまの衣装の上で小物を付け外しする。選べる物は runtime status の `props.items`、衣装ごとの選び方は `prop_choices` に出る。profile では `[wardrobe.props."<set id>"]` に、メニューの parameter 名と値で保存する。
 - renderer は wardrobe 適用後に document revision を進め、draw transform / visibility / scene morph default / runtime requirements を次 frame で再読込する。Wardrobe hot switch は base reset と複数 operation を含むため、切替単位で dynamics nodes を rest pose へ戻し simulator / collider state を再構築する。
 - renderer は wardrobe / runtime action の material slot 差し替え後、draw material uniform だけでなく material / outline material bind group も再生成し、startup 時に upload 済みの texture / sampler / cube map resource へ texture slot を再束縛する。
 - `UnaRuntimeState.active_wardrobe_set` と `active_asset_groups` は wardrobe 適用成功時の resolved runtime state として更新され、`UnaRuntimeState.last_action_id` と `parameter_values` は runtime action 成功時だけ更新される。`UnaRuntimeState.dynamics_enabled_overrides` は wardrobe / runtime action の dynamics enable state を保持する。runtime status は document state から `active_wardrobe_set` / `active_asset_groups` / `last_action_id` / `runtime_parameter_values` を公開し、dynamics は effective enabled count、source authored enabled count、runtime override count を分けて出す。group bounded list も `authored_enabled` / `effective_enabled` / `runtime_enabled_override` を分けて出す。
@@ -443,3 +444,9 @@ v2 初回リリース候補は、完璧な VRC clone ではなく、実用時に
 - v2 profile schema の solver 設定は `[physics.dynamics.solver]` を正本にする。旧 `[physics.spring_bone]` は読み込み互換だけ残し、Supervisor が solver / category override / match override / group override を保存する場合は `[physics.dynamics.solver]` へ書く。
 - `[[physics.dynamics.solver.match_overrides]]` は v2.1 の一般的な per-model tuning 面として扱う。カテゴリ固定の特殊対応を増やす前に、source id / comment / chain name の正規化 token contains または正規表現でユーザーが任意 group 群を指定できる導線を優先する。診断から意味名を seed できるが、`bone` などの汎用名は自動 seed しない。
 - `texture_compression = "auto" | "advanced"` と SpringBone solver alias `compat_univrm` / `compat_euler` は、旧 profile の読み込み経路として残す。Supervisor が該当 field を保存する場合は v2 正本名へ正規化する。
+
+## 2026年12月17日 併用性能・次回更新前の確認
+
+- [ ] OBS・ゲーム・VACなし、実運用のRenderer 2体で、UNA単独とUNMのCapturer 2個併用を再比較する。約8秒ずつの初回値はRenderer合計 0.436 → 0.731、Supervisor WebView2 1.106 → 1.110 CPU秒/秒。短時間の観測で、因果は未確定。
+- [ ] Supervisorのイベントループ遅延中央値は356 → 770 ms（300 ms超のみ）、状態取得は1,092 → 1,453 ms（150 ms以上のみ）。全件の中央値ではない。App.svelte の refreshRendererRuntimeStatuses は個体ごとに取得し、Rust の get_renderer_runtime_status はロック内で全体を更新する。全体更新1回と一括取得を試し、ロック待ち、IPC、WebView描画時間を分離する。
+- [ ] 同じ画角と設定で全件の中央値・P95・閾値超過率、個体別FPSと surface_acquire_ms、操作応答、状態反映の鮮度を比較する。ゲーム固有の入力不応とは別件として扱う。

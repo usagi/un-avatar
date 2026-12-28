@@ -18,6 +18,7 @@
 			aria-current={feature.section === activeSection || (!feature.section && feature.destination === activeDestination) ? 'location' : undefined}
 			onclick={() => void onOpen(feature)}>
 			<span>{ja ? feature.ja : feature.en}</span>
+			{#if feature.id === 'motion'}<small class="scope">{ja ? 'マイク・リップシンク・腕の基本姿勢' : 'Microphone, lip sync & arm pose'}</small>{/if}
 			{#if section?.scopeKey}<small class="scope">{$_(section.scopeKey)}</small>{/if}
 		</button>
 	{/each}

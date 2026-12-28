@@ -460,22 +460,29 @@ pub(crate) fn push_out_of_world_collider(point: Vec3, collider: WorldBoneCollide
 	}
 }
 
-pub(crate) fn push_tail_out_of_world_collider(anchor: Vec3, tail: Vec3, collider: WorldBoneColliderPrimitive, extra_radius: f32) -> Vec3 {
+/// `extra_radius` は骨の付け根と先の太さ。間は直線で太くなる。
+pub(crate) fn push_tail_out_of_world_collider(
+	anchor: Vec3,
+	tail: Vec3,
+	collider: WorldBoneColliderPrimitive,
+	extra_radius: [f32; 2],
+) -> Vec3 {
+	let extra = extra_radius.map(|radius| radius.max(0.0));
 	match collider {
 		WorldBoneColliderPrimitive::Sphere {
 			bones_as_sphere: false,
 			inside_bounds: false,
 			center,
 			radius,
-		} => push_segment_tail_out_of_sphere(anchor, tail, center, radius + extra_radius.max(0.0)),
+		} => push_segment_tail_out_of_sphere(anchor, tail, center, extra.map(|extra| radius + extra)),
 		WorldBoneColliderPrimitive::Capsule {
 			bones_as_sphere: false,
 			inside_bounds: false,
 			a,
 			b,
 			radius,
-		} => push_segment_tail_out_of_capsule(anchor, tail, a, b, radius + extra_radius.max(0.0)),
-		_ => push_out_of_world_collider(tail, collider, extra_radius.max(0.0)),
+		} => push_segment_tail_out_of_capsule(anchor, tail, a, b, extra.map(|extra| radius + extra)),
+		_ => push_out_of_world_collider(tail, collider, extra[1]),
 	}
 }
 
@@ -498,7 +505,7 @@ pub(crate) fn push_segment_tail_out_of_world_colliders(
 					inside_bounds: false,
 					bones_as_sphere: false,
 				} => {
-					tail = push_segment_tail_out_of_sphere(anchor, tail, center, radius + extra);
+					tail = push_segment_tail_out_of_sphere(anchor, tail, center, [radius + extra; 2]);
 				}
 				WorldBoneColliderPrimitive::Capsule {
 					a,
@@ -507,7 +514,7 @@ pub(crate) fn push_segment_tail_out_of_world_colliders(
 					inside_bounds: false,
 					bones_as_sphere: false,
 				} => {
-					tail = push_segment_tail_out_of_capsule(anchor, tail, a, b, radius + extra);
+					tail = push_segment_tail_out_of_capsule(anchor, tail, a, b, [radius + extra; 2]);
 				}
 				_ => {}
 			}
@@ -703,14 +710,17 @@ fn push_segment_tail_by_closest_delta(tail: Vec3, closest: Vec3, target: Vec3, s
 	if delta.length_squared() <= 1e-12 {
 		return tail;
 	}
-	tail + delta / segment_t
+	tail + delta
 }
 
-fn push_segment_tail_out_of_sphere(anchor: Vec3, tail: Vec3, center: Vec3, radius: f32) -> Vec3 {
+/// 骨の一番近い所がめり込んだ分だけ、先を動かす。付け根に近い所の接触ほど、ゆっくり外へ出る。
+/// 付け根からの距離で割って一度に出し切ると、付け根が触れている骨が真横まで跳ね上がる。
+fn push_segment_tail_out_of_sphere(anchor: Vec3, tail: Vec3, center: Vec3, [base, tip]: [f32; 2]) -> Vec3 {
+	let (closest, segment_t) = closest_on_segment_with_t(center, anchor, tail);
+	let radius = base + (tip - base) * segment_t;
 	if !radius.is_finite() || radius <= OFF_EPSILON {
 		return tail;
 	}
-	let (closest, segment_t) = closest_on_segment_with_t(center, anchor, tail);
 	let delta = closest - center;
 	let dist = delta.length();
 	if dist >= radius || radius - dist <= COLLISION_CONTACT_SLOP || !dist.is_finite() {
@@ -721,11 +731,12 @@ fn push_segment_tail_out_of_sphere(anchor: Vec3, tail: Vec3, center: Vec3, radiu
 	push_segment_tail_by_closest_delta(tail, closest, target, segment_t)
 }
 
-fn push_segment_tail_out_of_capsule(anchor: Vec3, tail: Vec3, a: Vec3, b: Vec3, radius: f32) -> Vec3 {
+fn push_segment_tail_out_of_capsule(anchor: Vec3, tail: Vec3, a: Vec3, b: Vec3, [base, tip]: [f32; 2]) -> Vec3 {
+	let (closest_bone, closest_collider, segment_t, _) = closest_segment_segment(anchor, tail, a, b);
+	let radius = base + (tip - base) * segment_t;
 	if !radius.is_finite() || radius <= OFF_EPSILON {
 		return tail;
 	}
-	let (closest_bone, closest_collider, segment_t, _) = closest_segment_segment(anchor, tail, a, b);
 	let delta = closest_bone - closest_collider;
 	let dist = delta.length();
 	if dist >= radius || radius - dist <= COLLISION_CONTACT_SLOP || !dist.is_finite() {
@@ -1103,6 +1114,34 @@ mod tests {
 	}
 
 	#[test]
+	fn a_bone_that_starts_inside_a_collider_is_not_flung_out() {
+		let anchor = Vec3::new(0.078, 0.02, 0.0);
+		let hanging = anchor + Vec3::new(0.01, -0.06, 0.0);
+		let sunk = anchor + Vec3::new(-0.03, -0.05, 0.0);
+		let sphere = WorldBoneColliderPrimitive::Sphere {
+			center: Vec3::ZERO,
+			radius: 0.08,
+			inside_bounds: false,
+			bones_as_sphere: false,
+		};
+		let capsule = WorldBoneColliderPrimitive::Capsule {
+			a: Vec3::ZERO,
+			b: Vec3::new(0.0, 0.0, 0.3),
+			radius: 0.08,
+			inside_bounds: false,
+			bones_as_sphere: false,
+		};
+		for collider in [sphere, capsule] {
+			// めり込みは、垂れた骨が 6 mm、先まで沈んだ骨が 30 mm。動くのはその分だけ。
+			for (tail, depth) in [(hanging, 0.006), (sunk, 0.03)] {
+				let out = push_tail_out_of_world_collider(anchor, tail, collider, [0.006; 2]);
+				assert!((out.distance(tail) - depth).abs() < 0.002, "{} {out:?}", out.distance(tail));
+				assert!(out.length() > tail.length());
+			}
+		}
+	}
+
+	#[test]
 	fn segment_tail_collision_pushes_when_endpoint_is_outside() {
 		let colliders = vec![WorldBoneColliderPrimitive::Sphere {
 			center: Vec3::ZERO,
@@ -1113,9 +1152,12 @@ mod tests {
 		let anchor = Vec3::new(-1.0, 0.0, 0.0);
 		let tail = Vec3::new(1.0, 0.0, 0.0);
 		assert_eq!(push_out_of_world_colliders(tail, &colliders, 0.0), tail);
-		let pushed = push_segment_tail_out_of_world_colliders(anchor, tail, &colliders, 0.0);
+		// 骨の途中の接触は、毎回めり込んだ分だけ動き、数回で外へ出る。
+		let pushed = (0..12).fold(tail, |tail, _| {
+			push_segment_tail_out_of_world_colliders(anchor, tail, &colliders, 0.0)
+		});
 		let (closest, _) = closest_on_segment_with_t(Vec3::ZERO, anchor, pushed);
-		assert!(closest.length() >= 0.25 - 1e-5, "pushed={pushed:?} closest={closest:?}");
+		assert!(closest.length() >= 0.25 - 1e-3, "pushed={pushed:?} closest={closest:?}");
 	}
 
 	#[test]

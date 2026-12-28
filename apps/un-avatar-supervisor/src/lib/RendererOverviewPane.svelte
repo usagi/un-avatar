@@ -7,6 +7,7 @@
 
 	export let renderer: RendererOverviewData;
 	export let runtimeStatus: RendererOverviewStatus | null;
+	export let onReviewMotion: (() => void) | undefined = undefined;
 </script>
 
 <div class="renderer-pane-scroll renderer-overview-list">
@@ -18,5 +19,5 @@
 	/>
 	<RendererOverviewRuntimeCard {runtimeStatus} />
 	<RendererOverviewRenderingCard {runtimeStatus} />
-	<RendererOverviewMotionCard {renderer} {runtimeStatus} />
+	<RendererOverviewMotionCard {onReviewMotion} {renderer} {runtimeStatus} />
 </div>

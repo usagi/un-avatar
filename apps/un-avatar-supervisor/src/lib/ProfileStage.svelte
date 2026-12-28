@@ -52,7 +52,7 @@
 	<div class="profile-stage-main">
         {#if targetOverview}
             <div class="profile-review-targets">
-                <span>{$_("profiles.review_scope.edit_target", { values: { name: setting.name } })} <small>({setting.id})</small></span>
+                <span class="un-detail-title">{$_("profiles.review_scope.edit_target", { values: { name: setting.name } })} <small>({setting.id})</small></span>
                 {#if reviewRenderers.length}
                     <label>{$_("profiles.review_scope.action_target")}
                         <select value={liveRenderer?.id ?? ""} onchange={(event) => onSelectReviewRenderer(Number(event.currentTarget.value))}>

@@ -436,6 +436,17 @@ namespace UNAvatar.UnityExporter
                 }
                 return list;
             }
+            // ToggledObject, MaterialSwitchObject, ChangedShape, MatSwap and the like: plain records of settings.
+            if (type.Namespace == "nadena.dev.modular_avatar.core")
+            {
+                var fields = SerializableModularAvatarFields(type);
+                var record = new Dictionary<string, object>(fields.Length);
+                foreach (var field in fields)
+                {
+                    record[field.Name] = ModularAvatarValueToJson(root, owner, SafeGetField(field, value), depth + 1);
+                }
+                return record;
+            }
 
             return value.ToString();
         }

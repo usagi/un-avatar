@@ -90,10 +90,17 @@ pub(crate) fn material_rim_strength_multiplier(mat: &UnaMaterialPbr) -> f32 {
 	}
 }
 
-fn mark_texture_role(roles: &mut [TextureRole], index: Option<usize>, role: TextureRole) {
+struct TextureRoles {
+	roles: Vec<TextureRole>,
+	/// Images that some material shows as a color.
+	shown_as_color: Vec<bool>,
+}
+
+fn mark_texture_role(roles: &mut TextureRoles, index: Option<usize>, role: TextureRole) {
 	let Some(index) = index else { return };
-	let Some(slot) = roles.get_mut(index) else { return };
+	let Some(slot) = roles.roles.get_mut(index) else { return };
 	*slot = merge_texture_role(*slot, role);
+	roles.shown_as_color[index] |= !matches!(role, TextureRole::Data | TextureRole::Normal | TextureRole::Occlusion);
 }
 
 fn lil_enabled(value: f32) -> bool {
@@ -123,13 +130,22 @@ fn texture_role_from_source_metadata(source: &un_avatar_core::UnaImageSourceMeta
 }
 
 pub(crate) fn texture_roles_for_scene(scene: &UnaSceneSnapshot) -> Vec<TextureRole> {
-	let mut roles = vec![TextureRole::GenericColor; scene.images.len()];
+	let mut roles = TextureRoles {
+		roles: vec![TextureRole::GenericColor; scene.images.len()],
+		shown_as_color: vec![false; scene.images.len()],
+	};
 	for mat in &scene.materials {
 		mark_texture_role(&mut roles, mat.base_color_texture_index, material_base_color_role(mat));
 		mark_texture_role(&mut roles, mat.normal_texture_index, TextureRole::Normal);
 		mark_texture_role(&mut roles, mat.occlusion_texture_index, TextureRole::Occlusion);
 		mark_texture_role(&mut roles, mat.emissive_texture_index, TextureRole::Emissive);
 		if let Some(liltoon_like) = mat.liltoon_like_runtime() {
+			// UniVRM reads every VRM 0.x texture but the normal map as a color, masks too.
+			let is_mtoon_v0 = liltoon_like.mtoon.is_some_and(|mtoon| mtoon.version == un_avatar_core::UnaMtoonVersion::V0);
+			let mask_role = if is_mtoon_v0 { TextureRole::GenericColor } else { TextureRole::Data };
+			if liltoon_like.mtoon.is_some() {
+				mark_texture_role(&mut roles, liltoon_like.main_color.uv_animation_mask_texture_index, mask_role);
+			}
 			if liltoon_features::uses_main_color_adjustment(&liltoon_like.main_color) {
 				mark_texture_role(
 					&mut roles,
@@ -138,7 +154,11 @@ pub(crate) fn texture_roles_for_scene(scene: &UnaSceneSnapshot) -> Vec<TextureRo
 				);
 			}
 			if lil_enabled(liltoon_like.main_color.gradation_enabled_factor) {
-				mark_texture_role(&mut roles, liltoon_like.main_color.gradation_texture_index, TextureRole::Data);
+				mark_texture_role(
+					&mut roles,
+					liltoon_like.main_color.gradation_texture_index,
+					TextureRole::GenericColor,
+				);
 			}
 			if lil_enabled(liltoon_like.main_color.second_enabled_factor) {
 				mark_texture_role(&mut roles, liltoon_like.main_color.second_texture_index, TextureRole::GenericColor);
@@ -188,7 +208,7 @@ pub(crate) fn texture_roles_for_scene(scene: &UnaSceneSnapshot) -> Vec<TextureRo
 					TextureRole::GenericColor,
 				);
 				mark_texture_role(&mut roles, liltoon_like.shadow.third_color_texture_index, TextureRole::GenericColor);
-				mark_texture_role(&mut roles, liltoon_like.shadow.strength_mask_texture_index, TextureRole::Data);
+				mark_texture_role(&mut roles, liltoon_like.shadow.strength_mask_texture_index, mask_role);
 				mark_texture_role(&mut roles, liltoon_like.shadow.border_mask_texture_index, TextureRole::Data);
 				mark_texture_role(&mut roles, liltoon_like.shadow.blur_mask_texture_index, TextureRole::Data);
 			}
@@ -264,7 +284,7 @@ pub(crate) fn texture_roles_for_scene(scene: &UnaSceneSnapshot) -> Vec<TextureRo
 			}
 			if lil_enabled(liltoon_like.outline.enabled_factor) {
 				mark_texture_role(&mut roles, liltoon_like.outline.texture_index, TextureRole::GenericColor);
-				mark_texture_role(&mut roles, liltoon_like.outline.width_mask_texture_index, TextureRole::Data);
+				mark_texture_role(&mut roles, liltoon_like.outline.width_mask_texture_index, mask_role);
 			}
 			if liltoon_like.alpha_mask.mode_factor > 0.5 {
 				mark_texture_role(&mut roles, liltoon_like.alpha_mask.texture_index, TextureRole::Data);
@@ -279,11 +299,22 @@ pub(crate) fn texture_roles_for_scene(scene: &UnaSceneSnapshot) -> Vec<TextureRo
 	}
 	for (index, source) in scene.image_sources.iter().enumerate() {
 		let Some(source) = source.as_ref() else { continue };
+		// Without a stated type or color space only the name is left to go by, and a color texture may be called "mask".
+		if source.texture_type.is_none()
+			&& source.color_space.is_none()
+			&& source.srgb.is_none()
+			&& roles.shown_as_color.get(index) == Some(&true)
+		{
+			if roles.roles[index] == TextureRole::Data {
+				roles.roles[index] = TextureRole::GenericColor;
+			}
+			continue;
+		}
 		if let Some(role) = texture_role_from_source_metadata(source) {
 			mark_texture_role(&mut roles, Some(index), role);
 		}
 	}
-	roles
+	roles.roles
 }
 
 #[cfg(test)]
@@ -561,7 +592,47 @@ mod tests {
 		assert_eq!(roles[5], TextureRole::Normal);
 		assert_eq!(roles[6], TextureRole::Data);
 		assert_eq!(roles[7], TextureRole::Data);
-		assert_eq!(roles[8], TextureRole::Data);
+		assert_eq!(roles[8], TextureRole::GenericColor);
+	}
+
+	#[test]
+	fn plain_gltf_color_texture_named_mask_stays_a_color() {
+		let image = || un_avatar_core::UnaImageRgba {
+			width: 1,
+			height: 1,
+			pixel_format: un_avatar_core::UnaImagePixelFormat::R8G8B8A8,
+			pixels: vec![255, 255, 255, 255],
+		};
+		let named = |name: &str| {
+			Some(un_avatar_core::UnaImageSourceMetadata {
+				name: Some(name.to_string()),
+				..Default::default()
+			})
+		};
+		let mut liltoon_like = un_avatar_core::UnaLilToonLikeMaterial::default();
+		liltoon_like.alpha_mask.mode_factor = 1.0;
+		liltoon_like.alpha_mask.texture_index = Some(2);
+		let scene = UnaSceneSnapshot {
+			images: vec![image(), image(), image()],
+			image_sources: vec![named("fox_mask"), named("body_mask"), named("body")],
+			materials: vec![
+				UnaMaterialPbr {
+					base_color_texture_index: Some(0),
+					..Default::default()
+				},
+				UnaMaterialPbr {
+					shading: un_avatar_core::UnaShadingModel::LilToonLike,
+					base_color_texture_index: Some(2),
+					liltoon_like: Some(liltoon_like),
+					..Default::default()
+				},
+			],
+			..Default::default()
+		};
+		assert_eq!(
+			texture_roles_for_scene(&scene),
+			vec![TextureRole::GenericColor, TextureRole::Data, TextureRole::GenericColor]
+		);
 	}
 
 	#[test]

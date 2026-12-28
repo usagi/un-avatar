@@ -4,6 +4,7 @@ struct VsOut {
 }
 
 struct OutlineParams {
+	// a: the opacity of the backdrop, given back at the end.
 	color: vec4<f32>,
 	// x: outline width in pixels, y: lighting mix (reserved), z: roundness, w: jump step in pixels.
 	params: vec4<f32>,
@@ -128,6 +129,12 @@ fn fs_jump(i: VsOut) -> @location(0) vec4<f32> {
 	}
 	// Preserve the original center alpha in z. xy is the nearest avatar-mask seed.
 	return vec4<f32>(best.xy, center.z, 1.0);
+}
+
+// Only the opacity is written: the backdrop's color is already there.
+@fragment
+fn fs_backdrop(i: VsOut) -> @location(0) vec4<f32> {
+	return vec4<f32>(0.0, 0.0, 0.0, outline.color.a);
 }
 
 @fragment

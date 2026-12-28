@@ -123,6 +123,16 @@ export type AvatarSetting = ProfileLaunchSetting & {
 	unmotion_zenoh_key: string | null;
 	unmotion_zenoh_connect: string | null;
 	unmotion_zenoh_subscriptions: UnmotionZenohSubscriptionSetting[];
+	arm_pose_mode: "off" | "desk" | "gamepad";
+	arm_pose_height: number;
+	arm_pose_depth: number;
+	arm_pose_elbow: number;
+	arm_pose_roll: number;
+	arm_pose_pitch: number;
+	arm_pose_width: number;
+	lip_sync_enabled: boolean;
+	lip_sync_device: string | null;
+	lip_sync_gain: number;
 	audio_link_source: AudioLinkSource;
 	audio_link_input_device_id: string | null;
 	audio_link_input_device_name_hint: string | null;
@@ -380,6 +390,16 @@ export type MotionSetting = Pick<
 	| "unmotion_zenoh_connect"
 	| "unmotion_zenoh_subscriptions"
 	| "motion_vmc_enabled"
+	| "arm_pose_mode"
+	| "arm_pose_height"
+	| "arm_pose_depth"
+	| "arm_pose_elbow"
+	| "arm_pose_roll"
+	| "arm_pose_pitch"
+	| "arm_pose_width"
+	| "lip_sync_enabled"
+	| "lip_sync_device"
+	| "lip_sync_gain"
 	| "audio_link_source"
 	| "audio_link_input_device_id"
 	| "audio_link_input_device_name_hint"

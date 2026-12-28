@@ -1,14 +1,14 @@
 // Opt-in cross-process transport probe: no UI, renderer, audio, or user settings.
 use super::*;
-use zenoh::Wait as _;
+use un_link_session::Wait as _;
 
 #[test]
 #[ignore = "explicit bounded transport diagnostic only"]
 fn peer() {
 	let key = std::env::var("UN_AVATAR_PROBE_KEY").expect("probe key required");
-	let publisher = zenoh::open(peer_config()).wait().unwrap();
+	let publisher = probe_session();
 	eprintln!("peer status session ready: {key}");
-	let control = zenoh::open(peer_config()).wait().unwrap();
+	let control = probe_session();
 	let sub = control.declare_subscriber(format!("{key}/control")).wait().unwrap();
 	eprintln!("peer control subscribed: {key}");
 	let until = Instant::now() + Duration::from_secs(90);
@@ -39,7 +39,7 @@ struct Children(Vec<std::process::Child>);
 #[test]
 #[ignore = "explicit bounded transport diagnostic only"]
 fn no_subscriber() {
-	let session = zenoh::open(zenoh::Config::default()).wait().unwrap();
+	let session = un_link_session::open().wait().unwrap();
 	let key = format!(
 		"un-avatar/probe/absent/{}/{}",
 		std::process::id(),
@@ -112,44 +112,31 @@ fn three_peers() {
 	assert!(controls.iter().all(Result::is_ok), "control failure: {controls:?}");
 }
 
-fn peer_config() -> zenoh::Config {
-	let mut config = zenoh::Config::default();
-	if let Ok(endpoint) = std::env::var("UN_AVATAR_PROBE_ENDPOINT") {
-		config.insert_json5("mode", "\"client\"").unwrap();
-		config
-			.insert_json5("connect/endpoints", &serde_json::json!([endpoint]).to_string())
-			.unwrap();
-		config.insert_json5("scouting/multicast/enabled", "false").unwrap();
-		config.insert_json5("scouting/gossip/enabled", "false").unwrap();
-	}
-	config
+fn probe_session() -> un_link_session::Session {
+    use un_link_session::local::{Place,Role,open_in};
+    if let Ok(endpoint)=std::env::var("UN_AVATAR_PROBE_ENDPOINT") {
+        open_in(&Place::new(endpoint,8).unwrap(),&[],Role::Sender,None).unwrap().session
+    } else {
+        un_link_session::open().wait().unwrap()
+    }
 }
 
 #[test]
 #[ignore = "explicit bounded transport diagnostic only"]
 fn loopback_three_peers() {
-	let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-	let endpoint = format!("tcp/{}", probe.local_addr().unwrap());
-	drop(probe); // Diagnostic only; Zenoh bind failure aborts if the port is claimed.
-	let mut config = zenoh::Config::default();
-	config.insert_json5("mode", "\"router\"").unwrap();
-	config
-		.insert_json5("listen/endpoints", &serde_json::json!([endpoint]).to_string())
-		.unwrap();
-	config.insert_json5("scouting/multicast/enabled", "false").unwrap();
-	config.insert_json5("scouting/gossip/enabled", "false").unwrap();
-	let session = zenoh::open(config).wait().unwrap();
-	assert!(endpoint.starts_with("tcp/127.0.0.1:"));
-	shared_session_probe(session, Some(&endpoint));
+    use un_link_session::local::{Place,Role,open_in};
+    let endpoint=format!("probe-{}",std::process::id());
+    let session=open_in(&Place::new(&endpoint,8).unwrap(),&[],Role::Sender,None).unwrap().session;
+    shared_session_probe(session, Some(&endpoint));
 }
 
 #[test]
 #[ignore = "explicit bounded transport diagnostic only"]
 fn shared_default_three_peers() {
-	shared_session_probe(zenoh::open(zenoh::Config::default()).wait().unwrap(), None);
+	shared_session_probe(un_link_session::open().wait().unwrap(), None);
 }
 
-fn shared_session_probe(session: zenoh::Session, endpoint: Option<&str>) {
+fn shared_session_probe(session: un_link_session::Session, endpoint: Option<&str>) {
 	let base = format!(
 		"un-avatar/probe/local/{}/{}",
 		std::process::id(),

@@ -11,6 +11,6 @@
 </script>
 
 <div>
-	{#if !nameShownInTarget}<h2>{setting.name}</h2>{/if}
+	{#if !nameShownInTarget}<h2 class="un-detail-title">{setting.name}</h2>{/if}
 	<p>{profileGroupLabel} · {avatarFileName}</p>
 </div>

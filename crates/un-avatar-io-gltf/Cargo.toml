@@ -14,6 +14,7 @@ gltf = { version = "1.4", features = [
  "import",
  "extras",
  "KHR_texture_transform",
+ "KHR_materials_emissive_strength",
  "KHR_materials_unlit",
  "names",
 ] }

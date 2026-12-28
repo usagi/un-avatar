@@ -207,6 +207,16 @@ pub(crate) fn apply_requested_wardrobe_set(document: &mut UnaDocument, wardrobe_
 	}
 }
 
+/// 覚えてある小物を、読み込んだばかりの姿に重ねる。
+pub(crate) fn wear_props(mut document: Arc<UnaDocument>, props: &BTreeMap<String, BTreeMap<String, f32>>) -> Arc<UnaDocument> {
+	if !props.is_empty() {
+		let mine = Arc::make_mut(&mut document);
+		mine.runtime_state.prop_choices.clone_from(props);
+		un_avatar_io_gltf::apply_unavatar_props(mine);
+	}
+	document
+}
+
 pub(crate) fn load_document(
 	path: &Path,
 	wardrobe_set: Option<&str>,
@@ -481,10 +491,12 @@ mod tests {
 					un_avatar_core::UnaExpressionPreset {
 						name: "Happy".to_string(),
 						binds: Vec::new(),
+						..Default::default()
 					},
 					un_avatar_core::UnaExpressionPreset {
 						name: "Blink".to_string(),
 						binds: Vec::new(),
+						..Default::default()
 					},
 				],
 			}),
@@ -514,6 +526,7 @@ mod tests {
 				presets: vec![un_avatar_core::UnaExpressionPreset {
 					name: "Happy".to_string(),
 					binds: Vec::new(),
+					..Default::default()
 				}],
 			}),
 			runtime_actions: Some(UnaRuntimeActionSet {

@@ -56,7 +56,7 @@ window_hidden = "ウィンドウ非表示"
 always_on_top = "常に手前"
 input_passthrough = "クリックを透過"
 reset_camera = "カメラをリセット"
-open_supervisor = "Supervisor を開く"
+open_supervisor = "U.N. Avatar を開く"
 quit_renderer = "この Renderer を終了"
 scene_starting = "起動中"
 scene_avatar_scene = "アバター表示中"
@@ -92,7 +92,7 @@ window_hidden = "Window Hidden"
 always_on_top = "Always on Top"
 input_passthrough = "Input Passthrough"
 reset_camera = "Reset Camera"
-open_supervisor = "Open Supervisor"
+open_supervisor = "Open U.N. Avatar"
 quit_renderer = "Quit this Renderer"
 scene_starting = "starting"
 scene_avatar_scene = "avatar scene"
@@ -501,7 +501,7 @@ fn pump_windows_messages() {
 }
 
 pub(crate) fn open_supervisor(manifest_path: Option<&Path>) -> Result<(), String> {
-	let exe = resolve_supervisor_exe().ok_or_else(|| "un-avatar-supervisor executable was not found".to_string())?;
+	let exe = resolve_supervisor_exe().ok_or_else(|| "un-avatar executable was not found beside the renderer".to_string())?;
 	let mut command = Command::new(&exe);
 	if let Some(manifest_path) = manifest_path {
 		command.arg(SUPERVISOR_OPEN_PROFILE_MANIFEST_ARG).arg(manifest_path);
@@ -517,35 +517,24 @@ pub(crate) fn open_supervisor(manifest_path: Option<&Path>) -> Result<(), String
 	}
 	command
 		.spawn()
-		.map_err(|error| format!("open supervisor {}: {error}", exe.display()))?;
+		.map_err(|error| format!("open {}: {error}", exe.display()))?;
 	Ok(())
 }
 
+/// The app window: beside this program, or in the build folder it was started from.
 fn resolve_supervisor_exe() -> Option<PathBuf> {
-	if let Ok(path) = env::var("UN_AVATAR_SUPERVISOR_EXE") {
-		let path = PathBuf::from(path);
-		if path.is_file() {
-			return Some(path);
-		}
-	}
-	let current = env::current_exe().ok()?;
-	let current_dir = current.parent()?;
-	let sibling = current_dir.join("un-avatar-supervisor.exe");
-	if sibling.is_file() {
-		return Some(sibling);
-	}
-	let debug_sibling = current_dir
-		.parent()
-		.and_then(|target_dir| target_dir.parent())
-		.map(|repo| repo.join("target").join("debug").join("un-avatar-supervisor.exe"));
-	if let Some(path) = debug_sibling.filter(|path| path.is_file()) {
+	if let Some(path) = env::var_os("UN_AVATAR_SUPERVISOR_EXE").map(PathBuf::from)
+		&& path.is_file()
+	{
 		return Some(path);
 	}
-	let release_sibling = current_dir
-		.parent()
-		.and_then(|target_dir| target_dir.parent())
-		.map(|repo| repo.join("target").join("release").join("un-avatar-supervisor.exe"));
-	release_sibling.filter(|path| path.is_file())
+	let dir = env::current_exe().ok()?.parent()?.to_path_buf();
+	app_window_in(&dir)
+}
+
+fn app_window_in(dir: &Path) -> Option<PathBuf> {
+	let path = dir.join(if cfg!(windows) { "un-avatar.exe" } else { "un-avatar" });
+	path.is_file().then_some(path)
 }
 
 fn build_menu(opts: &AvatarWindowOptions, snapshot: &RendererRuntimeSnapshot) -> (Menu, HashMap<String, RendererTrayAction>) {
@@ -930,7 +919,7 @@ fn fallback_action_active(snapshot: &RendererRuntimeSnapshot, action: &gpu::Runt
 }
 
 fn menu_candidate_active(snapshot: &RendererRuntimeSnapshot, candidate: &gpu::RuntimeMenuActionCandidateStatus) -> bool {
-	if candidate.match_kind == "metadata" {
+	if candidate.match_kind == "metadata" || (candidate.match_kind == "trigger" && candidate.control_type.as_deref() == Some("Toggle")) {
 		return snapshot
 			.runtime_parameter_values
 			.get(&candidate.parameter_name)
@@ -959,7 +948,12 @@ fn append_wardrobe_menu(
 			entries.push((
 				action.label.clone(),
 				action.set_id.clone(),
-				RendererTrayAction::ActivateAction(action.action_id.clone()),
+				// ファイルごと着替える衣装には、アバターの中の操作がない。
+				if action.action_id.is_empty() {
+					RendererTrayAction::SetWardrobe(action.set_id.clone())
+				} else {
+					RendererTrayAction::ActivateAction(action.action_id.clone())
+				},
 			));
 		}
 	}
@@ -1393,7 +1387,16 @@ fn read_profile_manifest(manifest_path: &Path) -> Result<toml::Value, String> {
 
 fn write_profile_manifest(manifest_path: &Path, manifest: &toml::Value) -> Result<(), String> {
 	let text = toml::to_string_pretty(manifest).map_err(|error| format!("serialize manifest: {error}"))?;
-	fs::write(manifest_path, text).map_err(|error| format!("write {}: {error}", manifest_path.display()))
+	// 書いている途中で止まっても、設定を失わない。
+	let part = manifest_path.with_added_extension("tmp");
+	let written = fs::File::create(&part).and_then(|mut file| {
+		std::io::Write::write_all(&mut file, text.as_bytes())?;
+		file.sync_all()
+	});
+	written.and_then(|()| fs::rename(&part, manifest_path)).map_err(|error| {
+		let _ = fs::remove_file(&part);
+		format!("write {}: {error}", manifest_path.display())
+	})
 }
 
 fn read_profile_u32(table: &toml::map::Map<String, toml::Value>, key: &str) -> Option<u32> {
@@ -2283,6 +2286,30 @@ height = 360
 			actions.get("renderer:unanimator:0"),
 			Some(RendererTrayAction::SetParameter { name, value }) if name == "HatOff" && value.abs() < f32::EPSILON
 		));
+	}
+
+	#[test]
+	fn trigger_menu_toggle_can_close_again() {
+		let mut status = snapshot();
+		status.menu_action_candidates = vec![gpu::RuntimeMenuActionCandidateStatus {
+			action_id: "fx-toggle:1:Book_Opened".into(),
+			menu_path: vec!["Star_Memory".into(), "Book_Open".into()],
+			control_type: Some("Toggle".into()),
+			parameter_name: "Book_Opened".into(),
+			parameter_value: 1.0,
+			match_kind: "trigger".into(),
+			available: true,
+			effect_count: 1,
+			..Default::default()
+		}];
+		for current in [0.0, 1.0] {
+			status.runtime_parameter_values.insert("Book_Opened".into(), current);
+			let (_, actions) = build_menu(&AvatarWindowOptions::default(), &status);
+			assert!(matches!(
+				actions.get("renderer:unanimator:0"),
+				Some(RendererTrayAction::SetParameter { name, value }) if name == "Book_Opened" && *value == 1.0 - current
+			));
+		}
 	}
 
 	#[test]

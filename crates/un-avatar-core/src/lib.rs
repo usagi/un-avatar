@@ -10,6 +10,89 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use un_avatar_types::{FormatId, HumanoidProfile};
 
+pub mod fidelity;
+
+/// 設定の置き場所。窓とレンダラーの両方が使う。
+pub fn config_dir() -> PathBuf {
+	if let Some(appdata) = std::env::var_os("APPDATA") {
+		return PathBuf::from(appdata).join("UN Avatar");
+	}
+	if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+		return PathBuf::from(xdg).join("un-avatar");
+	}
+	if let Some(home) = std::env::var_os("HOME") {
+		return PathBuf::from(home).join(".config").join("un-avatar");
+	}
+	PathBuf::from(".")
+}
+
+/// Local arm fallback. Off preserves the sender's pose, including held samples.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArmPoseMode {
+	#[default]
+	Off,
+	Desk,
+	Gamepad,
+}
+
+/// Adjustments are percentages of each arm's bind length.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArmPose {
+	pub mode: ArmPoseMode,
+	pub height: f32,
+	pub depth: f32,
+	pub width: f32,
+	/// Degrees around the shoulder-to-wrist line. Positive opens both elbows.
+	pub elbow: f32,
+	/// Degrees of palm roll relative to the preset, positive towards the grip.
+	pub roll: f32,
+	/// Degrees of wrist pitch relative to the preset, positive raises the fingertips.
+	pub pitch: f32,
+}
+
+/// マウスの入力を映す物の形。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PointerShape {
+	#[default]
+	Mouse,
+	/// 大きな玉を人差し指と中指で転がし、親指でボタンを押す、右手の物。
+	Trackball,
+}
+
+/// 本物の入力に合わせて、手元に出す仮の機器。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InputDevices {
+	pub keyboard: bool,
+	pub mouse: bool,
+	/// マウスの代わりに置く物。
+	pub pointer: PointerShape,
+	pub gamepad: bool,
+	/// 見え方の濃さ。1 で透けない。
+	pub opacity: f32,
+	/// 机の物を、見る人の側へ傾ける度。
+	pub tilt: f32,
+	/// 打ったキーとは別のキーを光らせる。
+	pub shuffle: bool,
+	/// カメラに映った手より、機器を使う手を優先する。
+	pub over_camera: bool,
+}
+
+impl Default for InputDevices {
+	fn default() -> Self {
+		Self { keyboard: false, mouse: false, pointer: PointerShape::Mouse, gamepad: false, opacity: 1., tilt: 20., shuffle: true, over_camera: false }
+	}
+}
+
+impl InputDevices {
+	pub fn any(&self) -> bool {
+		self.keyboard || self.mouse || self.gamepad
+	}
+}
+
 /// 材質のシェーディング種別（MaterialPolicy v0・レンダラーが解釈）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -95,11 +178,162 @@ pub struct UnaMorphTargetDeltas {
 }
 
 /// VRM の式プリセット 1 件（BlendShapeClip / Expression に対応する正規化形）。
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UnaExpressionPreset {
 	pub name: String,
 	#[serde(default)]
 	pub binds: Vec<UnaMorphTargetBind>,
+	/// Material colours and texture placement this expression changes.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub materials: Vec<UnaExpressionMaterialBind>,
+	#[serde(default, skip_serializing_if = "UnaExpressionRule::is_default")]
+	pub rule: UnaExpressionRule,
+}
+
+/// The value a material reaches when the expression weight is 1.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UnaExpressionMaterialBind {
+	pub material_index: usize,
+	pub target: UnaExpressionMaterialTarget,
+	/// Linear RGBA, or `[offset_x, offset_y, scale_x, scale_y]` in glTF UV space.
+	pub value: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnaExpressionMaterialTarget {
+	Color,
+	EmissionColor,
+	ShadeColor,
+	MatcapColor,
+	RimColor,
+	OutlineColor,
+	TextureTransform,
+}
+
+/// Moves `material` towards the bound values. Several expressions add up, each measured from the resting value.
+pub fn apply_expression_material_binds(material: &mut UnaMaterialPbr, binds: impl IntoIterator<Item = (UnaExpressionMaterialBind, f32)>) {
+	let mut sums: BTreeMap<UnaExpressionMaterialTarget, ([f32; 4], [f32; 4])> = BTreeMap::new();
+	for (bind, weight) in binds {
+		if weight == 0.0 {
+			continue;
+		}
+		let (base, sum) = sums.entry(bind.target).or_insert_with(|| {
+			let base = material.expression_value(bind.target);
+			(base, base)
+		});
+		for i in 0..4 {
+			sum[i] += (bind.value[i] - base[i]) * weight;
+		}
+	}
+	for (target, (_, value)) in sums {
+		material.set_expression_value(target, value);
+	}
+}
+
+/// How a VRM expression rounds its own weight and holds back blinking, gaze and mouth shapes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnaExpressionRule {
+	/// Weights are 0 or 1, switching above one half.
+	#[serde(default)]
+	pub is_binary: bool,
+	#[serde(default)]
+	pub blink: UnaExpressionOverride,
+	#[serde(default)]
+	pub look_at: UnaExpressionOverride,
+	#[serde(default)]
+	pub mouth: UnaExpressionOverride,
+}
+
+impl UnaExpressionRule {
+	pub fn is_default(&self) -> bool {
+		*self == Self::default()
+	}
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnaExpressionOverride {
+	#[default]
+	None,
+	/// Any weight turns the other shapes off.
+	Block,
+	/// The other shapes fade as this weight rises.
+	Blend,
+}
+
+impl UnaExpressionOverride {
+	fn amount(self, weight: f32) -> f32 {
+		match self {
+			Self::None => 0.0,
+			Self::Block => f32::from(weight > 0.0),
+			Self::Blend => weight,
+		}
+	}
+}
+
+/// Rules of a whole catalog, ready to run on one weight per preset in catalog order.
+#[derive(Clone, Debug)]
+pub struct UnaExpressionRules {
+	rules: Vec<UnaExpressionRule>,
+	/// Index into the blink, gaze and mouth amounts for the standard VRM 1.0 shapes.
+	kinds: Vec<Option<usize>>,
+}
+
+impl UnaExpressionRules {
+	/// `None` when no preset has a rule, which is the usual case.
+	pub fn new(catalog: &UnaExpressionCatalog) -> Option<Self> {
+		catalog.presets.iter().any(|p| !p.rule.is_default()).then(|| Self {
+			rules: catalog.presets.iter().map(|p| p.rule).collect(),
+			kinds: catalog
+				.presets
+				.iter()
+				.map(|p| match p.name.as_str() {
+					"blink" | "blinkLeft" | "blinkRight" => Some(0),
+					"lookUp" | "lookDown" | "lookLeft" | "lookRight" => Some(1),
+					"aa" | "ih" | "ou" | "ee" | "oh" => Some(2),
+					_ => None,
+				})
+				.collect(),
+		})
+	}
+
+	/// How much of a look by eye bones the weights leave, from 0 to 1. Looks by expressions are held by [`Self::apply`].
+	pub fn look_at_left(&self, weights: &[f32]) -> f32 {
+		let held = weights.iter().zip(&self.rules).zip(&self.kinds).filter(|(_, kind)| **kind != Some(1));
+		let sum: f32 = held
+			.map(|((&weight, rule), _)| {
+				let weight = if rule.is_binary { f32::from(weight > 0.5) } else { weight };
+				rule.look_at.amount(weight)
+			})
+			.sum();
+		(1.0 - sum).clamp(0.0, 1.0)
+	}
+
+	pub fn apply(&self, weights: &mut [f32]) {
+		let mut held = [0.0_f32; 3];
+		for ((weight, rule), kind) in weights.iter_mut().zip(&self.rules).zip(&self.kinds) {
+			if rule.is_binary {
+				*weight = f32::from(*weight > 0.5);
+			}
+			for (index, by) in [rule.blink, rule.look_at, rule.mouth].into_iter().enumerate() {
+				// A blink does not hold back blinking itself.
+				if *kind != Some(index) {
+					held[index] += by.amount(*weight);
+				}
+			}
+		}
+		for ((weight, rule), kind) in weights.iter_mut().zip(&self.rules).zip(&self.kinds) {
+			if let Some(kind) = *kind {
+				// VRM 1.0: an on-or-off expression has no value in between, so any effect turns it off.
+				*weight *= if rule.is_binary {
+					f32::from(held[kind] <= 0.0)
+				} else {
+					(1.0 - held[kind]).clamp(0.0, 1.0)
+				};
+			}
+		}
+	}
 }
 
 /// 式ウェイト 1.0 のときに効くモーフバインド（mesh / primitive / morph index）。
@@ -549,8 +783,65 @@ pub enum UnaVertexFilterMaskMode {
 	DeleteWhite,
 }
 
+/// A discrete GameObject activation key, relative to entry into a transition clip.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UnaVisibilityKey {
+	pub seconds: f32,
+	pub node_index: usize,
+	pub visible: bool,
+}
+
+/// Animated distance-based emission, indexed in the resolved scene.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UnaDistanceEmitter {
+	pub mask: Vec<u8>,
+	pub parent: usize,
+	pub sources: Vec<usize>,
+	pub limit: usize,
+	pub lifetime: f32,
+	pub speed: f32,
+	pub radius: f32,
+	pub color: [f32; 4],
+	pub emission: [f32; 3],
+	/// Size over normalized lifetime.
+	pub sizes: Vec<f32>,
+	/// Active, particles per metre, uniform local scale, then source weights at 60 Hz.
+	pub frames: Vec<Vec<f32>>,
+}
+
+/// Unity renderer-local _DissolveParams.z in a toggle transition.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UnaDissolveTrack {
+	pub node_index: usize,
+	pub samples_60hz: Vec<f32>,
+}
+
+/// Local glTF-space transform samples including the loop endpoint.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum UnaAccessorySamples {
+	Translation(Vec<[f32; 3]>),
+	Rotation(Vec<[f32; 4]>),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UnaAccessoryLoop {
+	pub ancestors: Vec<usize>,
+	pub node_index: usize,
+	pub seconds: f32,
+	pub samples: UnaAccessorySamples,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UnaRuntimeState {
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub accessory_loops: Vec<UnaAccessoryLoop>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub distance_emitters: BTreeMap<String, Vec<UnaDistanceEmitter>>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub dissolve_sequences: BTreeMap<String, Vec<UnaDissolveTrack>>,
+	/// Sorted transition keys by action ID. Actions themselves hold the stable endpoint.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub visibility_sequences: BTreeMap<String, Vec<UnaVisibilityKey>>,
 	/// Currently resolved wardrobe set. Source package wardrobe metadata remains in `UnaUnavatarExtension`;
 	/// this is runtime state so hot-switch clients can observe the active resolver choice.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -576,9 +867,30 @@ pub struct UnaRuntimeState {
 	/// defaults; source package action definitions remain in `UnaRuntimeActionSet`.
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub restore_baselines: BTreeMap<String, Vec<UnaEvaluationRestoreBaselineEntry>>,
+	/// 小物の付け外し。衣装 ID ごとに、アバターのメニューの値を持つ。
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub prop_choices: BTreeMap<String, BTreeMap<String, f32>>,
+	/// 小物が書き換えた所の、衣装を着ただけの時の値。
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub prop_baseline: Vec<UnaPropBaseline>,
+	/// 小物のために作った材質の写しが、材質の並びのどこから始まるか。
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub prop_materials_from: Option<usize>,
 }
 
-pub const UNA_RUNTIME_RESOLVER_VERSION: u32 = 3;
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UnaPropBaseline {
+	pub node_index: usize,
+	/// 形状キーの名前。これも `slot` もなければ、見えるかどうか。
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub shape: Option<String>,
+	/// 材質を替えた面の番号。`value` は元の材質の番号で、負なら材質なし。
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub slot: Option<usize>,
+	pub value: f32,
+}
+
+pub const UNA_RUNTIME_RESOLVER_VERSION: u32 = 4;
 
 pub fn modular_avatar_component_support_kind(short_type: &str) -> &'static str {
 	match short_type {
@@ -1319,7 +1631,7 @@ pub struct UnaSpringBoneGroup {
 	pub gravity_dir: [f32; 3],
 	#[serde(default = "default_spring_drag")]
 	pub drag_force: f32,
-	/// VRM 0 `center` が非負のときのノードインデックス。
+	/// VRM 0 `center` が非負のときのノードインデックス。PhysBone では、枝から先の鎖が Immobile で付いて行く骨。
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub center_node: Option<usize>,
 	#[serde(default)]
@@ -1540,9 +1852,17 @@ pub enum UnaDynamicsIntegrationType {
 	Standard,
 	VrcSimplified,
 	VrcAdvanced,
+	/// VRM 0.x SpringBone: `pull` is `stiffness`, and the end bone sways as if it were 7 cm long.
+	Vrm0Spring,
+	/// VRM 1.0 SpringBone: `pull` is `stiffness`, and the end joint only marks the tail.
+	Vrm1Spring,
 }
 
 impl UnaDynamicsIntegrationType {
+	pub fn is_vrm(&self) -> bool {
+		matches!(self, Self::Vrm0Spring | Self::Vrm1Spring)
+	}
+
 	pub fn is_default(&self) -> bool {
 		matches!(self, Self::Standard)
 	}
@@ -1688,6 +2008,9 @@ pub struct UnaDynamicsLimit {
 	pub max_squish_samples: Vec<f32>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub stretch_motion_samples: Vec<f32>,
+	/// PhysBone の Limit Rotation を関節ごとに持つ (骨の座標系、XYZ、度)。
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub limit_rotation_samples: Vec<[f32; 3]>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -2575,8 +2898,15 @@ pub fn morph_weights_for_primitive(
 	w.resize(n, 0.0);
 	let Some(cat) = catalog else { return w };
 	let Some(ew) = w_expr else { return w };
-	for preset in &cat.presets {
-		let pw = ew.preset_weights.get(&preset.name).copied().unwrap_or(0.0);
+	let mut preset_weights = cat
+		.presets
+		.iter()
+		.map(|preset| ew.preset_weights.get(&preset.name).copied().unwrap_or(0.0))
+		.collect::<Vec<_>>();
+	if let Some(rules) = UnaExpressionRules::new(cat) {
+		rules.apply(&mut preset_weights);
+	}
+	for (preset, pw) in cat.presets.iter().zip(preset_weights) {
 		if pw == 0.0 {
 			continue;
 		}
@@ -2701,6 +3031,34 @@ pub struct UnaRuntimeRetargetInputs<'a> {
 	pub profile: Option<&'a HumanoidProfile>,
 	pub scene: Option<&'a UnaSceneSnapshot>,
 	pub expression_catalog: Option<&'a UnaExpressionCatalog>,
+	pub blink_shape: Option<&'a str>,
+	pub mouth_open_shape: Option<&'a str>,
+}
+
+fn descriptor_face_shape<'a>(doc: &'a UnaDocument, key: &str) -> Option<&'a str> {
+	let binding = doc.unavatar.as_ref()?.source.get("faceInputs")?.get(key)?;
+	let name = binding.get("shape")?.as_str()?;
+	let path = binding.get("path")?.as_str()?;
+	let scene = doc.scene.as_ref()?;
+	let [root] = scene.roots.as_slice() else { return None };
+	let mut node = scene.nodes.get(*root)?;
+	if !path.is_empty() {
+		for part in path.split('/') {
+			let mut found = node
+				.children
+				.iter()
+				.filter_map(|&i| scene.nodes.get(i))
+				.filter(|n| n.name.as_deref() == Some(part));
+			node = found.next()?;
+			if found.next().is_some() {
+				return None;
+			}
+		}
+	}
+	let mesh = node.mesh?;
+	let preset = doc.expression_catalog.as_ref()?.presets.iter().find(|p| p.name == name)?;
+	// Global morph names can also belong to clothing. Never drive an ambiguous binding.
+	(!preset.binds.is_empty() && preset.binds.iter().all(|b| b.mesh_index == mesh)).then_some(name)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3659,6 +4017,11 @@ impl<'a> UnaRuntimeModel<'a> {
 			profile: self.humanoid_profile(),
 			scene: self.scene(),
 			expression_catalog: self.expression_catalog(),
+			blink_shape: descriptor_face_shape(self.document, "blink"),
+			// VRChat VisemeBlendShape uses slot 10 (aa) for an open mouth.
+			// Resolve it through the same mesh/path checks as JawFlapBlendShape.
+			mouth_open_shape: descriptor_face_shape(self.document, "mouthOpen")
+				.or_else(|| descriptor_face_shape(self.document, "viseme10")),
 		}
 	}
 
@@ -4072,7 +4435,7 @@ fn resolve_runtime_node_target(scene: &UnaSceneSnapshot, target: &UnaRuntimeNode
 		}
 	}
 	if let Some(path) = target.path.as_deref().filter(|value| !value.is_empty()) {
-		if let Some(index) = runtime_scene_node_paths(scene).get(path).copied() {
+		if let Some(index) = runtime_scene_node_at_path(scene, path) {
 			return Some(index);
 		}
 	}
@@ -4082,39 +4445,51 @@ fn resolve_runtime_node_target(scene: &UnaSceneSnapshot, target: &UnaRuntimeNode
 	None
 }
 
-fn runtime_scene_node_paths(scene: &UnaSceneSnapshot) -> std::collections::BTreeMap<String, usize> {
-	fn visit(scene: &UnaSceneSnapshot, index: usize, path: String, out: &mut std::collections::BTreeMap<String, usize>) {
-		out.insert(path.clone(), index);
-		let Some(node) = scene.nodes.get(index) else {
-			return;
+// Resolve a single path without allocating a map of every node for each
+// effect. Reverse traversal preserves the previous last-write-wins order.
+fn runtime_scene_node_at_path(scene: &UnaSceneSnapshot, path: &str) -> Option<usize> {
+	fn visit(scene: &UnaSceneSnapshot, index: usize, prefix: &str, path: &str, has_parent: bool) -> Option<usize> {
+		let remaining = path.strip_prefix(prefix)?;
+		let node = scene.nodes.get(index)?;
+		let children = if !has_parent && prefix.is_empty() {
+			Some(remaining)
+		} else {
+			remaining.strip_prefix('/')
 		};
-		for &child in &node.children {
-			let Some(child_node) = scene.nodes.get(child) else {
-				continue;
-			};
-			let child_name = child_node.name.as_deref().unwrap_or("");
-			let child_path = if path.is_empty() {
-				child_name.to_string()
-			} else {
-				format!("{path}/{child_name}")
-			};
-			visit(scene, child, child_path, out);
+		if let Some(suffix) = children {
+			for &child in node.children.iter().rev() {
+				if let Some(next) = scene.nodes.get(child) {
+					if let Some(found) = visit(
+						scene,
+						child,
+						next.name.as_deref().unwrap_or(""),
+						suffix,
+						has_parent || !prefix.is_empty(),
+					) {
+						return Some(found);
+					}
+				}
+			}
 		}
+		remaining.is_empty().then_some(index)
 	}
 
-	let mut out = std::collections::BTreeMap::new();
-	for &root in &scene.roots {
-		visit(scene, root, String::new(), &mut out);
+	for &root in scene.roots.iter().rev() {
 		if let Some(name) = scene
 			.nodes
 			.get(root)
 			.and_then(|node| node.name.as_deref())
 			.filter(|name| !name.is_empty())
 		{
-			visit(scene, root, name.to_string(), &mut out);
+			if let Some(index) = visit(scene, root, name, path, false) {
+				return Some(index);
+			}
+		}
+		if let Some(index) = visit(scene, root, "", path, false) {
+			return Some(index);
 		}
 	}
-	out
+	None
 }
 
 fn runtime_material_parameter_key(parameter: &str) -> String {
@@ -4337,6 +4712,9 @@ pub enum UnaNodeConstraintKind {
 		#[serde(default)]
 		rotation_at_rest: [f32; 3],
 	},
+	/// All-axis Unity ParentConstraint. Sources carry local attachment offsets in
+	/// runtime coordinates (XYZ degrees), not deltas from the target rest pose.
+	UnityParent,
 	/// Unity `AimConstraint` lowered without relying on model or bone names.
 	UnityAim {
 		#[serde(default)]
@@ -4385,6 +4763,90 @@ pub enum UnaNodeConstraintKind {
 		#[serde(default)]
 		translation_offset: [f32; 3],
 	},
+	/// Unity `ScaleConstraint` with weighted sources and authored offset.
+	UnityScale {
+		#[serde(default = "true_bool")]
+		scale_x: bool,
+		#[serde(default = "true_bool")]
+		scale_y: bool,
+		#[serde(default = "true_bool")]
+		scale_z: bool,
+		#[serde(default = "one_vec3")]
+		scale_at_rest: [f32; 3],
+		#[serde(default = "one_vec3")]
+		scale_offset: [f32; 3],
+	},
+	/// One of VRChat's own constraints.
+	Vrchat(UnaVrchatConstraint),
+}
+
+impl UnaNodeConstraintKind {
+	pub fn is_parent(&self) -> bool {
+		match self {
+			Self::Parent { .. } | Self::UnityParent => true,
+			Self::Vrchat(v) => v.position_axes != [false; 3] && v.rotation_axes != [false; 3],
+			_ => false,
+		}
+	}
+
+	/// The node that says where up is.
+	pub fn world_up_node_mut(&mut self) -> Option<&mut usize> {
+		match self {
+			Self::UnityAim { world_up_node, .. } => world_up_node.as_mut(),
+			Self::Vrchat(v) => v.aim.as_mut()?.world_up_node.as_mut(),
+			_ => None,
+		}
+	}
+}
+
+/// What VRChat's Position, Rotation, Scale, Parent, Aim and Look At constraints do, in runtime coordinates.
+/// The axes say which of them it is: one that leaves a part alone has all three off.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct UnaVrchatConstraint {
+	pub position_axes: [bool; 3],
+	pub rotation_axes: [bool; 3],
+	pub scale_axes: [bool; 3],
+	pub position_at_rest: [f32; 3],
+	pub rotation_at_rest: [f32; 4],
+	pub scale_at_rest: [f32; 3],
+	pub position_offset: [f32; 3],
+	pub rotation_offset: [f32; 4],
+	pub scale_offset: [f32; 3],
+	pub solve_in_local_space: bool,
+	pub freeze_to_world: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub aim: Option<UnaVrchatAim>,
+}
+
+impl Default for UnaVrchatConstraint {
+	fn default() -> Self {
+		Self {
+			position_axes: [false; 3],
+			rotation_axes: [false; 3],
+			scale_axes: [false; 3],
+			position_at_rest: [0.0; 3],
+			rotation_at_rest: identity_quat_array(),
+			scale_at_rest: [1.0; 3],
+			position_offset: [0.0; 3],
+			rotation_offset: identity_quat_array(),
+			scale_offset: [1.0; 3],
+			solve_in_local_space: false,
+			freeze_to_world: false,
+			aim: None,
+		}
+	}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnaVrchatAim {
+	pub aim_vector: [f32; 3],
+	pub up_vector: [f32; 3],
+	pub world_up_vector: [f32; 3],
+	pub world_up_type: UnaUnityConstraintWorldUpType,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub world_up_node: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -4915,6 +5377,9 @@ pub struct UnaMaterialPbr {
 	/// not the design base.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub liltoon_like: Option<UnaLilToonLikeMaterial>,
+	/// An expression changes the base colour, so the material is kept ready even while its alpha is 0.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub alpha_by_expression: bool,
 	/// `.unavatar` material extension payload as authored/exported. Runtime
 	/// material importers may read this for lilToon-like compatibility without
 	/// reparsing the source glTF JSON.
@@ -5530,8 +5995,16 @@ pub struct UnaLilToonLikeOutline {
 	pub lit_apply_tex_factor: f32,
 	#[serde(default)]
 	pub lit_shadow_receive_factor: f32,
+	/// Metres away from the camera.
 	#[serde(default)]
 	pub z_bias_factor: f32,
+	/// Hue shift, saturation, value and gamma of the outline texture.
+	#[serde(default = "default_hsvg")]
+	pub texture_hsvg_factor: [f32; 4],
+	/// `_OutlineVertexR2Width`: 1 scales the width by the red of the vertex color, 2 takes the direction from its
+	/// color and the width from its alpha.
+	#[serde(default)]
+	pub vertex_width_mode_factor: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -5688,6 +6161,9 @@ pub struct UnaLilToonLikeAlphaMask {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UnaLilToonLikeFur {
+	/// lilToon `_FurCull`: 0 = both sides, 1 = cull front, 2 = cull back. Separate from the base pass's `_Cull`.
+	#[serde(default)]
+	pub cull_factor: f32,
 	#[serde(default)]
 	pub enabled_factor: f32,
 	#[serde(default)]
@@ -5754,8 +6230,21 @@ pub struct UnaLilToonLikeBlendState {
 	pub subpass_cutoff_factor: f32,
 	#[serde(default = "default_liltoon_pre_cutoff")]
 	pub pre_cutoff_factor: f32,
+	/// lilToon `_ZWrite`: whether the main color pass writes depth.
+	#[serde(default = "one_f32")]
+	pub zwrite_factor: f32,
+	/// lilToon `_ZTest` as a Unity `CompareFunction` number.
+	#[serde(default = "default_liltoon_ztest")]
+	pub ztest: u8,
+	/// Draw the FORWARD_BACK pass before the main one. In lilToon only the `TwoPassTransparent` shaders have it.
+	#[serde(default = "default_true")]
+	pub back_pass: bool,
+	/// lilToon `_PreZWrite`: whether the FORWARD_BACK pass writes depth.
 	#[serde(default = "one_f32")]
 	pub pre_zwrite_factor: f32,
+	/// lilToon `_PreZTest` as a Unity `CompareFunction` number.
+	#[serde(default = "default_liltoon_ztest")]
+	pub pre_ztest: u8,
 	#[serde(default)]
 	pub alpha_to_mask_factor: f32,
 	/// lilToon `_PreCull` for transparent z-write/subpass rendering: 0 Off, 1 Front, 2 Back.
@@ -5815,6 +6304,9 @@ pub struct UnaLilToonLikeRendering {
 	pub distance_fade_mode_factor: f32,
 	#[serde(default)]
 	pub light_direction_override_factor: [f32; 4],
+	/// `_FakeShadowVector` of the FakeShadow shader: a flat copy of the mesh, moved away from the light.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub fake_shadow_vector_factor: Option<[f32; 4]>,
 	#[serde(default = "default_liltoon_light_min_limit")]
 	pub light_min_limit_factor: f32,
 	#[serde(default = "one_f32")]
@@ -5885,6 +6377,36 @@ pub struct UnaLilToonLikeMaterial {
 	pub fur: UnaLilToonLikeFur,
 	#[serde(default)]
 	pub blend_state: UnaLilToonLikeBlendState,
+	/// Set when a VRM's MToon must be drawn with MToon's own formulas instead of lilToon's.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub mtoon: Option<UnaMtoonShading>,
+}
+
+/// Which MToon a material was written for. The two versions light, add rims and read textures differently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnaMtoonVersion {
+	/// `VRM/MToon`, stored in VRM 0.x `materialProperties`.
+	V0,
+	/// `VRMC_materials_mtoon`.
+	V1,
+}
+
+/// MToon values that have no place among the lilToon ones.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UnaMtoonShading {
+	pub version: UnaMtoonVersion,
+	pub rim_lift_factor: f32,
+	pub gi_equalization_factor: f32,
+	/// 0.x: how much the shading grade texture darkens. 1.0: how far the shading shift texture moves the boundary.
+	pub shade_texture_factor: f32,
+	/// 0.x only: how far the light's color is taken away, leaving its brightness.
+	pub light_color_attenuation_factor: f32,
+	/// The outline width is a share of the picture's height instead of meters.
+	pub outline_in_screen: bool,
+	/// 0.x: the distance past which a screen outline gets thinner. `None` in 1.0, where the field of view decides.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub outline_max_distance: Option<f32>,
 }
 
 impl UnaLilToonLikeMaterial {
@@ -5911,13 +6433,40 @@ impl UnaLilToonLikeMaterial {
 			..Default::default()
 		};
 
+		let toony = mtoon.shading_toony_factor.clamp(0.0, 1.0);
+		let shift = mtoon.shading_shift_factor.clamp(-1.0, 1.0);
 		out.shadow.enabled_factor = 1.0;
 		out.shadow.strength_factor = 1.0;
 		out.shadow.color_factor = mtoon.shade_color_factor;
 		out.shadow.color_texture_index = mtoon.shade_multiply_texture_index;
-		out.shadow.strength_mask_texture_index = mtoon.shading_shift_texture_index;
-		out.shadow.border_factor = (1.0 - mtoon.shading_toony_factor).clamp(0.0, 1.0);
-		out.shadow.main_strength_factor = mtoon.gi_equalization_factor.clamp(0.0, 1.0);
+		// MToon shadingShiftTexture shifts the shading threshold rather than scaling shadow strength.
+		out.shadow.strength_mask_texture_index = None;
+		if let Some(version) = mtoon.version {
+			out.shadow.strength_mask_texture_index = mtoon.shading_shift_texture_index;
+			out.mtoon = Some(UnaMtoonShading {
+				version,
+				rim_lift_factor: mtoon.parametric_rim_lift_factor,
+				gi_equalization_factor: mtoon.gi_equalization_factor,
+				shade_texture_factor: if mtoon.shading_shift_texture_index.is_some() {
+					mtoon.shading_shift_texture_scale
+				} else {
+					0.0
+				},
+				light_color_attenuation_factor: mtoon.light_color_attenuation_factor,
+				outline_in_screen: mtoon.outline_width_mode == UnaMtoonOutlineWidthMode::ScreenCoordinates,
+				outline_max_distance: mtoon.outline_scaled_max_distance,
+			});
+		}
+		// VRM 1.0 MToon: linearstep(-1 + toony, 1 - toony, dot(N, L) + shift)
+		// in [0, 1] half-Lambert space: center = 0.5 - 0.5 * shift, width = 1.0 - toony.
+		out.shadow.border_factor = (0.5 - 0.5 * shift).clamp(0.0, 1.0);
+		out.shadow.blur_factor = (1.0 - toony).clamp(0.0, 1.0);
+		// MToon shadeColorFactor * shadeMultiplyTexture already encodes the full shade albedo;
+		// do not multiply baseColor a second time via lilToon _ShadowMainStrength.
+		out.shadow.main_strength_factor = 0.0;
+		// MToon has no lilToon colored shadow border band; clear the default reddish tint.
+		out.shadow.border_range_factor = 0.0;
+		out.shadow.border_color_factor = [0.0, 0.0, 0.0];
 
 		out.matcap.enabled_factor = if mtoon.matcap_texture_index.is_some() { 1.0 } else { 0.0 };
 		out.matcap.color_factor = [mtoon.matcap_factor[0], mtoon.matcap_factor[1], mtoon.matcap_factor[2]];
@@ -5980,6 +6529,11 @@ impl UnaLilToonLikeMaterial {
 		out.emission.texture_index = emissive_texture_index;
 		out.emission.main_strength_factor = 1.0;
 		out.emission.blend_factor = 1.0;
+		if out.mtoon.is_some() {
+			// An expression can light a rim or an emission that starts black.
+			out.rim.enabled_factor = 1.0;
+			out.emission.enabled_factor = 1.0;
+		}
 		out
 	}
 }
@@ -6298,6 +6852,8 @@ impl Default for UnaLilToonLikeOutline {
 			lit_apply_tex_factor: 0.0,
 			lit_shadow_receive_factor: 0.0,
 			z_bias_factor: 0.0,
+			texture_hsvg_factor: default_hsvg(),
+			vertex_width_mode_factor: 0.0,
 		}
 	}
 }
@@ -6416,6 +6972,7 @@ impl Default for UnaLilToonLikeUdimDiscard {
 impl Default for UnaLilToonLikeFur {
 	fn default() -> Self {
 		Self {
+			cull_factor: 0.0,
 			enabled_factor: 0.0,
 			layer_count_factor: 0.0,
 			vector_factor: [0.0, 0.0, 0.0, 0.0],
@@ -6454,7 +7011,11 @@ impl Default for UnaLilToonLikeBlendState {
 			alpha_boost_factor: 1.0,
 			subpass_cutoff_factor: default_liltoon_subpass_cutoff(),
 			pre_cutoff_factor: default_liltoon_pre_cutoff(),
+			zwrite_factor: 1.0,
+			ztest: default_liltoon_ztest(),
+			back_pass: true,
 			pre_zwrite_factor: 1.0,
+			pre_ztest: default_liltoon_ztest(),
 			alpha_to_mask_factor: 0.0,
 			pre_cull_factor: default_liltoon_precull_factor(),
 		}
@@ -6511,6 +7072,7 @@ impl Default for UnaLilToonLikeRendering {
 			distance_fade_rim_fresnel_power_factor: default_liltoon_distance_fade_rim_fresnel_power(),
 			distance_fade_mode_factor: 0.0,
 			light_direction_override_factor: [0.0, 0.0, 0.0, 0.0],
+			fake_shadow_vector_factor: None,
 			light_min_limit_factor: default_liltoon_light_min_limit(),
 			light_max_limit_factor: 1.0,
 			monochrome_lighting_factor: 0.0,
@@ -6551,12 +7113,16 @@ impl Default for UnaLilToonLikeMaterial {
 			alpha_mask: UnaLilToonLikeAlphaMask::default(),
 			fur: UnaLilToonLikeFur::default(),
 			blend_state: UnaLilToonLikeBlendState::default(),
+			mtoon: None,
 		}
 	}
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UnaMtoonMaterial {
+	/// `None` for MToon values that did not come from a VRM; those keep the lilToon formulas.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub version: Option<UnaMtoonVersion>,
 	#[serde(default)]
 	pub transparent_with_z_write: bool,
 	#[serde(default)]
@@ -6567,6 +7133,7 @@ pub struct UnaMtoonMaterial {
 	pub shade_multiply_texture_index: Option<usize>,
 	#[serde(default)]
 	pub shading_shift_factor: f32,
+	/// 1.0: the shading shift texture. 0.x: the shading grade texture.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub shading_shift_texture_index: Option<usize>,
 	#[serde(default = "one_f32")]
@@ -6575,6 +7142,8 @@ pub struct UnaMtoonMaterial {
 	pub shading_toony_factor: f32,
 	#[serde(default = "default_mtoon_gi_equalization")]
 	pub gi_equalization_factor: f32,
+	#[serde(default)]
+	pub light_color_attenuation_factor: f32,
 	#[serde(default = "one_vec3")]
 	pub matcap_factor: [f32; 3],
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6595,6 +7164,8 @@ pub struct UnaMtoonMaterial {
 	pub outline_width_mode: UnaMtoonOutlineWidthMode,
 	#[serde(default)]
 	pub outline_width_factor: f32,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub outline_scaled_max_distance: Option<f32>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub outline_width_multiply_texture_index: Option<usize>,
 	#[serde(default)]
@@ -6618,6 +7189,7 @@ pub struct UnaMtoonMaterial {
 impl Default for UnaMtoonMaterial {
 	fn default() -> Self {
 		Self {
+			version: None,
 			transparent_with_z_write: false,
 			render_queue_offset_number: 0,
 			shade_color_factor: [0.0, 0.0, 0.0],
@@ -6627,6 +7199,7 @@ impl Default for UnaMtoonMaterial {
 			shading_shift_texture_scale: 1.0,
 			shading_toony_factor: default_mtoon_shading_toony(),
 			gi_equalization_factor: default_mtoon_gi_equalization(),
+			light_color_attenuation_factor: 0.0,
 			matcap_factor: one_vec3(),
 			matcap_texture_index: None,
 			parametric_rim_color_factor: [0.0, 0.0, 0.0],
@@ -6637,6 +7210,7 @@ impl Default for UnaMtoonMaterial {
 			parametric_rim_lift_factor: 0.0,
 			outline_width_mode: UnaMtoonOutlineWidthMode::None,
 			outline_width_factor: 0.0,
+			outline_scaled_max_distance: None,
 			outline_width_multiply_texture_index: None,
 			outline_color_factor: [0.0, 0.0, 0.0],
 			outline_lighting_mix_factor: 1.0,
@@ -6825,8 +7399,16 @@ fn default_liltoon_pre_cutoff() -> f32 {
 	0.5
 }
 
+fn default_liltoon_ztest() -> u8 {
+	4
+}
+
 fn default_liltoon_precull_factor() -> f32 {
 	2.0
+}
+
+fn default_hsvg() -> [f32; 4] {
+	[0.0, 1.0, 1.0, 1.0]
 }
 
 fn default_liltoon_alpha_destination_factor() -> f32 {
@@ -6881,6 +7463,67 @@ fn default_alpha_cutoff() -> f32 {
 	0.5
 }
 
+impl UnaMaterialPbr {
+	fn expression_value(&self, target: UnaExpressionMaterialTarget) -> [f32; 4] {
+		let rgb = |c: [f32; 3]| [c[0], c[1], c[2], 1.0];
+		let mtoon = |pick: fn(&UnaMtoonMaterial) -> [f32; 3]| rgb(self.mtoon.as_ref().map(pick).unwrap_or_default());
+		match target {
+			UnaExpressionMaterialTarget::Color => self.base_color_factor,
+			UnaExpressionMaterialTarget::EmissionColor => rgb(self.emissive_factor),
+			UnaExpressionMaterialTarget::ShadeColor => mtoon(|m| m.shade_color_factor),
+			UnaExpressionMaterialTarget::MatcapColor => mtoon(|m| m.matcap_factor),
+			UnaExpressionMaterialTarget::RimColor => mtoon(|m| m.parametric_rim_color_factor),
+			UnaExpressionMaterialTarget::OutlineColor => mtoon(|m| m.outline_color_factor),
+			UnaExpressionMaterialTarget::TextureTransform => self.uv_offset_scale,
+		}
+	}
+
+	/// Writes both the MToon source values and the UNToon values the renderer reads.
+	fn set_expression_value(&mut self, target: UnaExpressionMaterialTarget, value: [f32; 4]) {
+		let rgb = [value[0].max(0.0), value[1].max(0.0), value[2].max(0.0)];
+		match target {
+			UnaExpressionMaterialTarget::Color => {
+				self.base_color_factor = [rgb[0], rgb[1], rgb[2], value[3].clamp(0.0, 1.0)];
+				return;
+			}
+			UnaExpressionMaterialTarget::TextureTransform => {
+				self.uv_offset_scale = value;
+				return;
+			}
+			UnaExpressionMaterialTarget::EmissionColor => {
+				self.emissive_factor = rgb;
+				if let Some(toon) = &mut self.liltoon_like {
+					toon.emission.color_factor[..3].copy_from_slice(&rgb);
+				}
+				return;
+			}
+			_ => {}
+		}
+		let (Some(mtoon), Some(toon)) = (&mut self.mtoon, &mut self.liltoon_like) else {
+			return;
+		};
+		match target {
+			UnaExpressionMaterialTarget::ShadeColor => {
+				mtoon.shade_color_factor = rgb;
+				toon.shadow.color_factor = rgb;
+			}
+			UnaExpressionMaterialTarget::MatcapColor => {
+				mtoon.matcap_factor = rgb;
+				toon.matcap.color_factor = rgb;
+			}
+			UnaExpressionMaterialTarget::RimColor => {
+				mtoon.parametric_rim_color_factor = rgb;
+				toon.rim.color_factor[..3].copy_from_slice(&rgb);
+			}
+			UnaExpressionMaterialTarget::OutlineColor => {
+				mtoon.outline_color_factor = rgb;
+				toon.outline.color_factor[..3].copy_from_slice(&rgb);
+			}
+			_ => {}
+		}
+	}
+}
+
 impl Default for UnaMaterialPbr {
 	fn default() -> Self {
 		Self {
@@ -6903,6 +7546,7 @@ impl Default for UnaMaterialPbr {
 			uv_offset_scale: default_uv_offset_scale(),
 			mtoon: None,
 			liltoon_like: None,
+			alpha_by_expression: false,
 			unavatar_material: None,
 		}
 	}
@@ -7392,6 +8036,7 @@ mod tests {
 					morph_target_index: 0,
 					weight_scale: 1.0,
 				}],
+				..Default::default()
 			}],
 		};
 		let mut ew = UnaExpressionWeights::default();
@@ -7435,6 +8080,7 @@ mod tests {
 					morph_target_index: 0,
 					weight_scale: 1.0,
 				}],
+				..Default::default()
 			}],
 		};
 		let mut ew = UnaExpressionWeights::default();
@@ -8145,6 +8791,7 @@ mod tests {
 						stretch_motion: None,
 						max_stretch_samples: Vec::new(),
 						max_squish_samples: Vec::new(),
+						limit_rotation_samples: Vec::new(),
 						stretch_motion_samples: Vec::new(),
 					}),
 					interaction: Some(UnaDynamicsInteraction {
@@ -9295,6 +9942,33 @@ mod tests {
 	}
 
 	#[test]
+	fn runtime_node_path_preserves_root_variants_duplicates_and_empty_segments() {
+		let mut scene = UnaSceneSnapshot {
+			nodes: vec![
+				test_node(vec![1, 2, 3]),
+				test_node(vec![]),
+				test_node(vec![]),
+				test_node(vec![4]),
+				test_node(vec![]),
+			],
+			roots: vec![0],
+			..Default::default()
+		};
+		for (node, name) in scene.nodes.iter_mut().zip(["root", "hat", "hat", "", "a/b"]) {
+			node.name = Some(name.into());
+		}
+		for (path, expected) in [
+			("hat", Some(2)),
+			("root/hat", Some(2)),
+			("root//a/b", Some(4)),
+			("a/b", Some(4)),
+			("ha", None),
+		] {
+			assert_eq!(runtime_scene_node_at_path(&scene, path), expected);
+		}
+	}
+
+	#[test]
 	fn runtime_action_condition_checks_active_parent_nodes() {
 		let mut scene = UnaSceneSnapshot {
 			nodes: vec![test_node(vec![1]), test_node(Vec::new())],
@@ -9907,7 +10581,7 @@ mod tests {
 		let compat = UnaLilToonLikeMaterial::from_mtoon_compat(&mtoon, [0.1, 0.2, 0.3], Some(17));
 
 		assert_eq!(compat.shadow.color_texture_index, Some(10));
-		assert_eq!(compat.shadow.strength_mask_texture_index, Some(11));
+		assert_eq!(compat.shadow.strength_mask_texture_index, None);
 		assert_eq!(compat.matcap.texture_index, Some(12));
 		assert_eq!(compat.rim.texture_index, Some(13));
 		assert_eq!(compat.reflection.cube_texture_index, Some(14));
@@ -9915,6 +10589,83 @@ mod tests {
 		assert_eq!(compat.main_color.uv_animation_mask_texture_index, Some(16));
 		assert_eq!(compat.main_color.main_uv_scroll_rotate_factor, [0.25, -0.5, 0.75, 0.0]);
 		assert_eq!(compat.emission.texture_index, Some(17));
+	}
+
+	#[test]
+	fn mtoon_from_a_vrm_keeps_the_values_lil_toon_has_no_place_for() {
+		let mtoon = UnaMtoonMaterial {
+			version: Some(UnaMtoonVersion::V1),
+			shading_shift_texture_index: Some(3),
+			shading_shift_texture_scale: 0.4,
+			parametric_rim_lift_factor: 0.1,
+			gi_equalization_factor: 0.7,
+			outline_width_mode: UnaMtoonOutlineWidthMode::ScreenCoordinates,
+			..Default::default()
+		};
+		let toon = UnaLilToonLikeMaterial::from_mtoon_compat(&mtoon, [0.0; 3], None);
+		assert_eq!(toon.shadow.strength_mask_texture_index, Some(3));
+		assert_eq!((toon.rim.enabled_factor, toon.emission.enabled_factor), (1.0, 1.0));
+		assert_eq!(
+			toon.mtoon,
+			Some(UnaMtoonShading {
+				version: UnaMtoonVersion::V1,
+				rim_lift_factor: 0.1,
+				gi_equalization_factor: 0.7,
+				shade_texture_factor: 0.4,
+				light_color_attenuation_factor: 0.0,
+				outline_in_screen: true,
+				outline_max_distance: None,
+			})
+		);
+		let elsewhere = UnaMtoonMaterial { version: None, ..mtoon };
+		assert_eq!(UnaLilToonLikeMaterial::from_mtoon_compat(&elsewhere, [0.0; 3], None).mtoon, None);
+	}
+
+	#[test]
+	fn mtoon_compat_maps_toony_shift_and_avoids_double_multiply_or_border_tint() {
+		let eps = 1e-5;
+		let default_compat = UnaLilToonLikeMaterial::from_mtoon_compat(
+			&UnaMtoonMaterial {
+				shading_toony_factor: 0.9,
+				shading_shift_factor: 0.0,
+				gi_equalization_factor: 0.9,
+				..Default::default()
+			},
+			[0.0; 3],
+			None,
+		);
+		assert!((default_compat.shadow.border_factor - 0.5).abs() < eps);
+		assert!((default_compat.shadow.blur_factor - 0.1).abs() < eps);
+		assert_eq!(default_compat.shadow.main_strength_factor, 0.0);
+		assert_eq!(default_compat.shadow.border_range_factor, 0.0);
+		assert_eq!(default_compat.shadow.border_color_factor, [0.0, 0.0, 0.0]);
+
+		let soft_compat = UnaLilToonLikeMaterial::from_mtoon_compat(
+			&UnaMtoonMaterial {
+				shading_toony_factor: 0.1,
+				shading_shift_factor: -0.15,
+				gi_equalization_factor: 0.9,
+				..Default::default()
+			},
+			[0.0; 3],
+			None,
+		);
+		assert!((soft_compat.shadow.border_factor - 0.575).abs() < eps);
+		assert!((soft_compat.shadow.blur_factor - 0.9).abs() < eps);
+		assert_eq!(soft_compat.shadow.main_strength_factor, 0.0);
+		assert_eq!(soft_compat.shadow.border_color_factor, [0.0, 0.0, 0.0]);
+
+		let shifted_compat = UnaLilToonLikeMaterial::from_mtoon_compat(
+			&UnaMtoonMaterial {
+				shading_toony_factor: 0.5,
+				shading_shift_factor: 0.4,
+				..Default::default()
+			},
+			[0.0; 3],
+			None,
+		);
+		assert!((shifted_compat.shadow.border_factor - 0.3).abs() < eps);
+		assert!((shifted_compat.shadow.blur_factor - 0.5).abs() < eps);
 	}
 
 	#[test]
@@ -10187,5 +10938,44 @@ mod tests {
 		assert_eq!(d[0]["text"], "loaded");
 		assert_eq!(d[1]["severity"], "warning");
 		assert_eq!(d[1]["text"], "partial");
+	}
+
+	#[test]
+	fn expression_material_binds_add_up_from_the_resting_value() {
+		let mtoon = UnaMtoonMaterial {
+			shade_color_factor: [0.5, 0.5, 0.5],
+			..Default::default()
+		};
+		let rest = UnaMaterialPbr {
+			base_color_factor: [1.0, 1.0, 1.0, 0.0],
+			liltoon_like: Some(UnaLilToonLikeMaterial::from_mtoon_compat(&mtoon, [0.0; 3], None)),
+			mtoon: Some(mtoon),
+			..Default::default()
+		};
+		let bind = |target, value| UnaExpressionMaterialBind {
+			material_index: 0,
+			target,
+			value,
+		};
+		use UnaExpressionMaterialTarget::*;
+		let mut moved = rest.clone();
+		apply_expression_material_binds(
+			&mut moved,
+			[
+				(bind(Color, [1.0, 0.0, 0.0, 1.0]), 0.5),
+				(bind(Color, [0.0, 1.0, 1.0, 0.0]), 0.25),
+				(bind(ShadeColor, [1.0, 0.5, 0.0, 1.0]), 1.0),
+				(bind(EmissionColor, [2.0, 0.0, 0.0, 1.0]), 1.0),
+				(bind(TextureTransform, [0.5, 0.0, 1.0, 1.0]), 0.5),
+			],
+		);
+		assert_eq!(moved.base_color_factor, [0.75, 0.5, 0.5, 0.5]);
+		assert_eq!(moved.uv_offset_scale, [0.25, 0.0, 1.0, 1.0]);
+		let toon = moved.liltoon_like.as_ref().unwrap();
+		assert_eq!(toon.shadow.color_factor, [1.0, 0.5, 0.0]);
+		assert_eq!(toon.emission.color_factor, [2.0, 0.0, 0.0, 1.0]);
+		let mut still = rest.clone();
+		apply_expression_material_binds(&mut still, [(bind(Color, [0.0; 4]), 0.0)]);
+		assert_eq!(still, rest);
 	}
 }

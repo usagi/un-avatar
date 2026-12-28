@@ -1,5 +1,8 @@
 //! UN Avatar workspace 用 xtask。`cargo xtask ci` 等を拡張する。
 
+mod unpm;
+mod unpm_pack;
+
 use std::{
 	collections::{BTreeMap, BTreeSet},
 	env, fs,
@@ -1148,6 +1151,17 @@ fn run_cargo_with_spout_env(repo: &Path, args: &[&str], extra_envs: &[(&str, &st
 		})
 }
 
+/// Point a build at the prepared Spout2 SDK.
+fn set_spout_env(repo: &Path, command: &mut Command) -> anyhow::Result<()> {
+	use anyhow::Context;
+	let lib = spout2_link_lib_dir(repo).context("Spout.lib not found; run `cargo xtask spout2`")?;
+	command
+		.env("SPOUT2_SDK_DIR", spout2_source_dir(repo).join("SPOUTSDK").join("SpoutGL"))
+		.env("SPOUT2_LIB_DIR", lib);
+	add_spout_runtime_env_if_available(repo, command);
+	Ok(())
+}
+
 fn add_spout_runtime_env_if_available(repo: &Path, command: &mut Command) {
 	if !spout2_dev_available(repo) {
 		return;
@@ -1836,11 +1850,6 @@ fn run_unphysics_response_audit_one(
 					.get("average_bounce_response")
 					.and_then(serde_json::Value::as_f64)
 					.unwrap_or(0.0);
-				let damping = mode
-					.get("average_damping_half_life_ms")
-					.and_then(serde_json::Value::as_f64)
-					.map(|value| format!("{value:.1}"))
-					.unwrap_or_else(|| "-".to_string());
 				let categories = json_array(mode, "categories");
 				let groups = json_array(mode, "groups");
 				let category_count = mode.get("category_count").and_then(serde_json::Value::as_u64).unwrap_or(0);
@@ -1850,7 +1859,7 @@ fn run_unphysics_response_audit_one(
 				let top_group = response_audit_top_group_label(groups);
 				let top_visual_group = response_audit_top_visual_group_label(groups);
 				let top_nonvisual_group = response_audit_top_nonvisual_group_label(groups);
-				format!("{name}:categories={category_count},rest={rest:.3},shape={shape:.3},bounce={bounce:.3},damp={damping},motion={motion:.3},top={top_category},top_visual={top_visual_category},top_nonvisual={top_nonvisual_category},top_group={top_group},top_visual_group={top_visual_group},top_nonvisual_group={top_nonvisual_group}")
+				format!("{name}:categories={category_count},rest={rest:.3},shape={shape:.3},bounce={bounce:.3},motion={motion:.3},top={top_category},top_visual={top_visual_category},top_nonvisual={top_nonvisual_category},top_group={top_group},top_visual_group={top_visual_group},top_nonvisual_group={top_nonvisual_group}")
 			})
 			.unwrap_or_else(|| format!("{name}:missing"))
 	};
@@ -5277,7 +5286,7 @@ fn print_unphysics_response_audit_usage() {
 	UNPhysics / UNDynamics runtime response が soft/firm profile override で実際に変化するか検査する。\n\
 	引数なしでは target/tmp/usagi.unavatar、target/tmp/blanca.unavatar、target/tmp/mizuki.unavatar を検査する。\n\
 	--wardrobe-set 指定時は wardrobe id が代表モデル間で共有されるとは限らないため、対象 avatar path を明示する。\n\
-	内部では un-avatar dynamics-response-audit --require-override-effect --json を実行し、rest_response / shape_preservation / bounce_response / damping_half_life_ms / motion_coupling が分離しない場合は失敗する。\n\
+	内部では un-avatar dynamics-response-audit --require-override-effect --json を実行し、rest_response / bounce_response / motion_coupling / stretch_range の倍率が効かない場合は失敗する。\n\
 	summary は mode ごとの category count と joint_count 最大 category を top として出し、wardrobe scope 後の response 偏りを読む。\n\
 	--require-visual-response-evidence は active response group があるのに weighted visible skin joint / visible mesh subtree evidence が 0 の場合を失敗にする opt-in gate。"
 	);
@@ -5294,7 +5303,7 @@ fn print_unphysics_motion_audit_usage() {
 
 fn print_unphysics_motion_trace_audit_usage() {
 	eprintln!(
-		"cargo xtask unphysics-motion-trace-audit [--wardrobe-set <SET_ID>] [--include-short-recovery] [--require-no-visible-findings] [--require-known-finding-visibility] [--frames <n>] [--recovery-frames <n>] [--tuning authored|soft|firm|rest-low|rest-high|shape-low|shape-high|bounce-low|bounce-high|follow-low|follow-high|gravity-off|gravity-low|gravity-high|stretch-off|stretch-low|stretch-high|damping-long|damping-short] [avatar.unavatar ...]\n\
+		"cargo xtask unphysics-motion-trace-audit [--wardrobe-set <SET_ID>] [--include-short-recovery] [--require-no-visible-findings] [--require-known-finding-visibility] [--frames <n>] [--recovery-frames <n>] [--tuning authored|soft|firm|rest-low|rest-high|bounce-low|bounce-high|follow-low|follow-high|gravity-off|gravity-low|gravity-high|stretch-off|stretch-low|stretch-high|swing-long|swing-short] [avatar.unavatar ...]\n\
 	\n\
 	current Unity Exporter で出力した .unavatar に簡易root rotation motionを流し、カテゴリ別/group別 lag と回復を検査する。\n\
 	--wardrobe-set 指定時は wardrobe id が代表モデル間で共有されるとは限らないため、対象 avatar path を明示する。\n\
@@ -5312,7 +5321,7 @@ fn print_unphysics_motion_trace_audit_usage() {
 
 fn print_unphysics_vertex_probe_audit_usage() {
 	eprintln!(
-		"cargo xtask unphysics-vertex-probe-audit [--wardrobe-set <SET_ID>] [--node-contains <TEXT>] [--settle-frames <n>] [--tuning authored|soft|firm|rest-low|rest-high|shape-low|shape-high|bounce-low|bounce-high|follow-low|follow-high|gravity-off|gravity-low|gravity-high|stretch-off|stretch-low|stretch-high|damping-long|damping-short] [--apply-mesh-cloth-assist] [--ignore-authored-colliders] [--require-mesh-cloth-assist-changes] [--require-collision-projections] [--require-probe-collision-projections] [--require-collision-projection-sources] [--require-collision-projection-paths] [--require-collider-summaries] [--require-probe-collider-candidates] [--require-projecting-collider-summaries] [avatar.unavatar ...]\n\
+		"cargo xtask unphysics-vertex-probe-audit [--wardrobe-set <SET_ID>] [--node-contains <TEXT>] [--settle-frames <n>] [--tuning authored|soft|firm|rest-low|rest-high|bounce-low|bounce-high|follow-low|follow-high|gravity-off|gravity-low|gravity-high|stretch-off|stretch-low|stretch-high|swing-long|swing-short] [--apply-mesh-cloth-assist] [--ignore-authored-colliders] [--require-mesh-cloth-assist-changes] [--require-collision-projections] [--require-probe-collision-projections] [--require-collision-projection-sources] [--require-collision-projection-paths] [--require-collider-summaries] [--require-probe-collider-candidates] [--require-projecting-collider-summaries] [avatar.unavatar ...]\n\
 	\n\
 	dynamics-vertex-probe を JSON で実行し、runtime collider count、mesh cloth assist 変更頂点数、collision projection 件数、probe 対象 mesh の dynamic source に限定した projection 件数、probe source 限定 collider summary / penetrating summary / projecting summary 件数、projection source 種類数、projection collider path 数、collider summary 件数、projection 付き collider summary 件数、projection_count 最大 collider path、probe source 限定の最近接 candidate collider path を一行に要約する。\n\
 	--wardrobe-set 指定時は wardrobe id が代表モデル間で共有されるとは限らないため、対象 avatar path を明示する。\n\
@@ -5457,6 +5466,11 @@ fn retarget_body_frame(bone: HumanoidBone, rotation: Quat) -> UNMotionFrame {
 	frame
 }
 
+/// The finger samples of this audit are written in the axes of UNMF 1, which negate x and y.
+fn finger_from_unmf1(rotation: Quat) -> Quat {
+	Quat::from_xyzw(-rotation.x, -rotation.y, rotation.z, rotation.w)
+}
+
 fn retarget_finger_frame(
 	side_prefix: &str,
 	finger: Finger,
@@ -5470,7 +5484,11 @@ fn retarget_finger_frame(
 		identity_transform_sample(),
 	];
 	if let Some(joint) = joints.get_mut(joint_index) {
-		*joint = rotation_transform_sample(rotation);
+		*joint = rotation_transform_sample(if coordinate_space == CoordinateSpace::UNMotion {
+			finger_from_unmf1(rotation)
+		} else {
+			rotation
+		});
 	}
 	let hand = HandMotion {
 		tracking_state: TrackingState::Valid,
@@ -5518,11 +5536,13 @@ fn retarget_full_thumb_unmotion_curl_frame(side_prefix: &str, curl: f32) -> UNMo
 		wrist: None,
 		fingers: vec![FingerPose {
 			finger: Finger::Thumb,
-			joints: vec![
-				rotation_transform_sample(Quat::from_euler(EulerRot::XYZ, 0.0, yaw, side * curl.min(0.61))),
-				rotation_transform_sample(Quat::from_rotation_y(side * (curl * 1.57).min(1.57))),
-				rotation_transform_sample(Quat::from_rotation_y(side * (curl * 0.70).min(0.70))),
-			],
+			joints: [
+				Quat::from_euler(EulerRot::XYZ, 0.0, yaw, side * curl.min(0.61)),
+				Quat::from_rotation_y(side * (curl * 1.57).min(1.57)),
+				Quat::from_rotation_y(side * (curl * 0.70).min(0.70)),
+			]
+			.map(|q| rotation_transform_sample(finger_from_unmf1(q)))
+			.into(),
 			confidence: 1.0,
 		}],
 	};
@@ -6417,7 +6437,20 @@ fn main() {
 		"unity-exporter-package" => run_unity_exporter_package(repo, args),
 		"unity-exporter-vcc" => run_unity_exporter_vcc(repo, args),
 		"package" => run_package(repo, args),
-		"release-package" | "make-release-package" => run_release_package(repo, args),
+		"release-package" | "make-release-package" => match unpm_pack::previous_window(args.map(Into::into).collect()) {
+			Ok(args) => run_release_package(repo, args.into_iter().map(|a| a.to_string_lossy().into_owned())),
+			Err(err) => {
+				eprintln!("release-package: {err:#}");
+				false
+			}
+		},
+		"make-unpm-package" => match unpm::make_unpm_package(repo, args.map(Into::into).collect()) {
+			Ok(()) => true,
+			Err(err) => {
+				eprintln!("make-unpm-package failed: {err:#}");
+				false
+			}
+		},
 		"release-audit" => run_release_audit(repo, args),
 		"ci" => {
 			run_supervisor_frontend_ci(repo)
@@ -6443,6 +6476,27 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn portable_exporter_and_supervisor_versions_match_workspace() {
+		let repo = repo_root();
+		let version = default_package_version(repo).expect("workspace version");
+		for path in [
+			"unity/un-avatar-unity-exporter/package.json",
+			"apps/un-avatar-supervisor/package.json",
+			"apps/un-avatar-supervisor/package-lock.json",
+		] {
+			let manifest: serde_json::Value = serde_json::from_slice(&fs::read(repo.join(path)).unwrap()).unwrap();
+			assert_eq!(manifest["version"].as_str(), Some(version.as_str()), "{path}");
+			if path.ends_with("package-lock.json") {
+				assert_eq!(
+					manifest["packages"][""]["version"].as_str(),
+					Some(version.as_str()),
+					"locked supervisor version"
+				);
+			}
+		}
+	}
+
 	#[test]
 	fn package_build_root_is_explicit_and_defaults_compatibly() {
 		let repo = std::path::Path::new("workspace");

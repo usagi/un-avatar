@@ -26,6 +26,8 @@
 	let draftSubscriptions = subscriptionsFromSetting();
 	let queuedSubscriptions: { values: UnmotionZenohSubscriptionSetting[]; update: typeof onUpdateSettingValue } | null = null;
 	let saveRunning = false;
+	let addedIndex: number | null = null;
+	let rows: HTMLDivElement;
 
 	$: if (setting.unmotion_zenoh_subscriptions !== sourceSubscriptions && !saveRunning && queuedSubscriptions === null) {
 		sourceSubscriptions = setting.unmotion_zenoh_subscriptions;
@@ -52,6 +54,17 @@
 			await tick();
 			sourceSubscriptions = setting.unmotion_zenoh_subscriptions;
 			draftSubscriptions = subscriptionsFromSetting();
+			const index = addedIndex;
+			addedIndex = null;
+			if (index !== null) {
+				await tick();
+				const input = rows?.children[index]?.querySelector<HTMLInputElement>(".unmfz-subscription-primary input");
+				if (input && !input.disabled && (document.activeElement === document.body || document.activeElement?.classList.contains("unmfz-add"))) {
+					input.scrollIntoView({block: "center"});
+					input.focus({preventScroll: true});
+					input.select();
+				}
+			}
 		}
 	}
 
@@ -60,6 +73,7 @@
 	}
 
 	function addSubscription(): void {
+		addedIndex = draftSubscriptions.length;
 		saveSubscriptions([...draftSubscriptions, defaultSubscription()]);
 	}
 
@@ -74,6 +88,7 @@
 		<label class="profile-channel-heading" data-hint={$_(UNMOTION_CHANNEL_CONFIG.headingHintKey)}>
 			<input
 				type="checkbox"
+				id="setup-unmf-receiver"
 				checked={setting.motion_unmotion_enabled}
 				onchange={(event) =>
 					onUpdateSettingValue(UNMOTION_CHANNEL_CONFIG.enabledField, (event.currentTarget as HTMLInputElement).checked)}
@@ -90,7 +105,7 @@
 		>
 	</div>
 
-	<div class="unmfz-subscriptions">
+	<div class="unmfz-subscriptions" bind:this={rows}>
 		{#each draftSubscriptions as subscription, index (subscription)}
 			<div class="unmfz-subscription-row">
 				<div class="unmfz-subscription-primary">

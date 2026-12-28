@@ -41,3 +41,9 @@ test("all existing profile sections are reachable and focusable", async () => {
 		assert.match(component, new RegExp(`<section[^>]*tabindex="-1"[^>]*data-profile-section="${id}"`));
 	}
 });
+
+test("lip sync searches preserve the existing destination", () => {
+	for (const query of ["モーション入力", "トラッキング", "口パク", "声で口を動かす", "リップシンク", "マイク 単独", "ＭＩＣＲＯＰＨＯＮＥ"]) {
+		assert.deepEqual(findAvatarFeatures(query).map((f) => f.id), ["motion"]);
+	}
+});
