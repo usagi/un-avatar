@@ -927,6 +927,7 @@ fn resize_rgba_to_max_dimension(rgba: Vec<u8>, width: u32, height: u32, max_dime
 	(new_width, new_height, resized.into_raw())
 }
 
+const PACKED_TEXTURE_MAGIC: &[u8; 8] = b"UNATXC2\0";
 const PROCESSED_TEXTURE_CACHE_MAGIC: &[u8; 8] = b"UNATXC1\0";
 const PROCESSED_TEXTURE_CACHE_VERSION: u64 = 7;
 // v2 (2026-05-14): 圧縮 mip の width/height を block 整列 (4 の倍数) サイズで記録するよう変更。
@@ -1093,12 +1094,14 @@ fn write_u64_le(writer: &mut impl Write, value: u64) -> std::io::Result<()> {
 }
 
 fn cache_temp_path(path: &Path) -> PathBuf {
+	static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+	let seq = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 	let stamp = SystemTime::now()
 		.duration_since(UNIX_EPOCH)
 		.map(|duration| duration.as_nanos())
 		.unwrap_or(0);
 	let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("cache");
-	path.with_file_name(format!("{file_name}.{}.{}.tmp", std::process::id(), stamp))
+	path.with_file_name(format!("{file_name}.{}.{seq}.{}.tmp", std::process::id(), stamp))
 }
 
 fn write_cache_file(path: &Path, write_contents: impl FnOnce(&mut BufWriter<fs::File>) -> std::io::Result<()>) -> bool {
@@ -1119,17 +1122,16 @@ fn write_cache_file(path: &Path, write_contents: impl FnOnce(&mut BufWriter<fs::
 	if fs::rename(&temp_path, path).is_ok() {
 		return true;
 	}
-	let _ = fs::remove_file(path);
-	let renamed = fs::rename(&temp_path, path).is_ok();
-	if !renamed {
-		let _ = fs::remove_file(&temp_path);
-	}
-	renamed
+	// Do not unlink a cache entry another renderer may have just published.
+	let _ = fs::remove_file(&temp_path);
+	false
 }
 
 fn read_processed_texture_cache(path: &Path, key: u64) -> Option<(ProcessedTexture, u64)> {
 	let mut file = BufReader::with_capacity(TEXTURE_CACHE_READ_BUFFER_BYTES, fs::File::open(path).ok()?);
-	if &read_exact_array::<8>(&mut file)? != PROCESSED_TEXTURE_CACHE_MAGIC {
+	let magic = read_exact_array::<8>(&mut file)?;
+	let packed = &magic == PACKED_TEXTURE_MAGIC;
+	if !packed && &magic != PROCESSED_TEXTURE_CACHE_MAGIC {
 		return None;
 	}
 	if read_u64_le(&mut file)? != key {
@@ -1143,24 +1145,39 @@ fn read_processed_texture_cache(path: &Path, key: u64) -> Option<(ProcessedTextu
 	}
 	let mut mips = Vec::with_capacity(mip_count);
 	let mut read_bytes = 0u64;
-	for _ in 0..mip_count {
+	if width > 16384 || height > 16384 || mip_count > mip_level_count(width, height) as usize {
+		return None;
+	}
+	let mut remaining = file.get_ref().metadata().ok()?.len().checked_sub(28)?;
+	for level in 0..mip_count {
 		let mip_width = read_u32_le(&mut file)?.max(1);
 		let mip_height = read_u32_le(&mut file)?.max(1);
-		let len = read_u64_le(&mut file)? as usize;
-		let expected = (mip_width as usize).checked_mul(mip_height as usize)?.checked_mul(4)?;
-		if len != expected {
+		if mip_width != (width >> level).max(1) || mip_height != (height >> level).max(1) {
 			return None;
 		}
-		let data = read_exact_vec(&mut file, len)?;
+		let len = usize::try_from(read_u64_le(&mut file)?).ok()?;
+		let expected = (mip_width as usize).checked_mul(mip_height as usize)?.checked_mul(4)?;
+		if len > expected || len == 0 || (!packed && len != expected) {
+			return None;
+		}
+		remaining = remaining.checked_sub(16 + len as u64)?;
+		let mut data = read_exact_vec(&mut file, len)?;
+		if len < expected {
+			let mut decoded = vec![0; expected];
+			if lz4_flex::block::decompress_into(&data, &mut decoded).ok()? != expected {
+				return None;
+			}
+			data = decoded;
+		}
 		read_bytes = read_bytes.saturating_add(len as u64);
 		mips.push((mip_width, mip_height, data));
 	}
-	Some((ProcessedTexture { width, height, mips }, read_bytes))
+	(remaining == 0).then_some((ProcessedTexture { width, height, mips }, read_bytes))
 }
 
 fn write_processed_texture_cache(path: &Path, key: u64, texture: &ProcessedTexture) -> bool {
 	write_cache_file(path, |writer| {
-		writer.write_all(PROCESSED_TEXTURE_CACHE_MAGIC)?;
+		writer.write_all(PACKED_TEXTURE_MAGIC)?;
 		write_u64_le(writer, key)?;
 		write_u32_le(writer, texture.width)?;
 		write_u32_le(writer, texture.height)?;
@@ -1168,8 +1185,11 @@ fn write_processed_texture_cache(path: &Path, key: u64, texture: &ProcessedTextu
 		for (width, height, data) in &texture.mips {
 			write_u32_le(writer, *width)?;
 			write_u32_le(writer, *height)?;
-			write_u64_le(writer, data.len() as u64)?;
-			writer.write_all(data)?;
+			// A raw block is unambiguous: its length matches the RGBA dimensions.
+			let packed = (data.len() >= 4096).then(|| lz4_flex::block::compress(data));
+			let bytes = packed.as_ref().filter(|v| v.len() < data.len()).unwrap_or(data);
+			write_u64_le(writer, bytes.len() as u64)?;
+			writer.write_all(bytes)?;
 		}
 		Ok(())
 	})
@@ -1268,8 +1288,9 @@ pub(crate) fn load_or_build_processed_texture(
 	key: u64,
 ) -> (ProcessedTexture, TextureCacheEvent) {
 	load_or_build_processed_texture_with_rgba(width, height, max_dimension, role, mipmap_filter, cache_enabled, key, || {
-		Cow::Borrowed(rgba)
+		Some(Cow::Borrowed(rgba))
 	})
+	.expect("borrowed pixels are available")
 }
 
 pub(crate) fn load_or_build_processed_texture_with_rgba<'a>(
@@ -1280,26 +1301,19 @@ pub(crate) fn load_or_build_processed_texture_with_rgba<'a>(
 	mipmap_filter: TextureMipmapFilter,
 	cache_enabled: bool,
 	key: u64,
-	rgba: impl FnOnce() -> Cow<'a, [u8]>,
-) -> (ProcessedTexture, TextureCacheEvent) {
-	if !cache_enabled {
-		let rgba = rgba();
-		return (
+	rgba: impl FnOnce() -> Option<Cow<'a, [u8]>>,
+) -> Option<(ProcessedTexture, TextureCacheEvent)> {
+	let Some(cache_dir) = processed_texture_cache_dir().filter(|_| cache_enabled) else {
+		let rgba = rgba()?;
+		return Some((
 			build_processed_texture(rgba.as_ref(), width, height, max_dimension, role, mipmap_filter),
 			TextureCacheEvent::DISABLED,
-		);
-	}
-	let Some(cache_dir) = processed_texture_cache_dir() else {
-		let rgba = rgba();
-		return (
-			build_processed_texture(rgba.as_ref(), width, height, max_dimension, role, mipmap_filter),
-			TextureCacheEvent::DISABLED,
-		);
+		));
 	};
 	let path = cache_dir.join(format!("{key:016x}.utxc"));
 	let read_started = Instant::now();
 	if let Some((texture, read_bytes)) = read_processed_texture_cache(&path, key) {
-		return (
+		return Some((
 			texture,
 			TextureCacheEvent {
 				hit: true,
@@ -1308,21 +1322,22 @@ pub(crate) fn load_or_build_processed_texture_with_rgba<'a>(
 				read_elapsed: read_started.elapsed(),
 				read_bytes,
 			},
-		);
+		));
 	}
-	let rgba = rgba();
+	let read_elapsed = read_started.elapsed();
+	let rgba = rgba()?;
 	let texture = build_processed_texture(rgba.as_ref(), width, height, max_dimension, role, mipmap_filter);
 	let write = write_processed_texture_cache(&path, key, &texture);
-	(
+	Some((
 		texture,
 		TextureCacheEvent {
 			hit: false,
 			miss: true,
 			write,
-			read_elapsed: read_started.elapsed(),
+			read_elapsed,
 			read_bytes: 0,
 		},
-	)
+	))
 }
 
 pub(crate) fn compression_preference_for_role(
@@ -2558,6 +2573,38 @@ mod tests {
 
 		assert_eq!(payload.kind.cache_tag(), TextureUploadKind::Bc7Unorm.cache_tag());
 		assert_eq!(payload.mips[0].data.len(), 16);
+	}
+
+	#[test]
+	fn legacy_rgba_cache_is_readable() {
+		let path = std::env::temp_dir().join(format!("una-legacy-{}.utxc", std::process::id()));
+		let mut bytes = PROCESSED_TEXTURE_CACHE_MAGIC.to_vec();
+		bytes.extend(93u64.to_le_bytes());
+		for _ in 0..5 {
+			bytes.extend(1u32.to_le_bytes());
+		}
+		bytes.extend(4u64.to_le_bytes());
+		bytes.extend([10, 20, 30, 255]);
+		fs::write(&path, bytes).unwrap();
+		assert_eq!(
+			read_processed_texture_cache(&path, 93).unwrap().0.mips[0],
+			(1, 1, vec![10, 20, 30, 255])
+		);
+		fs::remove_file(path).unwrap();
+	}
+
+	#[test]
+	fn packed_cache_is_lossless_and_rejects_truncation() {
+		let path = std::env::temp_dir().join(format!("una-packed-{}.utxc", std::process::id()));
+		let rgba = vec![43; 256 * 256 * 4];
+		let texture = build_processed_texture(&rgba, 256, 256, None, TextureRole::GenericColor, TextureMipmapFilter::Box2x2);
+		assert!(write_processed_texture_cache(&path, 123, &texture));
+		let (read, bytes) = read_processed_texture_cache(&path, 123).unwrap();
+		assert_eq!(read.mips, texture.mips);
+		assert!(bytes < rgba.len() as u64 / 2);
+		fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(90).unwrap();
+		assert!(read_processed_texture_cache(&path, 123).is_none());
+		fs::remove_file(path).unwrap();
 	}
 
 	#[test]

@@ -27,6 +27,7 @@ name = "bcn-bench"
 path = "src/bin/bcn_bench.rs"
 
 [dependencies]
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 un-motion-frame-link = { version = "=0.1.0" }
 una-link = { path = "../../adapters/unlink", version = "=0.1.0" }
 unuit = { workspace = true, features = ["controls"] }

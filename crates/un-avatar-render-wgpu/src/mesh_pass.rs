@@ -35,12 +35,12 @@ use crate::skin_tone::{
 	skin_tone_texture_kinds_for_scene,
 };
 use crate::texture_pipeline::{
-	GpuTextureCompressionContext, SourceTextureUpload, TextureCacheEvent, TextureRole, TextureUploadKind, TextureUploadPayload,
-	compressed_cache_lookup_from_source, compressed_cache_lookup_from_source_metadata, compressed_upload_kind_for_texture,
-	compression_preference_for_role, create_vulkan_gpu_texture_compression_context, estimated_processed_mip_count,
-	load_or_build_processed_texture, load_or_build_processed_texture_with_rgba, mip_level_count, processed_texture_cache_path_from_key,
-	read_compressed_texture_cache, source_texture_upload, texture_cache_key, texture_cache_key_from_source_metadata,
-	texture_upload_payload,
+	CompressedTextureCacheLookup, GpuTextureCompressionContext, ProcessedTexture, SourceTextureUpload, TextureCacheEvent, TextureRole,
+	TextureUploadKind, TextureUploadPayload, compressed_cache_lookup_from_source, compressed_cache_lookup_from_source_metadata,
+	compressed_upload_kind_for_texture, compression_preference_for_role, create_vulkan_gpu_texture_compression_context,
+	estimated_processed_mip_count, load_or_build_processed_texture, load_or_build_processed_texture_with_rgba, mip_level_count,
+	processed_texture_cache_path_from_key, read_compressed_texture_cache, source_texture_upload, texture_cache_key,
+	texture_cache_key_from_source_metadata, texture_upload_payload,
 };
 use crate::{
 	BlockCompressionEncoder, TextureCompressionAdvancedOptions, TextureCompressionMode, TextureCompressionPreference, TextureMipmapFilter,
@@ -3412,6 +3412,24 @@ fn build_lazy_scene_image_texture_upload(
 ) -> Option<SceneImageTextureUpload> {
 	let image = scene.images.get(lazy.image_index)?;
 	let source_metadata = scene.image_sources.get(lazy.image_index).and_then(Option::as_ref);
+	if is_deferred_scene_image_placeholder(image)
+		&& let Some(source) = source_metadata.filter(|s| source_has_lazy_encoded_bytes(s))
+		&& let (Some(w @ 1..), Some(h @ 1..)) = (source.width, source.height)
+	{
+		let (prepared, _) = prepare_encoded_image(
+			source,
+			w,
+			h,
+			lazy.role,
+			lazy.texture_max_dimension,
+			lazy.mipmap_filter,
+			lazy.processed_texture_cache,
+			lazy.texture_compression,
+			&lazy.texture_compression_advanced,
+			lazy.texture_compression_bc_supported,
+		)?;
+		return finish_lazy_image(prepared, source_metadata, lazy, gpu_texture_compression);
+	}
 	let decoded_source;
 	let upload_image = if let Some(decoded) = source_metadata.and_then(decode_encoded_source_image) {
 		decoded_source = decoded;
@@ -3455,7 +3473,7 @@ pub(crate) fn decode_encoded_source_image(source: &UnaImageSourceMetadata) -> Op
 		};
 		file_bytes.as_slice()
 	};
-	let decoded = image::load_from_memory(bytes).ok()?.to_rgba8();
+	let decoded = image::load_from_memory(bytes).ok()?.into_rgba8();
 	let (width, height) = decoded.dimensions();
 	Some(UnaImageRgba {
 		width,
@@ -5209,8 +5227,8 @@ fn build_scene_image_texture_upload(
 		read_compressed_texture_cache(&lookup.path, lookup.key, lookup.kind)
 			.map(|payload| (payload, lookup.processed_width, lookup.processed_height))
 	});
-	let (payload, processed_w, processed_h) = if let Some((payload, processed_w, processed_h)) = compressed_cache_hit {
-		(payload, processed_w, processed_h)
+	let prepared = if let Some((payload, w, h)) = compressed_cache_hit {
+		PreparedImage::Cached(payload, w, h)
 	} else {
 		let (processed, _) = load_or_build_processed_texture(
 			rgba,
@@ -5222,35 +5240,110 @@ fn build_scene_image_texture_upload(
 			lazy.processed_texture_cache,
 			source_key,
 		);
-		let processed_w = processed.width;
-		let processed_h = processed.height;
-		if lazy.gpu_texture_compression_enabled
-			&& gpu_texture_compression.is_none()
-			&& compressed_upload_kind_for_texture(
-				&processed,
+		PreparedImage::Pixels(processed, TextureCacheEvent::DISABLED, compressed_cache_lookup)
+	};
+	finish_lazy_image(prepared, source_metadata, lazy, gpu_texture_compression)
+}
+
+enum PreparedImage {
+	Cached(TextureUploadPayload, u32, u32),
+	Pixels(ProcessedTexture, TextureCacheEvent, Option<CompressedTextureCacheLookup>),
+}
+#[allow(clippy::too_many_arguments)]
+fn prepare_encoded_image(
+	source: &UnaImageSourceMetadata,
+	w: u32,
+	h: u32,
+	role: TextureRole,
+	texture_max_dimension: Option<u32>,
+	mipmap_filter: TextureMipmapFilter,
+	processed_texture_cache: bool,
+	texture_compression: TextureCompressionMode,
+	texture_compression_advanced: &TextureCompressionAdvancedOptions,
+	texture_compression_bc_supported: bool,
+) -> Option<(PreparedImage, TextureImagePrepareTimings)> {
+	let mut times = TextureImagePrepareTimings::default();
+	let start = Instant::now();
+	let key = texture_cache_key_from_source_metadata(w, h, texture_max_dimension, role, mipmap_filter, source);
+	let lookup = if processed_texture_cache {
+		compressed_cache_lookup_from_source_metadata(
+			w,
+			h,
+			texture_max_dimension,
+			role,
+			texture_compression,
+			texture_compression_advanced,
+			texture_compression_bc_supported,
+			key,
+		)
+	} else {
+		None
+	};
+	times.cache_lookup = start.elapsed();
+	if let Some(l) = &lookup {
+		let start = Instant::now();
+		let hit = read_compressed_texture_cache(&l.path, l.key, l.kind);
+		times.cache_read = start.elapsed();
+		if let Some(payload) = hit {
+			return Some((PreparedImage::Cached(payload, l.processed_width, l.processed_height), times));
+		}
+	}
+	let start = Instant::now();
+	// BC1 still needs the alpha test. BC5/7 have a definitive GPU cache key.
+	let keep_pixels = processed_texture_cache && lookup.as_ref().is_none_or(|l| matches!(l.kind, TextureUploadKind::Bc1Srgb));
+	let (pixels, event) =
+		load_or_build_processed_texture_with_rgba(w, h, texture_max_dimension, role, mipmap_filter, keep_pixels, key, || {
+			let decode = Instant::now();
+			let image = decode_encoded_source_image(source)?;
+			if (image.width, image.height) != (w, h) {
+				return None;
+			}
+			times.rgba = decode.elapsed();
+			Some(Cow::Owned(image.pixels))
+		})?;
+	times.processed = start.elapsed().saturating_sub(times.rgba);
+	Some((PreparedImage::Pixels(pixels, event, lookup), times))
+}
+
+fn finish_lazy_image(
+	prepared: PreparedImage,
+	source_metadata: Option<&UnaImageSourceMetadata>,
+	lazy: &SceneImageTextureLazyUpload,
+	gpu_texture_compression: &mut Option<GpuTextureCompressionContext>,
+) -> Option<SceneImageTextureUpload> {
+	let (payload, processed_w, processed_h) = match prepared {
+		PreparedImage::Cached(payload, w, h) => (payload, w, h),
+		PreparedImage::Pixels(processed, _, compressed_cache_lookup) => {
+			let processed_w = processed.width;
+			let processed_h = processed.height;
+			if lazy.gpu_texture_compression_enabled
+				&& gpu_texture_compression.is_none()
+				&& compressed_upload_kind_for_texture(
+					&processed,
+					lazy.texture_compression,
+					&lazy.texture_compression_advanced,
+					lazy.role,
+					lazy.texture_compression_bc_supported,
+				)
+				.is_some()
+			{
+				*gpu_texture_compression = create_vulkan_gpu_texture_compression_context().ok();
+			}
+			let (payload, _) = texture_upload_payload(
+				processed,
 				lazy.texture_compression,
 				&lazy.texture_compression_advanced,
 				lazy.role,
 				lazy.texture_compression_bc_supported,
-			)
-			.is_some()
-		{
-			*gpu_texture_compression = create_vulkan_gpu_texture_compression_context().ok();
+				lazy.block_compression_encoder,
+				lazy.block_compression_cpu_threads,
+				gpu_texture_compression.as_mut(),
+				lazy.processed_texture_cache,
+				compressed_cache_lookup.as_ref(),
+				compressed_cache_lookup.is_some(),
+			);
+			(payload, processed_w, processed_h)
 		}
-		let (payload, _) = texture_upload_payload(
-			processed,
-			lazy.texture_compression,
-			&lazy.texture_compression_advanced,
-			lazy.role,
-			lazy.texture_compression_bc_supported,
-			lazy.block_compression_encoder,
-			lazy.block_compression_cpu_threads,
-			gpu_texture_compression.as_mut(),
-			lazy.processed_texture_cache,
-			compressed_cache_lookup.as_ref(),
-			compressed_cache_lookup.is_some(),
-		);
-		(payload, processed_w, processed_h)
 	};
 	let (w, h) = payload_top_mip_dimensions(&payload, processed_w, processed_h);
 	let format = payload_texture_format(payload.kind, lazy.role, source_metadata);
@@ -10732,6 +10825,38 @@ impl SceneMeshes {
 			.collect::<Vec<_>>();
 		let texture_prepare_start = Instant::now();
 		let mut texture_prepare_summary = TexturePrepareSummary::default();
+		let workers = (std::thread::available_parallelism().map_or(1, usize::from) / 4).clamp(1, 3);
+		let mut pending = std::collections::VecDeque::new();
+		let lazy_input = |index: usize| {
+			let im = &scene.images[index];
+			let metadata = scene.image_sources.get(index)?.as_ref()?;
+			if !asset_residency.image_resident(index)
+				|| initial_active_2d_texture_indices.binary_search(&index).is_err()
+				|| skin_tone_matched_images.get(index).is_some_and(Option::is_some)
+				|| !is_deferred_scene_image_placeholder(im)
+				|| texture_source_is_cube(Some(metadata))
+				|| !source_has_lazy_encoded_bytes(metadata)
+			{
+				return None;
+			}
+			let (w, h) = scene_image_source_dimensions(im, Some(metadata));
+			Some((index, metadata, w, h, texture_roles.get(index).copied().unwrap_or_default()))
+		};
+		let prepare = |(index, source, w, h, role): (usize, &UnaImageSourceMetadata, u32, u32, TextureRole)| {
+			let result = prepare_encoded_image(
+				source,
+				w,
+				h,
+				role,
+				texture_max_dimension,
+				mipmap_filter,
+				processed_texture_cache,
+				texture_compression,
+				texture_compression_advanced,
+				texture_compression_bc_supported,
+			);
+			(index, result)
+		};
 		for (image_index, im) in scene.images.iter().enumerate() {
 			let image_prepare_start = Instant::now();
 			let mut image_prepare_timings = TextureImagePrepareTimings::default();
@@ -10904,155 +11029,45 @@ impl SceneMeshes {
 				}
 				image_prepare_timings.source += source_upload_start.elapsed();
 			}
-			if image_resident
-				&& skin_tone_override.is_none()
-				&& is_deferred_scene_image_placeholder(im)
-				&& !texture_source_is_cube(source_metadata)
-			{
-				if let Some(source) = source_metadata.filter(|source| source_has_lazy_encoded_bytes(source)) {
-					let compression_preference = compression_preference_for_role(texture_compression, texture_compression_advanced, role);
-					if compression_preference == TextureCompressionPreference::Source {
-						let source_key =
-							texture_cache_key_from_source_metadata(src_w, src_h, texture_max_dimension, role, mipmap_filter, source);
-						let processed_start = Instant::now();
-						let mut deferred_rgba_elapsed = Duration::ZERO;
-						let (processed, cache_event) = load_or_build_processed_texture_with_rgba(
-							src_w,
-							src_h,
-							texture_max_dimension,
-							role,
-							mipmap_filter,
-							processed_texture_cache,
-							source_key,
-							|| {
-								let rgba_start = Instant::now();
-								let rgba = decode_encoded_source_image(source)
-									.map(|image| image.rgba8_compat_pixels().into_owned())
-									.unwrap_or_else(|| vec![0, 0, 0, 0]);
-								deferred_rgba_elapsed += rgba_start.elapsed();
-								Cow::Owned(rgba)
-							},
-						);
-						image_prepare_timings.rgba += deferred_rgba_elapsed;
-						image_prepare_timings.processed += processed_start.elapsed().saturating_sub(deferred_rgba_elapsed);
-						let processed_w = processed.width;
-						let processed_h = processed.height;
-						let payload_start = Instant::now();
-						let (payload, compressed_cache_event) = texture_upload_payload(
-							processed,
-							texture_compression,
-							texture_compression_advanced,
-							role,
-							texture_compression_bc_supported,
-							block_compression_encoder,
-							block_compression_cpu_threads,
-							gpu_texture_compression.as_mut(),
-							processed_texture_cache,
-							None,
-							false,
-						);
-						image_prepare_timings.payload += payload_start.elapsed();
-						report(
-							"gpu-upload",
-							total_steps,
-							format!(
-								"Uploading cached source texture {}/{} {}x{} -> {}x{} mips={} ({role:?})",
-								image_index + 1,
-								scene.images.len(),
-								src_w,
-								src_h,
-								processed_w,
-								processed_h,
-								payload.mips.len()
-							),
-						);
-						if cache_event.hit {
-							texture_summary.cache_hits += 1;
+			if lazy_input(image_index).is_some() {
+				if pending.is_empty() {
+					// Keep GPU work ordered. At most three images, and never queue a
+					// second image alongside an oversized source.
+					let mut batch = Vec::new();
+					let mut pixels = 0u64;
+					for input in (image_index..scene.images.len()).filter_map(&lazy_input).take(workers) {
+						let count = u64::from(input.2) * u64::from(input.3);
+						if !batch.is_empty() && pixels.saturating_add(count) > 48 * 1024 * 1024 {
+							break;
 						}
-						if cache_event.miss {
-							texture_summary.cache_misses += 1;
-						}
-						if cache_event.write {
-							texture_summary.cache_writes += 1;
-						}
-						texture_summary.record_image(src_w, src_h, processed_w, processed_h, payload.byte_len(), true);
-						let texture_format = payload_texture_format(payload.kind, role, source_metadata);
-						let (slot, upload_elapsed) = upload_payload_texture_slot(
-							device,
-							queue,
-							&transparent_black_view,
-							&mut gpu_texture_compression,
-							&mut image_views,
-							payload,
-							texture_format,
-							processed_w,
-							processed_h,
-							scene_image_texture_lazy_upload(
-								image_index,
-								role,
-								mipmap_filter,
-								texture_max_dimension,
-								texture_compression,
-								block_compression_encoder,
-								block_compression_cpu_threads,
-								processed_texture_cache,
-								texture_compression_advanced.clone(),
-								texture_compression_bc_supported,
-								gpu_texture_compression_enabled,
-							),
-							pace.as_ref(),
-						);
-						image_prepare_timings.upload += upload_elapsed;
-						image_texture_slots.push(slot);
-						texture_prepare_summary.record(
-							image_index,
-							source_metadata.and_then(|source| source.name.as_deref()),
-							source_metadata.and_then(|source| source.mime_type.as_deref()),
-							role,
-							image_resident,
-							image_prepare_start.elapsed(),
-							image_prepare_timings,
-							cache_event,
-							compressed_cache_event,
-						);
-						continue;
+						pixels += count;
+						batch.push(input);
 					}
-					let source_key =
-						texture_cache_key_from_source_metadata(src_w, src_h, texture_max_dimension, role, mipmap_filter, source);
-					let cache_lookup_start = Instant::now();
-					let compressed_cache_lookup = processed_texture_cache.then(|| {
-						compressed_cache_lookup_from_source_metadata(
-							src_w,
-							src_h,
-							texture_max_dimension,
-							role,
-							texture_compression,
-							texture_compression_advanced,
-							texture_compression_bc_supported,
-							source_key,
-						)
+					std::thread::scope(|scope| {
+						let mut tasks = Vec::new();
+						for &input in &batch[1..] {
+							let prepare = &prepare;
+							tasks.push(scope.spawn(move || prepare(input)));
+						}
+						pending.push_back(prepare(batch[0]));
+						pending.extend(tasks.into_iter().map(|t| t.join().expect("texture preparation")));
 					});
-					let compressed_cache_lookup = compressed_cache_lookup.flatten();
-					image_prepare_timings.cache_lookup += cache_lookup_start.elapsed();
-					let cache_read_start = Instant::now();
-					let compressed_cache_hit = compressed_cache_lookup.as_ref().and_then(|lookup| {
-						read_compressed_texture_cache(&lookup.path, lookup.key, lookup.kind).map(|payload| {
-							(
-								payload,
-								TextureCacheEvent {
-									hit: true,
-									miss: false,
-									write: false,
-									read_elapsed: Duration::ZERO,
-									read_bytes: 0,
-								},
-								lookup.processed_width,
-								lookup.processed_height,
-							)
-						})
-					});
-					image_prepare_timings.cache_read += cache_read_start.elapsed();
-					if let Some((payload, compressed_cache_event, processed_w, processed_h)) = compressed_cache_hit {
+				}
+				let (index, result) = pending.pop_front().expect("resident texture");
+				let (prepared, timings) =
+					result.ok_or_else(|| format!("Texture {index} could not be decoded at its declared dimensions"))?;
+				assert_eq!(index, image_index);
+				image_prepare_timings.cache_lookup += timings.cache_lookup;
+				image_prepare_timings.cache_read += timings.cache_read;
+				image_prepare_timings.rgba += timings.rgba;
+				image_prepare_timings.processed += timings.processed;
+				let (processed, cache_event, compressed_cache_lookup) = match prepared {
+					PreparedImage::Pixels(p, e, l) => (p, e, l),
+					PreparedImage::Cached(payload, processed_w, processed_h) => {
+						let compressed_cache_event = TextureCacheEvent {
+							hit: true,
+							..TextureCacheEvent::DISABLED
+						};
 						let (w, h) = payload_top_mip_dimensions(&payload, processed_w, processed_h);
 						texture_summary.compressed_cache_hits += 1;
 						texture_summary.compressed_count += 1;
@@ -11113,134 +11128,113 @@ impl SceneMeshes {
 						);
 						continue;
 					}
-					let processed_start = Instant::now();
-					let mut deferred_rgba_elapsed = Duration::ZERO;
-					let (processed, cache_event) = load_or_build_processed_texture_with_rgba(
-						src_w,
-						src_h,
-						texture_max_dimension,
-						role,
-						mipmap_filter,
-						processed_texture_cache,
-						source_key,
-						|| {
-							let rgba_start = Instant::now();
-							let rgba = decode_encoded_source_image(source)
-								.map(|image| image.rgba8_compat_pixels().into_owned())
-								.unwrap_or_else(|| vec![0, 0, 0, 0]);
-							deferred_rgba_elapsed += rgba_start.elapsed();
-							Cow::Owned(rgba)
-						},
-					);
-					image_prepare_timings.rgba += deferred_rgba_elapsed;
-					image_prepare_timings.processed += processed_start.elapsed().saturating_sub(deferred_rgba_elapsed);
-					let processed_w = processed.width;
-					let processed_h = processed.height;
-					if gpu_texture_compression_enabled
-						&& gpu_texture_compression.is_none()
-						&& compressed_upload_kind_for_texture(
-							&processed,
-							texture_compression,
-							texture_compression_advanced,
-							role,
-							texture_compression_bc_supported,
-						)
-						.is_some()
-					{
-						report("gpu-upload", total_steps, "Preparing GPU texture compression".to_string());
-						gpu_texture_compression = Some(create_vulkan_gpu_texture_compression_context()?);
-					}
-					let payload_start = Instant::now();
-					let (payload, compressed_cache_event) = texture_upload_payload(
-						processed,
+				};
+				let processed_w = processed.width;
+				let processed_h = processed.height;
+				if gpu_texture_compression_enabled
+					&& gpu_texture_compression.is_none()
+					&& compressed_upload_kind_for_texture(
+						&processed,
 						texture_compression,
 						texture_compression_advanced,
 						role,
 						texture_compression_bc_supported,
-						block_compression_encoder,
-						block_compression_cpu_threads,
-						gpu_texture_compression.as_mut(),
-						processed_texture_cache,
-						compressed_cache_lookup.as_ref(),
-						compressed_cache_lookup.is_some(),
-					);
-					image_prepare_timings.payload += payload_start.elapsed();
-					let (w, h) = payload_top_mip_dimensions(&payload, processed_w, processed_h);
-					if compressed_cache_event.miss {
-						texture_summary.compressed_cache_misses += 1;
-					}
-					if compressed_cache_event.write {
-						texture_summary.compressed_cache_writes += 1;
-					}
-					if cache_event.hit {
-						texture_summary.cache_hits += 1;
-					}
-					if cache_event.miss {
-						texture_summary.cache_misses += 1;
-					}
-					if cache_event.write {
-						texture_summary.cache_writes += 1;
-					}
-					if payload.kind.is_compressed() {
-						texture_summary.compressed_count += 1;
-						texture_summary.compressed_mip_bytes += payload.byte_len();
-					}
-					texture_summary.record_image(src_w, src_h, w, h, payload.byte_len(), true);
-					let texture_format = payload_texture_format(payload.kind, role, source_metadata);
-					report(
-						"gpu-upload",
-						total_steps,
-						format!(
-							"Uploading cached source texture {}/{} {}x{} -> {}x{} mips={} ({role:?})",
-							image_index + 1,
-							scene.images.len(),
-							src_w,
-							src_h,
-							w,
-							h,
-							payload.mips.len()
-						),
-					);
-					let (slot, upload_elapsed) = upload_payload_texture_slot(
-						device,
-						queue,
-						&transparent_black_view,
-						&mut gpu_texture_compression,
-						&mut image_views,
-						payload,
-						texture_format,
+					)
+					.is_some()
+				{
+					report("gpu-upload", total_steps, "Preparing GPU texture compression".to_string());
+					gpu_texture_compression = Some(create_vulkan_gpu_texture_compression_context()?);
+				}
+				let payload_start = Instant::now();
+				let (payload, compressed_cache_event) = texture_upload_payload(
+					processed,
+					texture_compression,
+					texture_compression_advanced,
+					role,
+					texture_compression_bc_supported,
+					block_compression_encoder,
+					block_compression_cpu_threads,
+					gpu_texture_compression.as_mut(),
+					processed_texture_cache,
+					compressed_cache_lookup.as_ref(),
+					compressed_cache_lookup.is_some(),
+				);
+				image_prepare_timings.payload += payload_start.elapsed();
+				let (w, h) = payload_top_mip_dimensions(&payload, processed_w, processed_h);
+				if compressed_cache_event.miss {
+					texture_summary.compressed_cache_misses += 1;
+				}
+				if compressed_cache_event.write {
+					texture_summary.compressed_cache_writes += 1;
+				}
+				if cache_event.hit {
+					texture_summary.cache_hits += 1;
+				}
+				if cache_event.miss {
+					texture_summary.cache_misses += 1;
+				}
+				if cache_event.write {
+					texture_summary.cache_writes += 1;
+				}
+				if payload.kind.is_compressed() {
+					texture_summary.compressed_count += 1;
+					texture_summary.compressed_mip_bytes += payload.byte_len();
+				}
+				texture_summary.record_image(src_w, src_h, w, h, payload.byte_len(), true);
+				let texture_format = payload_texture_format(payload.kind, role, source_metadata);
+				report(
+					"gpu-upload",
+					total_steps,
+					format!(
+						"Uploading cached source texture {}/{} {}x{} -> {}x{} mips={} ({role:?})",
+						image_index + 1,
+						scene.images.len(),
+						src_w,
+						src_h,
 						w,
 						h,
-						scene_image_texture_lazy_upload(
-							image_index,
-							role,
-							mipmap_filter,
-							texture_max_dimension,
-							texture_compression,
-							block_compression_encoder,
-							block_compression_cpu_threads,
-							processed_texture_cache,
-							texture_compression_advanced.clone(),
-							texture_compression_bc_supported,
-							gpu_texture_compression_enabled,
-						),
-						pace.as_ref(),
-					);
-					image_prepare_timings.upload += upload_elapsed;
-					image_texture_slots.push(slot);
-					texture_prepare_summary.record(
+						payload.mips.len()
+					),
+				);
+				let (slot, upload_elapsed) = upload_payload_texture_slot(
+					device,
+					queue,
+					&transparent_black_view,
+					&mut gpu_texture_compression,
+					&mut image_views,
+					payload,
+					texture_format,
+					w,
+					h,
+					scene_image_texture_lazy_upload(
 						image_index,
-						source_metadata.and_then(|source| source.name.as_deref()),
-						source_metadata.and_then(|source| source.mime_type.as_deref()),
 						role,
-						image_resident,
-						image_prepare_start.elapsed(),
-						image_prepare_timings,
-						cache_event,
-						compressed_cache_event,
-					);
-					continue;
-				}
+						mipmap_filter,
+						texture_max_dimension,
+						texture_compression,
+						block_compression_encoder,
+						block_compression_cpu_threads,
+						processed_texture_cache,
+						texture_compression_advanced.clone(),
+						texture_compression_bc_supported,
+						gpu_texture_compression_enabled,
+					),
+					pace.as_ref(),
+				);
+				image_prepare_timings.upload += upload_elapsed;
+				image_texture_slots.push(slot);
+				texture_prepare_summary.record(
+					image_index,
+					source_metadata.and_then(|source| source.name.as_deref()),
+					source_metadata.and_then(|source| source.mime_type.as_deref()),
+					role,
+					image_resident,
+					image_prepare_start.elapsed(),
+					image_prepare_timings,
+					cache_event,
+					compressed_cache_event,
+				);
+				continue;
 			}
 			if !image_resident && skin_tone_override.is_none() && texture_source_is_cube(source_metadata) {
 				let estimated_mip_bytes = (src_w as u64)
@@ -11355,9 +11349,9 @@ impl SceneMeshes {
 						let rgba_start = Instant::now();
 						let rgba = im.rgba8_compat_pixels();
 						deferred_rgba_elapsed += rgba_start.elapsed();
-						rgba
+						Some(rgba)
 					},
-				);
+				).expect("scene pixels are available");
 				image_prepare_timings.rgba += deferred_rgba_elapsed;
 				image_prepare_timings.processed += processed_start.elapsed().saturating_sub(deferred_rgba_elapsed);
 				let processed_w = processed.width;
