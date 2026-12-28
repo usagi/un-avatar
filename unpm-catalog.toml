@@ -1,0 +1,48 @@
+schema = 1
+id = "un-avatar"
+name = "U.N. Avatar"
+homepage = "https://usagi.github.io/un-avatar/"
+
+[summary]
+ja = "VRChat のアバターを、質感・揺れ物・衣装ごと配信の舞台へ"
+en = "Bring your VRChat avatar to your stream, with its materials, physics and outfits."
+
+[description]
+ja = "Unity の VRC アバターを書き出して、そのまま配信に出せます。lilToon などの質感、PhysBone の揺れ、Wardrobe の着替えに対応し、衣装は絵で選べます。U.N. Motion や VMC の動きを受け取り、OBS へは Spout2 で送ります。VRM も使えます。日本語と英語に対応しています。"
+en = "Export your VRChat avatar from Unity and put it on stream. Supports lilToon-style materials, PhysBone-based physics, and Wardrobe outfits you choose by picture. Receives motion from U.N. Motion or VMC and sends video to OBS with Spout2. VRM files also work. English and Japanese UI."
+
+[platform.windows-x86_64]
+package-schema = 2
+directory = "UNAvatar"
+executable = "un-avatar.exe"
+files = [
+  "un-avatar.exe",
+  "un-avatar-renderer.exe",
+  "un-avatar-cli.exe",
+  "Spout.dll",
+  "LICENSE",
+  "README.md",
+  "manual.ja.md",
+  "manual.en.md",
+  "manual-home.png",
+  "manual-avatars.png",
+  "THIRD_PARTY_NOTICES.md",
+]
+
+[[media]]
+role = "icon"
+path = "assets/brand/un-avatar-artwork-supervisor.png"
+sha256 = "4f43a26ce51dbcd6cc81b92c5a44e42e4b6f15b622f9ddf29a935cb116d9731e"
+credit = "Copyright (c) USAGI.NETWORK / U.N. Avatar Contributors"
+license = "U.N. Avatar permits UNPM to retrieve, cache and display scaled copies and the official USAGI.NETWORK website to reproduce and scale this image."
+usage = ["unpm-cache-display-resize", "official-web-republish-resize"]
+alt = { ja = "U.N. Avatar アイコン", en = "U.N. Avatar icon" }
+
+[[media]]
+role = "screenshot"
+path = "docs/images/manual-home.png"
+sha256 = "6172a6ded9337a9545fb032142220a811b3dd3d58e661062375e16e9438c330b"
+credit = "Copyright (c) USAGI.NETWORK / U.N. Avatar Contributors. Outfits shown: Field Drape and LittleWriter by CYCR (Cyber Critter)"
+license = "U.N. Avatar permits UNPM to retrieve, cache and display scaled copies and the official USAGI.NETWORK website to reproduce and scale this image."
+usage = ["unpm-cache-display-resize", "official-web-republish-resize"]
+alt = { ja = "U.N. Avatar の舞台。VRChat のアバターが立ち、右に衣装の絵が並ぶ", en = "U.N. Avatar stage with a VRChat avatar and pictures of its outfits" }
