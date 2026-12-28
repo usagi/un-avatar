@@ -554,6 +554,9 @@ struct OutfitLoad {
 }
 
 struct WardrobeTransitionState {
+	// A live output cuts directly to the changing sign. Moving the camera
+	// off stage would deliver fully transparent frames to the compositor.
+	live_cut: bool,
 	set_id: String,
 	/// ファイルごと着替える時の、読み込みの済んだ衣装。
 	outfit: Option<Box<PreparedDocumentScene>>,
@@ -3606,17 +3609,27 @@ impl AvatarApp {
 			self.opts.wardrobe_billboard_y_offset_m,
 		);
 		let now = Instant::now();
+		let live_cut = self.opts.spout.enabled;
 		self.wardrobe_transition = Some(WardrobeTransitionState {
+			live_cut,
 			set_id,
 			outfit,
 			result,
 			saved_camera,
 			billboard_center,
-			phase: WardrobeTransitionPhase::Exit,
+			phase: if live_cut {
+				WardrobeTransitionPhase::BillboardPrimed
+			} else {
+				WardrobeTransitionPhase::Exit
+			},
 			phase_started_at: now,
-			billboard_started_at: None,
+			billboard_started_at: live_cut.then_some(now),
 			started_at: now,
 		});
+		if live_cut {
+			self.request_redraw();
+			return;
+		}
 		self.enqueue_camera_transition(
 			wardrobe_exit_camera_patch(saved_camera),
 			CameraTransitionOptions {
@@ -3650,6 +3663,11 @@ impl AvatarApp {
 				self.request_redraw();
 			}
 			WardrobeTransitionPhase::BillboardHold if wardrobe_billboard_min_visible_elapsed(transition.billboard_started_at, now) => {
+				if transition.live_cut {
+					self.end_wardrobe_transition();
+					self.request_redraw();
+					return;
+				}
 				transition.phase = WardrobeTransitionPhase::Enter;
 				transition.phase_started_at = now;
 				let saved_camera = transition.saved_camera;

@@ -504,8 +504,12 @@ fn has_low_alpha_pixels(rgba: &[u8]) -> bool {
 	rgba.chunks_exact(4).any(|px| px[3] < 250)
 }
 
-fn alpha_safe_rgba_base(rgba: &[u8], width: u32, height: u32, role: TextureRole) -> Vec<u8> {
-	let mut base = normalized_rgba_base(rgba, width, height);
+fn alpha_safe_rgba_base(rgba: Cow<'_, [u8]>, width: u32, height: u32, role: TextureRole) -> Vec<u8> {
+	let mut base = if rgba.len() == width as usize * height as usize * 4 {
+		rgba.into_owned()
+	} else {
+		normalized_rgba_base(&rgba, width, height)
+	};
 	if !texture_role_uses_alpha_weighted_rgb_mips(role) || !has_low_alpha_pixels(&base) {
 		return base;
 	}
@@ -1247,8 +1251,20 @@ fn write_compressed_texture_cache(path: &Path, key: u64, payload: &TextureUpload
 	})
 }
 
+#[cfg(test)]
 fn build_processed_texture(
 	rgba: &[u8],
+	width: u32,
+	height: u32,
+	max_dimension: Option<u32>,
+	role: TextureRole,
+	mipmap_filter: TextureMipmapFilter,
+) -> ProcessedTexture {
+	process_pixels(Cow::Borrowed(rgba), width, height, max_dimension, role, mipmap_filter)
+}
+
+fn process_pixels(
+	rgba: Cow<'_, [u8]>,
 	width: u32,
 	height: u32,
 	max_dimension: Option<u32>,
@@ -1306,7 +1322,7 @@ pub(crate) fn load_or_build_processed_texture_with_rgba<'a>(
 	let Some(cache_dir) = processed_texture_cache_dir().filter(|_| cache_enabled) else {
 		let rgba = rgba()?;
 		return Some((
-			build_processed_texture(rgba.as_ref(), width, height, max_dimension, role, mipmap_filter),
+			process_pixels(rgba, width, height, max_dimension, role, mipmap_filter),
 			TextureCacheEvent::DISABLED,
 		));
 	};
@@ -1326,7 +1342,7 @@ pub(crate) fn load_or_build_processed_texture_with_rgba<'a>(
 	}
 	let read_elapsed = read_started.elapsed();
 	let rgba = rgba()?;
-	let texture = build_processed_texture(rgba.as_ref(), width, height, max_dimension, role, mipmap_filter);
+	let texture = process_pixels(rgba, width, height, max_dimension, role, mipmap_filter);
 	let write = write_processed_texture_cache(&path, key, &texture);
 	Some((
 		texture,
@@ -2573,6 +2589,15 @@ mod tests {
 
 		assert_eq!(payload.kind.cache_tag(), TextureUploadKind::Bc7Unorm.cache_tag());
 		assert_eq!(payload.mips[0].data.len(), 16);
+	}
+
+	#[test]
+	fn decoded_base_reuses_owned_storage() {
+		let pixels = vec![255; 16];
+		let addr = pixels.as_ptr();
+		let base = alpha_safe_rgba_base(Cow::Owned(pixels), 2, 2, TextureRole::Clothing);
+		assert_eq!(base.as_ptr(), addr);
+		assert_eq!(base, [255; 16]);
 	}
 
 	#[test]

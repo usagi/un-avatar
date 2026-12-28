@@ -9223,6 +9223,7 @@ impl GpuState {
 				);
 			}
 			let image_load_indices = if defer_heavy_loads {
+				sm.queue_wardrobe_textures(&self.device, &self.queue, runtime.scene, &pending.image_load_indices);
 				sm.drain_image_texture_load_indices_by_budget(
 					runtime.scene,
 					&mut pending.image_load_indices,
