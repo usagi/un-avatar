@@ -46,3 +46,11 @@ credit = "Copyright (c) USAGI.NETWORK / U.N. Avatar Contributors. Outfits shown:
 license = "U.N. Avatar permits UNPM to retrieve, cache and display scaled copies and the official USAGI.NETWORK website to reproduce and scale this image."
 usage = ["unpm-cache-display-resize", "official-web-republish-resize"]
 alt = { ja = "U.N. Avatar の舞台。VRChat のアバターが立ち、右に衣装の絵が並ぶ", en = "U.N. Avatar stage with a VRChat avatar and pictures of its outfits" }
+
+[[extensions.unpm-v6.storage]]
+kind = "cache"
+path = "texture-cache/v1"
+
+[[extensions.unpm-v6.storage]]
+kind = "cache"
+path = "pipeline-cache/v1"
