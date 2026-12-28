@@ -132,6 +132,7 @@ const RENDERER_CONTROL_CAPABILITIES: &[&str] = &[
 	"set_preview",
 	"set_camera_shot",
 	"set_wardrobe",
+	"refresh_fit",
 	"activate_action",
 	"set_parameter",
 	"set_dynamics_enabled",
@@ -659,6 +660,7 @@ enum RendererControlEvent {
 		path: std::path::PathBuf,
 		result: CommandResultSlot,
 	},
+	RefreshFit { set_id: String, model: String, result: CommandResultSlot },
 	SetWardrobe {
 		set_id: String,
 		result: CommandResultSlot,
@@ -933,6 +935,7 @@ enum RendererControlCommand {
 	SetCameraShot {
 		shot: preview::CameraShot,
 	},
+	RefreshFit { set_id: String, model: String },
 	SetWardrobe {
 		set_id: String,
 	},
@@ -1247,7 +1250,7 @@ impl RendererControlCommand {
 			},
 			Self::SetCameraShot { .. } => unreachable!("SetCameraShot は runtime_control_response で個別に処理する"),
 			Self::Screenshot { .. } => unreachable!("Screenshot は runtime_control_response で個別に処理する"),
-			Self::SetWardrobe { .. } => unreachable!("SetWardrobe は runtime_control_response で個別に処理する"),
+			Self::RefreshFit { .. } | Self::SetWardrobe { .. } => unreachable!("SetWardrobe は runtime_control_response で個別に処理する"),
 			Self::ActivateAction { .. } => unreachable!("ActivateAction は runtime_control_response で個別に処理する"),
 			Self::SetProp { .. } => unreachable!("SetProp は runtime_control_response で個別に処理する"),
 			Self::SetDial { .. } => unreachable!("SetDial は runtime_control_response で個別に処理する"),
@@ -4943,34 +4946,37 @@ impl AvatarApp {
 	}
 
 	fn document_attach_options(&self) -> DocumentAttachOptions {
-		let (target_width, target_height) = self.document_texture_target_size();
-		let texture_max_dimension = self.opts.texture_resolution_limit.max_dimension(target_width, target_height);
+		Self::attach_options_for(&self.opts, self.document_texture_target_size())
+	}
+
+	fn attach_options_for(opts: &AvatarWindowOptions, (target_width, target_height): (u32, u32)) -> DocumentAttachOptions {
+		let texture_max_dimension = opts.texture_resolution_limit.max_dimension(target_width, target_height);
 		let bc_supported = cfg!(windows)
 			&& !matches!(
-				self.opts.texture_compression,
+				opts.texture_compression,
 				TextureCompressionMode::Source | TextureCompressionMode::Compat
 			);
-		let mesh_diagnostics = self.scene_mesh_load_opts();
+		let mesh_diagnostics = gpu::scene_mesh_load_opts_for_window_options(opts);
 		DocumentAttachOptions {
 			mesh_diagnostics,
 			texture_max_dimension,
-			texture_compression: self.opts.texture_compression,
-			block_compression_encoder: self.opts.block_compression_encoder,
-			block_compression_cpu_threads: self.opts.block_compression_cpu_threads,
-			mipmap_filter: self.opts.mipmap_filter,
-			texture_compression_advanced: self.opts.texture_compression_advanced.clone(),
+			texture_compression: opts.texture_compression,
+			block_compression_encoder: opts.block_compression_encoder,
+			block_compression_cpu_threads: opts.block_compression_cpu_threads,
+			mipmap_filter: opts.mipmap_filter,
+			texture_compression_advanced: opts.texture_compression_advanced.clone(),
 			texture_compression_bc_supported: bc_supported,
 			texture_compression_astc_supported: false,
 			texture_compression_etc2_supported: false,
-			processed_texture_cache: self.opts.processed_texture_cache,
-			dynamics_enabled: self.opts.dynamics_enabled,
-			bone_colliders: self.opts.bone_colliders,
-			dynamics_physics: self.opts.dynamics_physics.clone(),
-			debug_material_dump: self.opts.debug_material_dump,
-			vmc_address: self.opts.vmc_address,
-			unmotion_zenoh: self.opts.unmotion_zenoh.clone(),
-			audio_link: self.opts.audio_link.clone(),
-			debug_vmc: self.opts.debug.vmc,
+			processed_texture_cache: opts.processed_texture_cache,
+			dynamics_enabled: opts.dynamics_enabled,
+			bone_colliders: opts.bone_colliders,
+			dynamics_physics: opts.dynamics_physics.clone(),
+			debug_material_dump: opts.debug_material_dump,
+			vmc_address: opts.vmc_address,
+			unmotion_zenoh: opts.unmotion_zenoh.clone(),
+			audio_link: opts.audio_link.clone(),
+			debug_vmc: opts.debug.vmc,
 		}
 	}
 
@@ -5918,6 +5924,17 @@ impl ApplicationHandler<RendererControlEvent> for AvatarApp {
 				let outcome = match self.gpu.as_mut() {
 					Some(gpu) => gpu.capture_screenshot(&path, self.opts.clear_color),
 					None => Err("renderer is not initialized".to_string()),
+				};
+				if let Ok(mut guard) = result.lock() {
+					*guard = Some(outcome);
+				}
+			}
+			RendererControlEvent::RefreshFit { set_id, model, result } => {
+				let outcome = match self.gpu.as_mut() {
+					Some(gpu) if self.wardrobe_transition.is_none() && !set_id.trim().is_empty()
+						&& wardrobe_set_request_matches_active(gpu.active_wardrobe_set().as_deref(), gpu.base_wardrobe_set().as_deref(), &set_id) =>
+						gpu.refresh_fit(&set_id, &model),
+					_ => Err("fitting target no longer active".into()),
 				};
 				if let Ok(mut guard) = result.lock() {
 					*guard = Some(outcome);
@@ -8543,6 +8560,14 @@ fn runtime_control_response(command: &str, proxy: &EventLoopProxy<RendererContro
 		Ok(RendererControlCommand::SetCameraShot { shot }) => dispatch_set_camera_shot_command(proxy, shot),
 		Ok(RendererControlCommand::DumpSceneNodes { path, filter }) => dispatch_dump_scene_nodes_command(proxy, path, filter),
 		Ok(RendererControlCommand::DumpRuntimeState { path, morphs_only }) => dispatch_dump_runtime_state_command(proxy, path, morphs_only),
+		Ok(RendererControlCommand::RefreshFit { set_id, model }) => {
+			let result: CommandResultSlot = Arc::new(Mutex::new(None));
+			let event = RendererControlEvent::RefreshFit { set_id, model, result: Arc::clone(&result) };
+			if proxy.send_event(event).is_err() {
+				return "err event-loop-closed".into();
+			}
+			wait_command_result(result, Duration::from_secs(2), "refresh_fit")
+		}
 		Ok(RendererControlCommand::SetWardrobe { set_id }) => dispatch_set_wardrobe_command(proxy, set_id),
 		Ok(RendererControlCommand::ActivateAction {
 			action_id,
@@ -9001,8 +9026,152 @@ pub fn run(mut opts: AvatarWindowOptions) -> Result<(), RunError> {
 	Ok(())
 }
 
+// Dedicated one-shot process. No presentation, control bus, live inputs or streaming.
+#[allow(deprecated)]
+fn fitting_proof(path: PathBuf, outfit: String, model: String) -> Result<(), String> {
+	use std::io::{Read, Write};
+	let start = std::time::Instant::now();
+	let opts = AvatarWindowOptions {
+		mipmap_filter: options::TextureMipmapFilter::Box2x2,
+		window_width: 800,
+		window_height: 1000,
+		texture_compression: options::TextureCompressionMode::Source,
+		texture_resolution_limit: options::TextureResolutionLimit::K2,
+		processed_texture_cache: false,
+		dynamics_enabled: false,
+		..Default::default()
+	};
+	let mut doc = model_loader::load_document(&path, None, &[], &Default::default(), false, true)?;
+	let document = Arc::get_mut(&mut doc).ok_or("shared proof document")?;
+	model_loader::apply_required_wardrobe_set(document, &outfit)?;
+	un_avatar_core::fitting::apply(document, &outfit).map_err(|e| e.to_string())?;
+	if doc
+		.runtime_state
+		.fitting
+		.directory
+		.as_deref()
+		.and_then(|p| p.file_name())
+		.and_then(|s| s.to_str())
+		!= Some(&model)
+	{
+		return Err("model changed".into());
+	}
+	let events = EventLoop::<RendererControlEvent>::with_user_event()
+		.build()
+		.map_err(|e| e.to_string())?;
+	let win = Arc::new(
+		events
+			.create_window(
+				Window::default_attributes()
+					.with_visible(false)
+					.with_active(false)
+					.with_inner_size(winit::dpi::PhysicalSize::new(800, 1000)),
+			)
+			.map_err(|e| e.to_string())?,
+	);
+	let mesh_diagnostics = gpu::scene_mesh_load_opts_for_window_options(&opts);
+	let mut gpu = GpuState::new_shell(
+		win.clone(),
+		opts.transparent,
+		opts.primary_motion_source,
+		opts.spout.clone(),
+		opts.environment_color,
+		opts.lighting,
+		opts.bloom,
+		opts.ssao,
+		opts.contact_shadow,
+		opts.aa,
+		opts.render_backend,
+		opts.gpu_adapter.as_deref(),
+		opts.texture_compression,
+		opts.target_fps,
+		opts.debug.clone(),
+		opts.disable_expression_morphs,
+		opts.disable_vmc_eye_look,
+		opts.eye_look_at_clamp_deg,
+		opts.apply_vmc_root_translation,
+		opts.synthetic_head_motion,
+		mesh_diagnostics,
+	)
+	.map_err(|e| e.to_string())?;
+	eprintln!("FIT shell+document {:?}", start.elapsed());
+	let options = AvatarApp::attach_options_for(&opts, (800, 1000));
+	let prepared = gpu.scene_build_context().prepare_document_scene(doc, &options, |_| {})?;
+	gpu.attach_prepared_document(prepared, options)?;
+	eprintln!("FIT ready {:?}", start.elapsed());
+	// Private anonymous pipes. No stage receiver, output publisher or shared camera.
+	let mut input = std::io::stdin().lock();
+	let mut output = std::io::stdout().lock();
+	let mut overview = None;
+	let mut angle = 0.;
+	let io = |e: std::io::Error| e.to_string();
+	loop {
+		let mut request = [0u8; 36];
+		if input.read(&mut request[..1]).map_err(io)? == 0 {
+			return Ok(());
+		}
+		input.read_exact(&mut request[1..]).map_err(io)?;
+		let [yaw, x, y, level, reload, track, px, py, pz] = std::array::from_fn(|i| f32::from_le_bytes(request[i * 4..i * 4 + 4].try_into().unwrap()));
+		if !matches!(level, 1. | 2. | 4. | 6.) || !(-360. ..=360.).contains(&yaw) || !(-4. ..=4.).contains(&x) || !(0. ..=1.).contains(&y) {
+			return Err("invalid lens".into());
+		}
+		let t = std::time::Instant::now();
+		if reload != 0. {
+			gpu.refresh_fit(&outfit, &model)?;
+			overview = None;
+		}
+		if overview.is_none() || angle != yaw {
+			overview = Some(gpu.proof(yaw, None)?);
+			angle = yaw;
+		}
+		let map = overview.as_ref().unwrap();
+		if map.size.0 == 0 || map.size.1 == 0 {
+			return Err("empty overview".into());
+		}
+		let (w, h) = (map.size.0 as f32, map.size.1 as f32);
+		let [x, y] = if track == 1. {
+			let [u, v] = gpu.proof_focus([px, py, pz], map);
+			if u.is_finite() && v.is_finite() {
+				[u.clamp(-4., 4.), v.clamp(0., 1.)]
+			} else {
+				[x, y]
+			}
+		} else {
+			[x, y]
+		};
+		let aspect = 760. / 660.;
+		let height = (w / aspect).max(h) / level;
+		let width = height * aspect;
+		let left = (w * 0.5 + x * h - width * 0.5).clamp(0., (w - width).max(0.));
+		let top = (y * h - height * 0.5).clamp(0., (h - height).max(0.));
+		let rect = [
+			(map.origin.0 as f32 + left + (w - width).min(0.) * 0.5) / 768.,
+			(map.origin.1 as f32 + top + (h - height).min(0.) * 0.5) / 960.,
+			width / 768.,
+			height / 960.,
+		];
+		let tile = gpu.proof(yaw, Some(rect))?;
+		output.write_all(&x.to_le_bytes()).map_err(io)?;
+		output.write_all(&y.to_le_bytes()).map_err(io)?;
+		for img in [map, &tile] {
+			let bytes = img.encode();
+			output.write_all(&(bytes.len() as u32).to_le_bytes()).map_err(io)?;
+			output.write_all(&bytes).map_err(io)?;
+		}
+		output.flush().map_err(io)?;
+		eprintln!("FIT view {yaw} {level} {:?}", t.elapsed());
+	}
+}
+
 /// `un-avatar-renderer` バイナリと同一の clap CLI で起動する。
 pub fn run_cli() -> Result<(), RunError> {
+	let mut args = std::env::args_os().skip(1);
+	if args.next().as_deref() == Some(std::ffi::OsStr::new("--fitting-proof")) {
+		let path = args.next().ok_or_else(|| RunError::EventLoop("missing model".into()))?;
+		let id = args.next().and_then(|s|s.into_string().ok()).ok_or_else(|| RunError::EventLoop("missing outfit".into()))?;
+		let model = args.next().and_then(|s|s.into_string().ok()).ok_or_else(|| RunError::EventLoop("missing model key".into()))?;
+		return fitting_proof(path.into(), id, model).map_err(RunError::EventLoop);
+	}
 	#[derive(Parser, Debug)]
 	#[command(name = "un-avatar-renderer", version)]
 	struct Cli {

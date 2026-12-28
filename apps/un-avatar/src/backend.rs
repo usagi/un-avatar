@@ -37,6 +37,7 @@ pub enum AppEvent {
 
 #[derive(Clone, Debug)]
 pub enum BackendEvent {
+	FitApplied { id: u32, ticket: u64, ok: bool },
 	RendererUpdate(RendererSnapshot),
 	RendererExited { id: u32, code: Option<i32> },
 	Log { level: String, text: String },
@@ -181,6 +182,7 @@ pub enum RendererCommand {
 	SetCameraShot {
 		shot: Shot,
 	},
+	RefreshFit { set_id: String, model: String, ticket: u64 },
 	SetWardrobe {
 		set_id: String,
 	},
@@ -229,7 +231,12 @@ impl ControlQueue {
 				}
 				for (group, command) in waiting {
 					let name = command["command"].as_str().unwrap_or_default().to_string();
-					match send_control_bus(&session, &bus_key, command) {
+					let ticket = command["ticket"].as_u64().filter(|_| name == "refresh_fit");
+					let result = send_control_bus(&session, &bus_key, command);
+					if let Some(ticket) = ticket {
+						emit(&proxy, BackendEvent::FitApplied { id, ticket, ok: result.is_ok() });
+					}
+					match result {
 						Ok(()) if group.is_some() => {}
 						Ok(()) => emit(&proxy, BackendEvent::Log { level: "INFO".into(), text: format!("[R#{id}] {name}") }),
 						Err(error) => {
@@ -451,7 +458,7 @@ pub fn spawn_backend(proxy: EventLoopProxy<AppEvent>) -> (mpsc::Sender<BackendCm
 	(tx, worker)
 }
 
-fn find_renderer_exe() -> Option<PathBuf> {
+pub(crate) fn find_renderer_exe() -> Option<PathBuf> {
 	let exe_name = if cfg!(windows) { "un-avatar-renderer.exe" } else { "un-avatar-renderer" };
 	if let Ok(cur) = std::env::current_exe() {
 		if let Some(dir) = cur.parent() {
@@ -526,6 +533,7 @@ fn send_control_bus(session: &un_link_session::Session, base_key: &str, command:
 	};
 	let response_key = format!("{base_key}/control/response/{req_id}");
 	let control_key = format!("{base_key}/control");
+	let is_fit = request.command["command"] == "refresh_fit";
 	let is_shutdown = request.command["command"] == "shutdown";
 
 	let resp_sub = if !is_shutdown {
@@ -568,9 +576,14 @@ fn send_control_bus(session: &un_link_session::Session, base_key: &str, command:
 		{
 			let resp: BusControlResponse = serde_json::from_slice(&sample.payload().to_bytes())
 				.map_err(|e| format!("parse response: {e}"))?;
+			if is_fit && resp.request_id != req_id {
+				return Err("wrong fitting response".into());
+			}
 			if resp.request_id == req_id && !resp.ok {
 				return Err(resp.error.unwrap_or_else(|| "renderer rejected command".into()));
 			}
+		} else if is_fit {
+			return Err("fitting acknowledgement timed out".into());
 		}
 	}
 	Ok(())
@@ -870,6 +883,8 @@ fn run_backend(rx: mpsc::Receiver<BackendCmd>, proxy: EventLoopProxy<AppEvent>) 
 			Ok(BackendCmd::SendControl { id, command }) => {
 				if let Some(control) = children.get(&id).and_then(|mc| mc.control.as_ref()) {
 					control.send(None, command.json());
+				} else if let RendererCommand::RefreshFit { ticket, .. } = command {
+					emit(&proxy, BackendEvent::FitApplied { id, ticket, ok: false });
 				}
 			}
 			Ok(BackendCmd::Apply { id, group, command }) => {
@@ -1194,5 +1209,34 @@ mod tests {
 		}
 		let sent: Vec<_> = waiting.iter().map(|(_, v)| v.as_i64().unwrap()).collect();
 		assert_eq!(sent, [2, 3, 4, 5]);
+	}
+}
+
+#[test]
+#[ignore = "requires an isolated window bus and a local Renderer process"]
+fn fitting_bus_loopback() {
+	use un_link_session::Wait as _;
+	let dir = PathBuf::from(std::env::var_os("UNA_FIT_TEST").unwrap());
+	assert!(un_avatar_core::fitting::root().unwrap().starts_with(&dir));
+	let place = format!("USAGI.NETWORK.un-avatar.fit-test.{}", std::process::id());
+	let key = format!("un-avatar/runtime/{place}/renderer/1");
+	let session = un_avatar_zenoh::open_window(&place).unwrap();
+	let sub = session.declare_subscriber(format!("{key}/preview")).wait().unwrap();
+	std::fs::write(dir.join("bus.txt"), &place).unwrap();
+	let start = Instant::now();
+	while !dir.join("ready").exists() {
+		assert!(start.elapsed() < Duration::from_secs(180));
+		std::thread::sleep(Duration::from_millis(100));
+	}
+	let command = serde_json::from_slice(&std::fs::read(dir.join("request.json")).unwrap()).unwrap();
+	let start = Instant::now();
+	send_control_bus(&session, &key, command).unwrap();
+	println!("refresh_fit acknowledgement {:?}", start.elapsed());
+	send_control_bus(&session, &key, RendererCommand::SetPreview { max_width: 800, max_height: 900, interval_ms: 150 }.json()).unwrap();
+	for i in 0..3 {
+		let sample = sub.recv_timeout(Duration::from_secs(5)).unwrap().expect("stage frame");
+		let pic = Picture::decode(&sample.payload().to_bytes()).unwrap();
+		println!("stage frame {i} {:?} {:?}",pic.canvas,pic.size);
+		image::save_buffer(dir.join(format!("frame{i}.png")), &pic.rgba, pic.size.0, pic.size.1, image::ColorType::Rgba8).unwrap();
 	}
 }

@@ -6635,6 +6635,9 @@ name = "un-avatar"
 version = "3.0.0-beta.2"
 dependencies = [
  "cpal",
+ "glam",
+ "gltf",
+ "image",
  "jiff",
  "midir",
  "muda 0.17.2",
@@ -6686,6 +6689,7 @@ dependencies = [
  "half",
  "serde",
  "serde_json",
+ "sha2",
  "un-avatar-types",
 ]
 

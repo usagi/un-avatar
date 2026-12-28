@@ -9,6 +9,7 @@ use unuit_ui::Mode;
 use unuit_ui::software::{Canvas, Fonts, Run, mix_rgb};
 use unuit_ui::standard::{Prepared, Surface};
 
+mod fitting;
 pub(crate) mod pages;
 mod stage;
 
@@ -326,6 +327,16 @@ pub fn render(pixels: &mut [u32], width_px: usize, height_px: usize, scale: f32,
 		}
 		ui.fonts.backdrop.pixels = ui.pixels.to_vec();
 		ui.fonts.backdrop.key = key;
+	}
+	if let Some(room) = &state.fitting {
+		fitting::draw(&mut ui, room, w, h);
+		draw_focus(&mut ui);
+		return FrameOutput {
+			hits: ui.hits,
+			max_scroll: 0.,
+			list_rect: None,
+			list_max: 0.,
+		};
 	}
 	draw_header(&mut ui, w);
 	if state.active_field.is_none() {

@@ -7,6 +7,9 @@ mod icons;
 mod dresser;
 mod dressing;
 mod fidelity;
+mod fitting;
+#[cfg(test)]
+mod fitting_test;
 mod history;
 mod keys;
 mod knobs;
@@ -346,6 +349,182 @@ struct ShellApp {
 }
 
 impl ShellApp {
+	fn fit_event(&mut self, event: &WindowEvent) -> bool {
+		use Action::Fit;
+		use fitting::Op;
+		match event {
+			WindowEvent::CursorMoved { position, .. } => {
+				self.cursor = (position.x as f32 / self.scale, position.y as f32 / self.scale);
+				let hit = self.hit_test(self.cursor.0, self.cursor.1);
+				if let Some(ed) = self.state.fitting.as_mut().and_then(|r| r.editor.as_mut()) {
+					if let Some(Fit(Op::Slide(i))) = self.state.pressed {
+						if let Some((_, b)) = self.hits.iter().find(|(a, _)| Some(*a) == self.state.pressed) {
+							ed.slide(i, ((self.cursor.0 - b.x) / b.w * 100.).round().clamp(0., 100.) as u8, false)
+						}
+						return true;
+					}
+					if hit != self.state.hovered && self.state.pressed.is_none() {
+						ed.hover(hit)
+					}
+				}
+				return false;
+			}
+			WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => {
+				if let Some(ed) = self.state.fitting.as_mut().and_then(|r| r.editor.as_mut()) {
+					ed.hover(None)
+				}
+				self.state.pressed = None;
+				self.state.hovered = None;
+			}
+			WindowEvent::MouseInput {
+				button: MouseButton::Left,
+				state,
+				..
+			} => {
+				let hit = self.hit_test(self.cursor.0, self.cursor.1);
+				let down = self.state.pressed;
+				if hit == Some(Fit(Op::Overview)) || down == Some(Fit(Op::Overview)) {
+					if *state == ElementState::Pressed {
+						self.state.pressed = hit;
+					} else {
+						if hit == down && let Some((_, b)) = self.hits.iter().find(|(a, _)| Some(*a) == hit)
+							&& let Some(room) = self.state.fitting.as_mut() && room.live {
+							room.proof.track = false;
+							room.lens.locate((self.cursor.0 - b.x) / b.w, (self.cursor.1 - b.y) / b.h, b.w / b.h);
+							room.proof.update(room.lens);
+						}
+						self.state.pressed = None;
+					}
+					return true;
+				}
+				if let Some(ed) = self.state.fitting.as_mut().and_then(|r| r.editor.as_mut()) {
+					ed.hover(None);
+					if let Some(action @ Fit(op @ (Op::Slide(_) | Op::Pick))) = hit
+						&& let Some((_, b)) = self.hits.iter().find(|(a, _)| *a == action)
+					{
+						let x = (self.cursor.0 - b.x) / b.w;
+						let y = (self.cursor.1 - b.y) / b.h;
+						if *state == ElementState::Pressed {
+							self.state.pressed = hit;
+							if let Op::Slide(i) = op {
+								ed.slide(i, (100. * x).round().clamp(0., 100.) as u8, true)
+							}
+						} else {
+							if op == Op::Pick && hit == down {
+								ed.pick(x, y)
+							}
+							self.state.pressed = None;
+						}
+						return true;
+					}
+				}
+				return false;
+			}
+			WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+				let live = self.state.fitting.as_ref().is_some_and(|r| r.live);
+				let Some(ed) = self.state.fitting.as_mut().and_then(|r| r.editor.as_mut()) else {
+					if event.logical_key == Key::Named(NamedKey::Escape) {
+						self.state.apply(Fit(Op::Back))
+					}
+					return true;
+				};
+				if live {
+					match event.logical_key {
+						Key::Named(NamedKey::Escape) => self.state.apply(Fit(Op::Live)),
+						Key::Named(key @ (NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::ArrowUp | NamedKey::ArrowDown)) => {
+							if let Some((_, b)) = self.hits.iter().find(|(a, _)| *a == Fit(Op::Overview))
+								&& let Some(room) = self.state.fitting.as_mut()
+							{
+								let (dx, dy) = match key {
+									NamedKey::ArrowLeft => (-1., 0.),
+									NamedKey::ArrowRight => (1., 0.),
+									NamedKey::ArrowUp => (0., -1.),
+									_ => (0., 1.),
+								};
+								room.proof.track = false;
+								room.lens.pan(dx, dy, b.w / b.h);
+							room.proof.update(room.lens);
+							}
+						}
+						Key::Character(ref key) if matches!(key.as_str(), "1" | "2" | "4" | "6") => self.state.apply(Fit(Op::Magnify(key.as_bytes()[0] - b'0'))),
+						Key::Named(NamedKey::Tab) => self.move_focus(self.mods.shift_key()),
+						Key::Named(NamedKey::Enter | NamedKey::Space) => {
+							if let Some(a @ Fit(Op::Live | Op::Back | Op::Magnify(_) | Op::Locate | Op::Proof)) = self.state.focused { self.state.apply(a) }
+						}
+						_ => {}
+					}
+					return true;
+				}
+				if ed.typing {
+					match &event.logical_key {
+						Key::Named(NamedKey::Escape | NamedKey::Enter | NamedKey::Tab) => ed.typing = false,
+						Key::Named(NamedKey::Backspace) => {
+							ed.search.pop();
+						}
+						Key::Character(s) if ed.search.len() < 128 && !self.mods.control_key() => ed.search.push_str(s),
+						_ => {}
+					}
+					ed.hover(None);
+					ed.filter();
+					return true;
+				}
+				let action = match &event.logical_key {
+					Key::Named(NamedKey::Escape) if ed.trial.is_some() || ed.light.is_some() => {
+						ed.hover(None);
+						return true;
+					}
+					Key::Named(NamedKey::Escape) => Fit(Op::Back),
+					Key::Named(NamedKey::Tab) => {
+						self.move_focus(self.mods.shift_key());
+						if let Some(ed) = self.state.fitting.as_mut().and_then(|r| r.editor.as_mut()) {
+							ed.hover(self.state.focused)
+						}
+						return true;
+					}
+					Key::Named(NamedKey::Enter | NamedKey::Space) => {
+						if let Some(a) = self.state.focused {
+							a
+						} else {
+							return true;
+						}
+					}
+					Key::Named(k @ (NamedKey::ArrowLeft | NamedKey::ArrowRight)) => {
+						if let Some(Fit(Op::Slide(i))) = self.state.focused {
+							let v = ed.values[i]
+								.saturating_add_signed(if *k == NamedKey::ArrowLeft { -1 } else { 1 })
+								.min(100);
+							ed.hover(None);
+							ed.slide(i, v, !event.repeat)
+						}
+						return true;
+					}
+					Key::Character(s) if self.mods.control_key() => match s.to_ascii_lowercase().as_str() {
+						"s" => Fit(Op::Save),
+						"z" => Fit(Op::Undo),
+						"y" => Fit(Op::Redo),
+						_ => return true,
+					},
+					_ => return true,
+				};
+				self.state.apply(action);
+				self.flush_backend_cmds();
+			}
+			WindowEvent::CloseRequested
+				if self
+					.state
+					.fitting
+					.as_ref()
+					.and_then(|r| r.editor.as_ref())
+					.is_some_and(|e| e.dirty()) =>
+			{
+				self.state.apply(Fit(Op::Back))
+			}
+			WindowEvent::DroppedFile(_) | WindowEvent::MouseWheel { .. } => {}
+			_ => return false,
+		}
+		true
+	}
+
 	fn hit_test(&self, x: f32, y: f32) -> Option<Action> {
 		self.hits.iter().rev().find(|(_, b)| b.contains(x, y)).map(|(a, _)| *a)
 	}
@@ -363,7 +542,7 @@ impl ShellApp {
 	/// 舞台が目に入る間だけ、姿を送ってもらう。
 	fn sync_watch(&mut self) {
 		let seen = self.window.as_ref().filter(|w| w.is_visible() != Some(false) && w.is_minimized() != Some(true));
-		let want = seen.filter(|_| self.state.tab != Tab::Settings && !self.state.renderers.is_empty()).map(|w| {
+		let want = seen.filter(|_| self.state.fitting.as_ref().is_none_or(|r| r.live) && self.state.tab != Tab::Settings && !self.state.renderers.is_empty()).map(|w| {
 			let size = w.inner_size();
 			// 画面に出る大きさより細かい絵は要らない。
 			let high = (size.height as f32 * 0.72) as u32;
@@ -592,6 +771,13 @@ impl ApplicationHandler<AppEvent> for ShellApp {
 		}
 		self.sync_watch();
 		let now = Instant::now();
+		if let Some(room) = &mut self.state.fitting {
+			if room.tick(now)
+				&& let Some(w) = &self.window
+			{
+				w.request_redraw()
+			}
+		}
 		let shown = self.state.status_banner.is_some();
 		let banner = self.state.age_banner(now);
 		if self.state.dressing.as_ref().is_some_and(|d| d.progress().is_some()) {
@@ -606,7 +792,8 @@ impl ApplicationHandler<AppEvent> for ShellApp {
 		if due {
 			self.picture_due = None;
 		}
-		event_loop.set_control_flow(self.picture_due.into_iter().chain(banner).min().map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+		let fitting = self.state.fitting.as_ref().filter(|r| r.waiting()).map(|_| now + Duration::from_millis(35));
+		event_loop.set_control_flow(self.picture_due.into_iter().chain(banner).chain(fitting).min().map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
 	}
 
 	fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
@@ -645,6 +832,12 @@ impl ApplicationHandler<AppEvent> for ShellApp {
 	}
 
 	fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+		if self.state.fitting.is_some() && self.fit_event(&event) {
+			if let Some(w) = &self.window {
+				w.request_redraw()
+			}
+			return;
+		}
 		match event {
 			WindowEvent::CloseRequested => {
 				if self.state.settings.system_tray_enabled

@@ -507,6 +507,19 @@ fn draw_side(ui: &mut Painter<'_>, b: Bounds) -> f32 {
 		if ready && !r.live.outfits.is_empty() {
 			let asked = actor.and_then(|a| a.dressing(Instant::now()));
 			let now = asked.or(r.live.outfit.as_deref()).unwrap_or_default();
+			if s.fit_target().is_some() {
+				ui.key_button(
+					area(b.x, y, b.w, 38.),
+					if s.i18n.is_japanese() {
+						"この衣装のフィット感を調整"
+					} else {
+						"Adjust outfit fit"
+					},
+					Action::OpenFit,
+					false,
+				);
+				y += 46.;
+			}
 			y = outfits(ui, b, y, &r.profile_id, &r.live.outfits, now);
 		}
 		if ready && !r.live.props.is_empty() {
@@ -746,7 +759,7 @@ impl Painter<'_> {
 		self.picture(picture, dst, opacity);
 	}
 
-	fn picture(&mut self, picture: &Picture, dst: Bounds, opacity: u8) {
+	pub(super) fn picture(&mut self, picture: &Picture, dst: Bounds, opacity: u8) {
 		let clip = self.clip;
 		let mut c = Canvas::new(self.pixels, self.stride, self.scale, &mut self.fonts.regular).expect("valid frame buffer");
 		let (w, h) = (picture.size.0 as usize, picture.size.1 as usize);

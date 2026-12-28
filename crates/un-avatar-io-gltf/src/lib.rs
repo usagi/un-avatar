@@ -23519,6 +23519,15 @@ mod tests {
 		sets[1]["operations"][0]["target"]["path"] = "Garment/Coat".into();
 		sets[1]["operations"][0]["visible"] = false.into();
 		let scene = doc.scene.as_mut().unwrap();
+		// An explicit adjustment must survive even when another tool wrote the file.
+		let mut explicit = s.clone();
+		explicit["generator"] = "external".into();
+		let mut adjustment = explicit["wardrobe"]["sets"][0]["operations"][1].clone();
+		adjustment["value"] = 25.into();
+		explicit["wardrobe"]["sets"][1]["operations"].as_array_mut().unwrap().push(adjustment);
+		dress_visibility::prepare(scene, &mut explicit);
+		assert!(explicit["modularAvatar"]["components"][0][dress_visibility::GARMENTS].is_array());
+		assert_eq!(explicit["wardrobe"]["sets"][1]["operations"].as_array().unwrap().last().unwrap()["value"], 25);
 		dress_visibility::prepare(scene, s);
 		let mut report = ImportReport::default();
 		apply_unavatar_base_wardrobe(scene, u, &mut report);

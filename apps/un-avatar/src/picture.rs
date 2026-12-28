@@ -16,6 +16,11 @@ const HEAD: usize = 28;
 impl Picture {
 	/// `un-avatar-renderer` の `preview` を読む。長さや大きさが合わなければ使わない。
 	pub fn decode(bytes: &[u8]) -> Option<Self> {
+		let mut picture = Self::decode_raw(bytes)?;
+		picture.soften_cut();
+		Some(picture)
+	}
+	pub fn decode_raw(bytes: &[u8]) -> Option<Self> {
 		if bytes.len() < HEAD || &bytes[..4] != MAGIC {
 			return None;
 		}
@@ -33,7 +38,6 @@ impl Picture {
 		}
 		let mut picture = Self { canvas, origin, size, rgba: bytes[HEAD..].to_vec() };
 		picture.separate_alpha();
-		picture.soften_cut();
 		Some(picture)
 	}
 

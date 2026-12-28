@@ -10172,6 +10172,50 @@ impl GpuState {
 			return;
 		}
 		let size = crate::preview::fit_within(self.render_pixel_dims(), max);
+		self.draw_preview_at(size);
+	}
+
+	// Project the original pick in model space, even if the morph later removes it.
+	pub(crate) fn proof_focus(&self, point: [f32; 3], map: &crate::preview::PreviewImage) -> [f32; 2] {
+		let aspect = 768. / 960.;
+		let fovy = vertical_fov_from_diagonal(self.camera.diagonal_fov_deg.to_radians(), aspect);
+		let projection = Mat4::perspective_rh(fovy, aspect, CAMERA_NEAR_CLIP_M, CAMERA_FAR_CLIP_M);
+		let view = Mat4::look_at_rh(self.camera.position(), self.camera.target, Vec3::Y);
+		let ndc = (projection * view).project_point3(Vec3::from_array(point));
+		let height = map.size.1 as f32;
+		[
+			((ndc.x + 1.) * 384. - map.origin.0 as f32 - map.size.0 as f32 * 0.5) / height,
+			((1. - ndc.y) * 480. - map.origin.1 as f32) / height,
+		]
+	}
+
+	pub(crate) fn proof(&mut self, yaw: f32, crop: Option<[f32; 4]>) -> Result<crate::preview::PreviewImage, String> {
+		self.frame_shot(crate::preview::CameraShot::Full)?;
+		self.set_camera_orbit(Some(std::f32::consts::PI + yaw.to_radians()), None, None);
+		// Refresh default morph weights after reloading the saved outfit.
+		let revision = self.document_revision.load(Ordering::Acquire);
+		self.refresh_scene_draw_state(Some(revision), false);
+		// Off-axis projection of the requested rectangle in the overview.
+		let size = if crop.is_some() { (1520, 1320) } else { (768, 960) };
+		let transform = match crop {
+			Some([x, y, w, h]) => {
+				Mat4::from_scale(Vec3::new(1. / w, 1. / h, 1.)) * Mat4::from_translation(Vec3::new(1. - 2. * x - w, 2. * y + h - 1., 0.))
+			}
+			None => Mat4::IDENTITY,
+		};
+		self.write_projected_globals(768, 960, false, transform);
+		self.draw_preview_at(size);
+		let started = std::time::Instant::now();
+		while self.preview_pending() && started.elapsed().as_secs() < 30 {
+			if let Some(image) = self.take_preview() {
+				return Ok(image);
+			}
+			std::thread::sleep(std::time::Duration::from_millis(2));
+		}
+		Err("proof readback failed".into())
+	}
+
+	fn draw_preview_at(&mut self, size: (u32,u32)) {
 		let (format, samples) = (self.config.format, aa_sample_count(self.aa));
 		if self
 			.preview
@@ -11698,6 +11742,18 @@ impl GpuState {
 		Ok(activations)
 	}
 
+	pub(crate) fn refresh_fit(&mut self, set_id: &str, model: &str) -> Result<(), String> {
+		let mut doc = self.document.as_ref().ok_or("no model")?.write().map_err(|_| "document unavailable")?;
+		let dir = doc.runtime_state.fitting.directory.as_deref().ok_or("not a fitting model")?;
+		if dir.file_name().and_then(|s| s.to_str()) != Some(model) {
+			return Err("fitting model changed".into());
+		}
+		un_avatar_core::fitting::apply(&mut doc, set_id).map_err(|e| e.to_string())?;
+		drop(doc);
+		self.invalidate_applied_document_state();
+		Ok(())
+	}
+
 	pub(crate) fn apply_wardrobe_set(&mut self, set_id: &str) -> Result<(), String> {
 		let Some(doc_arc) = self.document.as_ref() else {
 			return Err("document is not attached".to_string());
@@ -12230,7 +12286,17 @@ impl GpuSceneBuildContext {
 		timings.rest_nodes = rest_nodes_start.elapsed();
 		let expressions_start = Instant::now();
 		let expression_presets = expression_preset_names(runtime_model.expression_catalog());
-		let dynamic_morph_target_names = animator_dynamic_morph_target_names(&document);
+		let mut dynamic_morph_target_names = animator_dynamic_morph_target_names(&document);
+		// Zero-weight fitting targets must remain adjustable after the first upload.
+		if document.runtime_state.fitting.directory.is_some()
+			&& let Some(scene) = document.scene.as_ref()
+		{
+			for part in scene.meshes.iter().flatten().filter(|p| p.morph_target_names.len() <= 128) {
+				dynamic_morph_target_names.extend(part.morph_target_names.iter().cloned());
+			}
+			dynamic_morph_target_names.sort_unstable();
+			dynamic_morph_target_names.dedup();
+		}
 		timings.expressions = expressions_start.elapsed();
 		let mut scene_meshes = None;
 		let mut scene_world_bounds = None;
@@ -12936,6 +13002,10 @@ impl GpuState {
 	}
 
 	fn write_frame_globals(&mut self, width: u32, height: u32, advance_audio_link: bool) {
+		self.write_projected_globals(width, height, advance_audio_link, Mat4::IDENTITY);
+	}
+
+	fn write_projected_globals(&mut self, width: u32, height: u32, advance_audio_link: bool, transform: Mat4) {
 		let aspect = width.max(1) as f32 / height.max(1) as f32;
 		let diagonal_rad = self.camera.diagonal_fov_deg.to_radians();
 		let fovy = vertical_fov_from_diagonal(diagonal_rad, aspect);
@@ -12943,7 +13013,7 @@ impl GpuState {
 		let cam_pos = self.camera.position();
 		let look_at = self.camera.target;
 		let view = Mat4::look_at_rh(cam_pos, look_at, Vec3::Y);
-		let view_proj = proj * view;
+		let view_proj = transform * (proj * view);
 		let inv_view_proj = view_proj.inverse();
 		let light_dir = self.directional_light_dir(cam_pos, look_at, view);
 		let light = Vec4::from((light_dir, 0.0));

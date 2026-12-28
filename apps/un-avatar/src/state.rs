@@ -196,6 +196,8 @@ pub enum Action {
 	/// 表情。値は、選べる表情の並びでの順番。
 	PickFace(Option<usize>),
 	PickOutfit(usize),
+	OpenFit,
+	Fit(crate::fitting::Op),
 	/// 小物を付け外しする。値は、小物の並びでの順番。
 	ToggleProp(usize),
 	/// ダイヤルを、着ただけの姿の値に戻す。
@@ -408,6 +410,7 @@ impl AppSettings {
 }
 
 pub struct AppState {
+	pub fitting: Option<crate::fitting::Room>,
 	pub version: String,
 	pub tab: Tab,
 	pub pref: Pref,
@@ -605,6 +608,7 @@ impl AppState {
 			banner_seen: None,
 			unpm_status: None,
 			pending_cmds: Vec::new(),
+			fitting: None,
 			preview_mode: false,
 			about: HashMap::new(),
 			to_copy: None,
@@ -1257,6 +1261,13 @@ impl AppState {
 	/// 窓を閉じる。保存していない変更があれば、先にたずねる。
 	pub fn leave(&mut self) {
 		self.for_update = false;
+		if let Some(room) = &mut self.fitting
+			&& room.editor.as_ref().is_some_and(|ed| ed.dirty())
+		{
+			room.confirm = true;
+			return;
+		}
+		self.fitting = None;
 		self.commit_active_field();
 		if self.unsaved() { self.ask = Some(Ask::Exit) } else { self.exit_now = true }
 	}
@@ -1412,6 +1423,9 @@ impl AppState {
 	}
 
 	pub fn apply(&mut self, action: Action) {
+		if self.fitting.is_some() && !matches!(action, Action::Fit(_)) {
+			return;
+		}
 		if !matches!(action, Action::FocusField(_)) {
 			self.commit_active_field();
 		}
@@ -1652,6 +1666,30 @@ impl AppState {
 					self.control(id, RendererCommand::SetExpressionOverride { name, weight: 1. });
 				}
 			}
+			Action::OpenFit => {
+				let Some((path, id, title)) = self.fit_target() else { return };
+				let Some(actor) = self.stage_selected() else { return };
+				self.fitting = Some(crate::fitting::Room::open(actor, path, id, title));
+				self.hovered = None;
+				self.focused = None;
+			}
+			Action::Fit(op) => {
+				let Some(room) = &mut self.fitting else { return };
+				if op == crate::fitting::Op::Live {
+					self.hovered = None;
+					self.focused = None;
+				}
+				if room.run(op) {
+					self.fitting = None;
+					self.hovered = None;
+					self.focused = None;
+				} else if op == crate::fitting::Op::Save && room.status == crate::fitting::Status::Idle && room.error.is_none()
+					&& let Some(command) = room.request()
+				{
+					let id = room.actor;
+					self.control(id, command);
+				}
+			}
 			Action::PickOutfit(i) => {
 				let Some((id, set_id)) = self.on_stage().and_then(|r| Some((r.id, r.live.outfits.get(i)?.0.clone()))) else { return };
 				if let Some(set_id) = self.stage.actors.entry(id).or_default().dress(set_id, Instant::now()) {
@@ -1817,6 +1855,29 @@ impl AppState {
 		by_source(&r.live.sources).into_iter().map(line).collect()
 	}
 
+	pub fn fit_target(&self) -> Option<(PathBuf, String, String)> {
+		let r = self.on_stage()?;
+		if self.stage.actors.get(&r.id).and_then(|a| a.dressing(Instant::now())).is_some() {
+			return None;
+		}
+		let p = self.profiles.iter().find(|p| p.id == r.profile_id)?;
+		let path = Path::new(p.model());
+		if !path.extension()?.eq_ignore_ascii_case("unavatar") {
+			return None;
+		}
+		let path = if path.is_absolute() {
+			path.to_owned()
+		} else {
+			p.path.parent()?.join(path)
+		};
+		let id = r.live.outfit.as_deref().filter(|id| !id.is_empty()).unwrap_or(&r.live.outfit_base);
+		let entry = r.live.outfits.iter().find(|o| o.0 == id)?;
+		Some((
+			path,
+			id.to_string(),
+			format!("{}  /  {}", r.profile_name, self.outfit_name(&r.profile_id, entry)),
+		))
+	}
 	fn on_stage(&self) -> Option<&RendererSnapshot> {
 		let id = self.stage_selected()?;
 		self.renderers.iter().find(|r| r.id == id)
@@ -2168,6 +2229,18 @@ impl AppState {
 
 	pub fn handle_backend_event(&mut self, event: BackendEvent) {
 		match event {
+			BackendEvent::FitApplied { id, ticket, ok } => {
+				use crate::fitting::Status;
+				if let Some(room) = &mut self.fitting
+					&& room.actor == id && room.status == Status::Pending(ticket)
+				{
+					room.applied(ticket, ok, self.pressed.is_some());
+					if room.live {
+						self.focused = None;
+						self.hovered = None;
+					}
+				}
+			}
 			BackendEvent::RendererUpdate(snap) => {
 				let actor = self.stage.actors.entry(snap.id).or_default();
 				let failed = actor.outfit_failed(&snap.live);
@@ -2195,6 +2268,11 @@ impl AppState {
 				let Some(picture) = picture else { return };
 				let actor = self.stage.actors.entry(id).or_default();
 				actor.show(picture);
+				if let Some(room) = &mut self.fitting
+					&& room.actor == id && room.status == crate::fitting::Status::Waiting
+				{
+					room.received();
+				}
 				let next = actor.dress_next(Instant::now());
 				let source = self.profiles.iter().find(|p| p.id == owner).and_then(look_source);
 				if let Some((_, source)) = source

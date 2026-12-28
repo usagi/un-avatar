@@ -190,9 +190,13 @@ pub(crate) fn apply_required_wardrobe_set(document: &mut UnaDocument, wardrobe_s
 		resolved_base = base_wardrobe_set_id(document).ok_or_else(|| ".unavatar wardrobe base set not found".to_string())?;
 		resolved_base.as_str()
 	};
+	un_avatar_core::fitting::restore(document);
 	let report =
 		apply_unavatar_wardrobe_set(document, set_id).map_err(|e| format!(".unavatar wardrobe set `{set_id}` not applied: {e}"))?;
 	log_wardrobe_apply_report(set_id, &report);
+	if let Err(e) = un_avatar_core::fitting::apply(document, set_id) {
+		eprintln!("un-avatar-renderer: fitting {set_id}: {e}");
+	}
 	Ok(report)
 }
 
@@ -371,7 +375,15 @@ fn load_document_inner(
 			let step_started = Instant::now();
 			let mut document = res.document;
 			add_enabled_expression_runtime_actions(&mut document, enabled_animator_action_ids, animator_action_values);
-			apply_requested_wardrobe_set(&mut document, wardrobe_set);
+			if let Err(e) = un_avatar_core::fitting::attach(&mut document, path) {
+				eprintln!("un-avatar-renderer: fitting: {e}");
+			}
+			if apply_requested_wardrobe_set(&mut document, wardrobe_set).is_none()
+				&& let Some(id) = base_wardrobe_set_id(&document)
+				&& let Err(e) = un_avatar_core::fitting::apply(&mut document, &id)
+			{
+				eprintln!("un-avatar-renderer: fitting {id}: {e}");
+			}
 			if profile {
 				log_import_profile_step(path, "apply_wardrobe_set", step_started);
 			}
@@ -458,6 +470,61 @@ fn stable_identifier(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+	#[test]
+	#[ignore = "requires a fitting_walk transfer and isolated profile"]
+	fn fitting_transfer() {
+		use un_avatar_core::fitting as store;
+		let dir = std::path::PathBuf::from(std::env::var_os("UNA_FIT_TEST").unwrap());
+		let path = std::path::PathBuf::from(std::env::var_os("UNA_FIT_MODEL").unwrap());
+		let root = store::root().unwrap();
+		assert!(root.starts_with(dir.join("Renderer")));
+		let folder = store::folder(&root, &std::fs::read(&path).unwrap());
+		std::fs::create_dir_all(&folder).unwrap();
+		let r: store::Record = serde_json::from_slice(&std::fs::read(dir.join("transfer.json")).unwrap()).unwrap();
+		std::fs::copy(dir.join("transfer.json"), store::file(&folder, &r.outfit)).unwrap();
+		let mut arc = load_document(&path, Some(&r.outfit), &[], &Default::default(), false, true).unwrap();
+		let doc = Arc::get_mut(&mut arc).unwrap();
+		let (&node, keys) = r.values.first_key_value().unwrap();
+		let (key, &v) = keys.first_key_value().unwrap();
+		let weight = |d: &UnaDocument| {
+			let s = d.scene.as_ref().unwrap();
+			s.meshes[s.nodes[node].mesh.unwrap()]
+				.iter()
+				.find_map(|p| {
+					p.morph_target_names
+						.iter()
+						.position(|n| n == key)
+						.map(|i| p.default_morph_weights.get(i).copied().unwrap_or_default())
+				})
+				.unwrap()
+		};
+		let expected = v as f32 / 100.;
+		assert_eq!(weight(doc), expected);
+		apply_required_wardrobe_set(doc, "").unwrap();
+		let base = weight(doc);
+		apply_required_wardrobe_set(doc, &r.outfit).unwrap();
+		assert_eq!(weight(doc), expected);
+		let mut different = store::read(&folder, &r.outfit).unwrap();
+		different.get_mut(&node).unwrap().insert(key.clone(), 37);
+		std::fs::write(
+			store::file(&folder, &r.outfit),
+			serde_json::to_vec(&store::Record {
+				version: 1,
+				outfit: r.outfit.clone(),
+				values: different,
+			})
+			.unwrap(),
+		)
+		.unwrap();
+		apply_required_wardrobe_set(doc, &r.outfit).unwrap();
+		assert_eq!(weight(doc), 0.37);
+		apply_required_wardrobe_set(doc, "").unwrap();
+		assert_ne!(base, 0.37);
+		assert_eq!(weight(doc), base);
+		apply_required_wardrobe_set(doc, &r.outfit).unwrap();
+		assert_eq!(weight(doc), 0.37);
+		println!("verified {node} {key} {expected} -> {base} -> {expected}, 0.37 -> {base} -> 0.37");
+	}
 	use super::*;
 
 	#[test]

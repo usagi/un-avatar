@@ -833,6 +833,8 @@ pub struct UnaAccessoryLoop {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UnaRuntimeState {
+    #[serde(skip)]
+    pub fitting: fitting::RuntimeFit,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub accessory_loops: Vec<UnaAccessoryLoop>,
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -10979,3 +10981,5 @@ mod tests {
 		assert_eq!(still, rest);
 	}
 }
+
+pub mod fitting;

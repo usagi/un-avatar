@@ -5,7 +5,6 @@ use std::{
 	fs,
 	io::{BufReader, BufWriter, Read, Write},
 	path::{Path, PathBuf},
-	sync::atomic::{AtomicBool, Ordering},
 	thread,
 	time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -519,23 +518,17 @@ fn bleed_transparent_rgb(rgba: &mut [u8], width: u32, height: u32) {
 	if rgba.len() != expected || width == 0 || height == 0 {
 		return;
 	}
-	let mut scratch = rgba.to_vec();
-	for _ in 0..8 {
-		let changed = AtomicBool::new(false);
-		scratch.copy_from_slice(rgba);
-		fill_bleed_transparent_rgb(rgba, width, height, &mut scratch, &changed);
-		if !changed.load(Ordering::Relaxed) {
-			break;
-		}
-		rgba.copy_from_slice(&scratch);
-	}
+	// Only alpha >= 250 contributes, and only pixels below 250 are changed.
+	// No write can become a neighbour source, so one pass is a fixed point.
+	let source = rgba.to_vec();
+	fill_bleed_transparent_rgb(&source, width, height, rgba);
 }
 
-fn fill_bleed_transparent_rgb(src: &[u8], width: u32, height: u32, dst: &mut [u8], changed: &AtomicBool) {
+fn fill_bleed_transparent_rgb(src: &[u8], width: u32, height: u32, dst: &mut [u8]) {
 	let row_bytes = (width as usize) * 4;
 	let stripes = parallel_row_stripes(height, PARALLEL_TEXTURE_MIN_ROWS_PER_WORKER);
 	if stripes.len() <= 1 {
-		fill_bleed_transparent_rgb_rows(src, width, height, 0, dst, changed);
+		fill_bleed_transparent_rgb_rows(src, width, height, 0, dst);
 		return;
 	}
 	let mut remaining = dst;
@@ -544,12 +537,12 @@ fn fill_bleed_transparent_rgb(src: &[u8], width: u32, height: u32, dst: &mut [u8
 			let chunk_len = (stripe.len as usize) * row_bytes;
 			let (chunk, rest) = remaining.split_at_mut(chunk_len);
 			remaining = rest;
-			scope.spawn(move || fill_bleed_transparent_rgb_rows(src, width, height, stripe.start, chunk, changed));
+			scope.spawn(move || fill_bleed_transparent_rgb_rows(src, width, height, stripe.start, chunk));
 		}
 	});
 }
 
-fn fill_bleed_transparent_rgb_rows(src: &[u8], width: u32, height: u32, start_y: u32, dst: &mut [u8], changed: &AtomicBool) {
+fn fill_bleed_transparent_rgb_rows(src: &[u8], width: u32, height: u32, start_y: u32, dst: &mut [u8]) {
 	let row_bytes = (width as usize) * 4;
 	for (row_index, row) in dst.chunks_exact_mut(row_bytes).enumerate() {
 		let y = start_y + row_index as u32;
@@ -584,7 +577,6 @@ fn fill_bleed_transparent_rgb_rows(src: &[u8], width: u32, height: u32, start_y:
 				row[dst_i] = (rgb[0] / count) as u8;
 				row[dst_i + 1] = (rgb[1] / count) as u8;
 				row[dst_i + 2] = (rgb[2] / count) as u8;
-				changed.store(true, Ordering::Relaxed);
 			}
 		}
 	}
@@ -920,18 +912,17 @@ fn build_rgba_mips(rgba: &[u8], width: u32, height: u32) -> Vec<(u32, u32, Vec<u
 	build_rgba_mips_with_mode(rgba, width, height, TextureMipmapFilter::Box2x2, false)
 }
 
-fn resize_rgba_to_max_dimension(rgba: &[u8], width: u32, height: u32, max_dimension: u32) -> (u32, u32, Vec<u8>) {
+fn resize_rgba_to_max_dimension(rgba: Vec<u8>, width: u32, height: u32, max_dimension: u32) -> (u32, u32, Vec<u8>) {
 	let width = width.max(1);
 	let height = height.max(1);
 	let max_dimension = max_dimension.max(1);
 	if width <= max_dimension && height <= max_dimension {
-		return (width, height, normalized_rgba_base(rgba, width, height));
+		return (width, height, rgba);
 	}
 	let long_edge = width.max(height) as u64;
 	let new_width = (((width as u64) * (max_dimension as u64) + long_edge / 2) / long_edge).max(1) as u32;
 	let new_height = (((height as u64) * (max_dimension as u64) + long_edge / 2) / long_edge).max(1) as u32;
-	let base = normalized_rgba_base(rgba, width, height);
-	let image = image::RgbaImage::from_raw(width, height, base).expect("normalized rgba dimensions");
+	let image = image::RgbaImage::from_raw(width, height, rgba).expect("normalized rgba dimensions");
 	let resized = image::imageops::resize(&image, new_width, new_height, FilterType::Triangle);
 	(new_width, new_height, resized.into_raw())
 }
@@ -1249,7 +1240,7 @@ fn build_processed_texture(
 	let base = alpha_safe_rgba_base(rgba, src_width, src_height, role);
 	let (width, height, rgba) = match max_dimension.map(|value| value.max(1)) {
 		Some(max_dimension) if src_width > max_dimension || src_height > max_dimension => {
-			resize_rgba_to_max_dimension(&base, src_width, src_height, max_dimension)
+			resize_rgba_to_max_dimension(base, src_width, src_height, max_dimension)
 		}
 		_ => (src_width, src_height, base),
 	};
@@ -2040,6 +2031,21 @@ mod tests {
 	}
 
 	#[test]
+	fn bleed_is_a_fixed_point_even_at_the_alpha_boundary() {
+		for (w, h) in [(1, 1), (3, 4), (69, 513)] {
+			let mut data: Vec<_> = (0..w * h)
+				.flat_map(|i| [i as u8, (i / 11) as u8, (i % 17) as u8, [0, 249, 250, 255, 50][i as usize % 5]])
+				.collect();
+			bleed_transparent_rgb(&mut data, w, h);
+			let once = data.clone();
+			for _ in 1..8 {
+				bleed_transparent_rgb(&mut data, w, h);
+			}
+			assert_eq!(once, data);
+		}
+	}
+
+	#[test]
 	fn transparent_rgb_is_filled_for_base_upload() {
 		let rgba = vec![
 			10, 20, 30, 255, 0, 0, 0, 0, //
@@ -2099,7 +2105,7 @@ mod tests {
 	#[test]
 	fn texture_limit_resize_preserves_aspect_ratio() {
 		let rgba = vec![255; 8 * 4 * 4];
-		let (width, height, resized) = resize_rgba_to_max_dimension(&rgba, 8, 4, 4);
+		let (width, height, resized) = resize_rgba_to_max_dimension(rgba, 8, 4, 4);
 		assert_eq!((width, height), (4, 2));
 		assert_eq!(resized.len(), 4 * 2 * 4);
 	}

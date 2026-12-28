@@ -19,13 +19,10 @@ fn hidden(ops: &[Value], path: &str) -> bool {
 }
 
 pub(super) fn prepare(scene: &UnaSceneSnapshot, source: &mut Value) {
-	if !source
+	let generated = source
 		.get("generator")
 		.and_then(Value::as_str)
-		.is_some_and(|g| g.starts_with("U.N. Avatar "))
-	{
-		return;
-	}
+		.is_some_and(|g| g.starts_with("U.N. Avatar "));
 	let Some(sets) = source.pointer("/wardrobe/sets").and_then(Value::as_array) else {
 		return;
 	};
@@ -105,6 +102,22 @@ pub(super) fn prepare(scene: &UnaSceneSnapshot, source: &mut Value) {
 		let paired = shoes && has("socks");
 		let fitted = has("corset") && has("vest");
 		for (index, children, mask) in &masks {
+			if !children.iter().all(|(p, _)| hidden(ops, p)) {
+				continue;
+			}
+			// A covered region may still be edited later. Never discard its triangles
+			// when the garment is removable. Keep automatic resets limited to UNA.
+			let explicit = ops.iter().any(|op| {
+				op["type"] == "blendShapeWeight"
+					&& op["name"] == mask["name"]
+					&& operation_target_path(op) == operation_target_path(mask)
+			});
+			if generated || explicit {
+				reversible.insert(*index, children.iter().map(|(_, i)| *i).collect::<Vec<_>>());
+			}
+			if !generated || explicit {
+				continue;
+			}
 			// Keep covered parts masked. A new fitted bodice can still expose the collar and arms.
 			let part = mask["name"]
 				.as_str()
@@ -121,16 +134,11 @@ pub(super) fn prepare(scene: &UnaSceneSnapshot, source: &mut Value) {
 				continue;
 			}
 
-			if children.iter().all(|(p, _)| hidden(ops, p)) {
-				reversible.insert(*index, children.iter().map(|(_, i)| *i).collect::<Vec<_>>());
-				if !ops.iter().any(|o| o["name"] == mask["name"] && o["target"] == mask["target"]) {
-					let mut reset = mask.clone();
-					reset["value"] = 0.0.into();
-					ops.push(reset);
-				}
-			}
+			let mut reset = mask.clone();
+			reset["value"] = 0.0.into();
+			ops.push(reset);
 		}
-		if paired {
+		if generated && paired {
 			footwear(&base, ops);
 		}
 	}
