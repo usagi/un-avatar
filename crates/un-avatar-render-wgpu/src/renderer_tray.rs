@@ -198,6 +198,15 @@ impl RendererTray {
 		})
 	}
 
+	pub(crate) fn portrait(&self, pixels: Vec<u8>) {
+		match &self.backend {
+			RendererTrayBackend::Worker { tx, .. } => {
+				let _ = tx.send(RendererTrayWorkerCommand::Portrait(pixels));
+			}
+			RendererTrayBackend::Local { icon, .. } => set_portrait(icon, pixels),
+		}
+	}
+
 	pub(crate) fn refresh(&mut self, opts: &AvatarWindowOptions, snapshot: &RendererRuntimeSnapshot) {
 		match &mut self.backend {
 			RendererTrayBackend::Worker { tx, .. } => {
@@ -241,6 +250,7 @@ impl Drop for RendererTray {
 }
 
 enum RendererTrayWorkerCommand {
+	Portrait(Vec<u8>),
 	Refresh {
 		opts: AvatarWindowOptions,
 		snapshot: RendererRuntimeSnapshot,
@@ -458,6 +468,7 @@ fn renderer_tray_worker(
 					last_menu_key = key;
 				}
 			}
+			Ok(RendererTrayWorkerCommand::Portrait(pixels)) => set_portrait(&icon, pixels),
 			Ok(RendererTrayWorkerCommand::Shutdown) => break,
 			Err(mpsc::RecvTimeoutError::Timeout) => {}
 			Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -515,9 +526,7 @@ pub(crate) fn open_supervisor(manifest_path: Option<&Path>) -> Result<(), String
 		const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 		command.creation_flags(CREATE_NO_WINDOW);
 	}
-	command
-		.spawn()
-		.map_err(|error| format!("open {}: {error}", exe.display()))?;
+	command.spawn().map_err(|error| format!("open {}: {error}", exe.display()))?;
 	Ok(())
 }
 
@@ -1649,26 +1658,19 @@ fn load_tray_icon(path: Option<&Path>) -> Option<TrayIconImage> {
 	TrayIconImage::from_rgba(image.into_raw(), width, height).ok()
 }
 
-fn default_tray_icon() -> TrayIconImage {
-	let size = 32u32;
-	let mut rgba = vec![0u8; (size * size * 4) as usize];
-	for y in 0..size {
-		for x in 0..size {
-			let idx = ((y * size + x) * 4) as usize;
-			let in_border = !(4..28).contains(&x) || !(4..28).contains(&y);
-			let in_u = (8..12).contains(&x) && (8..24).contains(&y)
-				|| (20..24).contains(&x) && (8..24).contains(&y)
-				|| (12..20).contains(&x) && (20..24).contains(&y);
-			if in_border {
-				rgba[idx..idx + 4].copy_from_slice(&[34, 42, 54, 255]);
-			} else if in_u {
-				rgba[idx..idx + 4].copy_from_slice(&[86, 187, 255, 255]);
-			} else {
-				rgba[idx..idx + 4].copy_from_slice(&[18, 24, 32, 255]);
-			}
-		}
+fn set_portrait(icon: &TrayIcon, pixels: Vec<u8>) {
+	if let Ok(image) = TrayIconImage::from_rgba(pixels, 64, 64)
+		&& let Err(err) = icon.set_icon(Some(image))
+	{
+		eprintln!("un-avatar-renderer: tray portrait: {err}");
 	}
-	TrayIconImage::from_rgba(rgba, size, size).expect("generated tray icon dimensions are valid")
+}
+fn default_tray_icon() -> TrayIconImage {
+	let image = image::load_from_memory(include_bytes!("../../../assets/brand/un-avatar-artwork-renderer.png"))
+		.expect("bundled Renderer icon")
+		.thumbnail_exact(64, 64)
+		.into_rgba8();
+	TrayIconImage::from_rgba(image.into_raw(), 64, 64).expect("bundled tray icon dimensions")
 }
 
 #[cfg(test)]

@@ -10,6 +10,8 @@
 
 **Trying the beta** — Close the current app, back up your settings and install the beta in a separate folder. To go back, close the beta and use the previous version with the settings you backed up.
 
+**Background and frame** — Select the avatar on stage and open **Settings → Output and window**. Enable **Clear background** for transparency in OBS. Set **Show the window frame** separately. Select **Save**, then **Call again now** if prompted. This briefly interrupts video, so check it before going live.
+
 New avatars are set to receive motion from U.N. Motion.
 
 **Upgrading from an older version** — Update both sender and receiver to versions that support UNLink. Keeping your settings does not make a Zenoh-only app compatible. Match the motion name in Motion and Avatar on this PC. For another PC, find the sender and pair again with its code instead of reusing a TCP address.

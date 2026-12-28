@@ -24,7 +24,7 @@ default-members = ["apps/un-avatar"]
 resolver = "3"
 
 [workspace.package]
-version = "3.0.0-beta.1"
+version = "3.0.0-beta.2"
 edition = "2024"
 authors = ["usagi / USAGI.NETWORK"]
 license = "MIT"
@@ -45,6 +45,6 @@ crossbeam-channel = "0.5"
 un-link-session = { version = "=0.1.0" }
 jiff = "0.2"
 unuit = { version = "=2.1.0", default-features = false }
-unuit-ui = { version = "=4.2.0", default-features = false }
+unuit-ui = { version = "=4.3.0", default-features = false }
 un-packagemanager = "=2.3.0"
 unpm-build = "=2.1.1"

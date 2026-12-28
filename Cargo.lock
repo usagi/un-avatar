@@ -5093,7 +5093,7 @@ dependencies = [
 
 [[package]]
 name = "sample-io-plugin"
-version = "3.0.0-beta.1"
+version = "3.0.0-beta.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -6632,7 +6632,7 @@ dependencies = [
 
 [[package]]
 name = "un-avatar"
-version = "3.0.0-beta.1"
+version = "3.0.0-beta.2"
 dependencies = [
  "cpal",
  "jiff",
@@ -6662,7 +6662,7 @@ dependencies = [
 
 [[package]]
 name = "un-avatar-cli"
-version = "3.0.0-beta.1"
+version = "3.0.0-beta.2"
 dependencies = [
  "clap",
  "glam",
@@ -6681,7 +6681,7 @@ dependencies = [
 
 [[package]]
 name = "un-avatar-core"
-version = "3.0.0-beta.1"
+version = "3.0.0-beta.2"
 dependencies = [
  "half",
  "serde",
@@ -6691,7 +6691,7 @@ dependencies = [
 
 [[package]]
 name = "un-avatar-io"
-version = "3.0.0-beta.1"
+version = "3.0.0-beta.2"
 dependencies = [
  "serde",
  "un-avatar-core",
@@ -6700,7 +6700,7 @@ dependencies = [
 
 [[package]]
 name = "un-avatar-io-gltf"
-version = "3.0.0-beta.1"
+version = "3.0.0-beta.2"
 dependencies = [
  "exr",
  "glam",
@@ -6715,7 +6715,7 @@ dependencies = [
 
 [[package]]
 name = "un-avatar-io-unity"
-version = "3.0.0-beta.1"
+version = "3.0.0-beta.2"
 dependencies = [
  "bevy_mikktspace",
  "flate2",
@@ -6731,7 +6731,7 @@ dependencies = [
 
 [[package]]
 name = "un-avatar-io-vrm"
-version = "3.0.0-beta.1"
+version = "3.0.0-beta.2"
 dependencies = [
  "glam",
  "gltf",
@@ -6745,7 +6745,7 @@ dependencies = [
 
 [[package]]
 name = "un-avatar-material"
-version = "3.0.0-beta.1"
+version = "3.0.0-beta.2"
 dependencies = [
  "un-avatar-core",
  "un-avatar-types",
@@ -6753,7 +6753,7 @@ dependencies = [
 
 [[package]]
 name = "un-avatar-motion"
-version = "3.0.0-beta.1"
+version = "3.0.0-beta.2"
 dependencies = [
  "un-avatar-core",
  "un-avatar-types",
@@ -6763,7 +6763,7 @@ dependencies = [
 
 [[package]]
 name = "un-avatar-optimizer"
-version = "3.0.0-beta.1"
+version = "3.0.0-beta.2"
 dependencies = [
  "clap",
  "image",
@@ -6772,7 +6772,7 @@ dependencies = [
 
 [[package]]
 name = "un-avatar-plugin-host"
-version = "3.0.0-beta.1"
+version = "3.0.0-beta.2"
 dependencies = [
  "sample-io-plugin",
  "serde",
@@ -6783,7 +6783,7 @@ dependencies = [
 
 [[package]]
 name = "un-avatar-render-wgpu"
-version = "3.0.0-beta.1"
+version = "3.0.0-beta.2"
 dependencies = [
  "block_compression",
  "bytemuck",
@@ -6830,7 +6830,7 @@ dependencies = [
 
 [[package]]
 name = "un-avatar-skeleton"
-version = "3.0.0-beta.1"
+version = "3.0.0-beta.2"
 dependencies = [
  "glam",
  "regex",
@@ -6843,7 +6843,7 @@ dependencies = [
 
 [[package]]
 name = "un-avatar-supervisor"
-version = "3.0.0-beta.1"
+version = "3.0.0-beta.2"
 dependencies = [
  "base64 0.22.1",
  "cpal",
@@ -6881,14 +6881,14 @@ dependencies = [
 
 [[package]]
 name = "un-avatar-types"
-version = "3.0.0-beta.1"
+version = "3.0.0-beta.2"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "un-avatar-vmc"
-version = "3.0.0-beta.1"
+version = "3.0.0-beta.2"
 dependencies = [
  "rosc",
  "serde",
@@ -6897,7 +6897,7 @@ dependencies = [
 
 [[package]]
 name = "un-avatar-zenoh"
-version = "3.0.0-beta.1"
+version = "3.0.0-beta.2"
 dependencies = [
  "crossbeam-channel",
  "serde_json",
@@ -7175,9 +7175,9 @@ dependencies = [
 
 [[package]]
 name = "unuit-ui"
-version = "4.2.0"
+version = "4.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f31d5b63d61054baf78187d84be41abd31c655fe6bc4c6683860a4befff34097"
+checksum = "77b138de148925a6c28e1e367d98c7830f572b08f919a33f915d179e077c0c10"
 dependencies = [
  "arboard",
  "toml 1.2.3+spec-1.1.0",
@@ -8714,7 +8714,7 @@ checksum = "3ae8337f8a065cfc972643663ea4279e04e7256de865aa66fe25cec5fb912d3f"
 
 [[package]]
 name = "xtask"
-version = "3.0.0-beta.1"
+version = "3.0.0-beta.2"
 dependencies = [
  "anyhow",
  "glam",

@@ -8349,7 +8349,7 @@ fn apply_unavatar_shape_changer_sets(
 				missing += 1;
 				continue;
 			};
-			if !scene.effective_node_visible(component_target) {
+			if !scene.effective_node_visible(component_target) || dress_visibility::removed(scene, component) {
 				skipped += 1;
 				continue;
 			}
@@ -9615,6 +9615,8 @@ fn apply_unavatar_base_wardrobe(scene: &mut UnaSceneSnapshot, unavatar: &UnaUnav
 	}
 }
 
+mod dress_visibility;
+
 /// もう消した所を、形を縮めて隠し直さないための印。
 const CUT_MARK: &str = "UN_cut";
 
@@ -9641,7 +9643,7 @@ fn cut_shapes_of_visible_changers(scene: &mut UnaSceneSnapshot, unavatar: &mut U
 		let at = modular_avatar_component_target_ref(component)
 			.and_then(|target| modular_avatar_reference_index(target, &node_ids, &registry_paths, &paths, &normalized_paths));
 		// 場所の分からない物は、見えているとみなす。
-		if at.is_none_or(|at| visible.get(at).copied().unwrap_or(false)) {
+		if component.get(dress_visibility::GARMENTS).is_none() && at.is_none_or(|at| visible.get(at).copied().unwrap_or(false)) {
 			cutting.push(component.clone());
 			component[CUT_MARK] = Value::Bool(true);
 		}
@@ -13489,6 +13491,7 @@ impl AvatarImporter for GltfImporter {
 			apply_unavatar_initial_variant_state(&mut scene, unavatar, &mut report);
 			record_gltf_import_profile_step(&mut report, "initial_variant_state", step_started);
 			let step_started = Instant::now();
+			dress_visibility::prepare(&scene, &mut unavatar.source);
 			apply_unavatar_base_wardrobe(&mut scene, unavatar, &mut report);
 			record_gltf_import_profile_step(&mut report, "base_wardrobe", step_started);
 			let step_started = Instant::now();
@@ -23496,6 +23499,34 @@ mod tests {
 				}),
 			}),
 			..Default::default()
+		}
+	}
+
+	#[test]
+	fn generated_dress_restores_the_body_and_keeps_the_original_reversible() {
+		let mut doc = doc_with_coat_and_shoes(serde_json::json!([{
+		"shortType":"ModularAvatarShapeChanger","target":{"path":"Garment","nodeId":"node_Root"},
+		"fields":{"Shapes":[{"ChangeType":"Delete","Object":{"resolvedTarget":{"path":"Root/Body","nodeId":"node_Body"}},"ShapeName":"Big"}]}
+		}]));
+		let u = doc.unavatar.as_mut().unwrap();
+		let s = &mut u.source;
+		s["generator"] = "U.N. Avatar 3".into();
+		s["nodes"] = serde_json::json!([{"nodeId":"node_Coat","path":"Garment/Coat"}]);
+		let sets = &mut s["wardrobe"]["sets"];
+		sets[0]["operations"][0]["visible"] = true.into();
+		sets[0]["operations"][1]["value"] = 100.0.into();
+		sets[1]["id"] = "dress:replacement".into();
+		sets[1]["operations"][0]["target"]["path"] = "Garment/Coat".into();
+		sets[1]["operations"][0]["visible"] = false.into();
+		let scene = doc.scene.as_mut().unwrap();
+		dress_visibility::prepare(scene, s);
+		let mut report = ImportReport::default();
+		apply_unavatar_base_wardrobe(scene, u, &mut report);
+		cut_shapes_of_visible_changers(scene, u, &mut report);
+		assert_eq!(scene.meshes[0][0].indices.as_deref(), Some(&[0, 1, 2][..]));
+		for (id, w) in [("dress:replacement", 0.), ("base", 1.), ("dress:replacement", 0.)] {
+			apply_unavatar_wardrobe_set(&mut doc, id).unwrap();
+			assert_eq!(blend_shape_weight(doc.scene.as_ref().unwrap(), 1, "Big"), Some(w));
 		}
 	}
 

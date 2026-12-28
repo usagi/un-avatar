@@ -2559,20 +2559,20 @@ mod tests {
 		keys::assign(&mut s.profiles[1], &hearts, &key("F7"));
 		s.renderers = vec![on(&s, 0, &["f7"]), on(&s, 1, &[])];
 		let other = s.profiles[1].name();
-		assert_eq!(s.key_troubles(), [format!("f7 は、舞台にいる {other} にも割り当ててあります。いま効くのは {other} だけです。")]);
+		assert_eq!(s.key_troubles(), [format!("f7 は舞台にいる {other} にも割り当てられています。現在は {other} だけが反応します。")]);
 		s.renderers = vec![on(&s, 0, &["f7"])];
-		assert!(s.key_troubles()[0].contains("ほかのアプリか Windows"));
+		assert!(s.key_troubles()[0].contains("Windows またはほかのアプリが使用中です"));
 		s.renderers = vec![on(&s, 0, &[])];
 		assert!(s.key_troubles().is_empty());
 		s.settings.renderer_close_hotkey = "F7".into();
-		assert!(s.key_troubles()[0].contains("窓を閉じるキーと同じ"));
+		assert!(s.key_troubles()[0].contains("ウィンドウを閉じるキーです"));
 		// 手で書いた設定では、1つのキーが2つの物に付くことがある。
 		let text = "title = \"a\"\navatar_path = \"a.vrm\"\n[[animator.bindings]]\naction_id = \"burst:hearts\"\nbinding = \"F7\"\n[[animator.bindings]]\naction_id = \"burst:stars\"\nbinding = \"f7\"\n[[animator.bindings]]\naction_id = \"burst:stars\"\nbinding = \"Hyper+Q\"\n";
 		s.renderers.clear();
 		s.settings.renderer_close_hotkey = "None".into();
 		s.profiles[0] = AvatarProfile::parse(dir.path().join("c.toml"), text).unwrap();
 		let told = s.key_troubles();
-		assert!(told.len() == 2 && told[0].contains("（ハート・星）") && told[0].contains("「ハート」だけ") && told[1].contains("読めないキー"), "{told:?}");
+		assert!(told.len() == 2 && told[0].contains("（ハート・星）") && told[0].contains("「ハート」だけ") && told[1].contains("Hyper + Q を認識できません"), "{told:?}");
 	}
 
 	#[test]

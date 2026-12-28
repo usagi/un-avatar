@@ -659,8 +659,8 @@ display_name = "Avatar"
 [window]
 width = 1280
 height = 720
-transparent = true
-decorations = false
+transparent = false
+decorations = true
 
 [render_quality]
 aa = "msaa"

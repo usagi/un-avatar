@@ -963,6 +963,8 @@ fn keys_page(pen: &mut Pen<'_, '_>, index: usize) {
 fn output(pen: &mut Pen<'_, '_>, index: usize) {
 	let s = pen.ui.state;
 	let Some(p) = s.current_profile() else { return };
+	pen.head(s.tr(Msg::WindowTitle));
+	pen.knobs(Section::Output, |path| path[0] == "window");
 	pen.head("OBS");
 	if s.running(index).is_some_and(|r| r.spout_failing) {
 		pen.state(Dot::Need, s.tr(Msg::VideoFailing));
@@ -980,8 +982,6 @@ fn output(pen: &mut Pen<'_, '_>, index: usize) {
 		items.push((own.as_str(), Action::SelectSection(Section::Output), true));
 	}
 	pen.choices(&items);
-	pen.head(s.tr(Msg::WindowTitle));
-	pen.knobs(Section::Output, |path| path[0] == "window");
 	pen.knobs(Section::Output, |path| path[0] != "window");
 }
 

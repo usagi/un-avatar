@@ -59,7 +59,7 @@ pub use options::{
 use un_avatar_skeleton::{BoneColliderConfig, DynamicsPhysicsConfig};
 use unuit::controls::{self, Button, Controls, Input, Look, View};
 #[cfg(windows)]
-use winit::platform::windows::WindowAttributesExtWindows;
+use winit::platform::windows::{WindowAttributesExtWindows, WindowExtWindows};
 use winit::{
 	application::ApplicationHandler,
 	dpi::{PhysicalPosition, PhysicalSize},
@@ -2211,6 +2211,8 @@ struct AvatarApp {
 	/// 着替えの途中に頼まれた、次の衣装。最後の1つだけを覚える。
 	next_outfit: Option<String>,
 	outfit_turn: u64,
+	portrait: Option<Icon>,
+	portrait_attempts: u8,
 	#[cfg(windows)]
 	renderer_tray: Option<renderer_tray::RendererTray>,
 	#[cfg(windows)]
@@ -2779,6 +2781,8 @@ impl AvatarApp {
 			outfit_load: None,
 			next_outfit: None,
 			outfit_turn: 0,
+			portrait: None,
+			portrait_attempts: 0,
 			#[cfg(windows)]
 			renderer_tray: None,
 			#[cfg(windows)]
@@ -2868,15 +2872,41 @@ impl AvatarApp {
 		}
 		let request = self.stage.request(now);
 		let Some(gpu) = self.gpu.as_mut() else { return };
-		if self.stage.pending.is_none() && self.preview_lease.is_none() && request.is_none() {
+		let need_portrait = self.portrait.is_none() && self.opts.icon_path.is_none() && self.portrait_attempts < 4;
+		if !need_portrait && self.stage.pending.is_none() && self.preview_lease.is_none() && request.is_none() {
 			if expired {
 				gpu.drop_preview();
 			}
 			return;
 		}
 		let image = gpu.take_preview();
+		let image_missing = image.is_none();
 		if gpu.preview_pending() {
 			return;
+		}
+		if need_portrait
+			&& shows_avatar
+			&& !dressing
+			&& let Some(frame) = image.as_ref()
+		{
+			self.portrait_attempts += 1;
+			if let Some(pixels) = portrait_pixels(frame)
+				&& let Ok(icon) = Icon::from_rgba(pixels.clone(), 64, 64)
+			{
+				if let Some(window) = &self.window {
+					#[cfg(windows)]
+					window.set_taskbar_icon(Some(icon.clone()));
+					window.set_window_icon(Some(icon.clone()));
+				}
+				self.portrait = Some(icon);
+				#[cfg(windows)]
+				if let Some(tray) = &self.renderer_tray {
+					tray.portrait(pixels);
+				}
+			}
+			if self.preview_lease.is_none() && self.stage.pending.is_none() {
+				gpu.drop_preview();
+			}
 		}
 		if let Some(rev) = self.stage.pending.take() {
 			if let Some(image) = image && !dressing && shows_avatar && request == Some(rev) {
@@ -2912,6 +2942,8 @@ impl AvatarApp {
 			}
 		} else if let Some(lease) = &mut self.preview_lease && lease.take_turn(now) {
 			gpu.begin_preview((lease.request.max_width, lease.request.max_height));
+		} else if self.preview_lease.is_none() && need_portrait && image_missing && shows_avatar {
+			gpu.begin_preview((256, 256));
 		}
 	}
 
@@ -3041,8 +3073,11 @@ impl AvatarApp {
 			.icon_path
 			.as_deref()
 			.and_then(load_window_icon)
+			.or_else(|| self.portrait.clone())
 			.or_else(load_default_window_icon)
 		{
+			#[cfg(windows)]
+			window.set_taskbar_icon(Some(icon.clone()));
 			window.set_window_icon(Some(icon));
 		}
 	}
@@ -5518,8 +5553,13 @@ impl ApplicationHandler<RendererControlEvent> for AvatarApp {
 			.icon_path
 			.as_deref()
 			.and_then(load_window_icon)
+			.or_else(|| self.portrait.clone())
 			.or_else(load_default_window_icon)
 		{
+			#[cfg(windows)]
+			{
+				attrs = attrs.with_taskbar_icon(Some(icon.clone()));
+			}
 			attrs = attrs.with_window_icon(Some(icon));
 		}
 
@@ -9747,6 +9787,18 @@ fn vmc_addr_from_port(port: u16) -> SocketAddr {
 	SocketAddr::from(([0, 0, 0, 0], port))
 }
 
+// Reuse the alpha-cropped preview once. Never sample the desktop or write a portrait to disk.
+fn portrait_pixels(frame: &preview::PreviewImage) -> Option<Vec<u8>> {
+	let (w, h) = frame.size;
+	if w == 0 || h == 0 {
+		return None;
+	}
+	let src = image::RgbaImage::from_raw(w, h, frame.rgba.clone())?;
+	let side = w.min(h).min((h / 2).max(1));
+	let head = image::imageops::crop_imm(&src, (w - side) / 2, 0, side, side);
+	Some(image::imageops::resize(&*head, 64, 64, image::imageops::FilterType::Triangle).into_raw())
+}
+
 fn load_window_icon(path: &Path) -> Option<Icon> {
 	let image = match image::open(path) {
 		Ok(image) => image.into_rgba8(),
@@ -11675,6 +11727,16 @@ mod tests {
 		));
 		assert!(!wardrobe_set_request_matches_active(Some("field_drape"), Some("base"), ""));
 		assert!(!wardrobe_set_request_matches_active(None, None, ""));
+	}
+
+	#[test]
+	fn portrait_is_square_and_uses_top_of_cropped_avatar() {
+		use super::{portrait_pixels,preview};
+		let mut img = preview::PreviewImage::crop((0, 0), &[], 0, false);
+		assert!(portrait_pixels(&img).is_none());
+		img.size = (2, 4);
+		img.rgba = [vec![255u8; 16], vec![0; 16]].concat();
+		assert_eq!(portrait_pixels(&img).unwrap(), vec![255; 64 * 64 * 4]);
 	}
 
 	#[test]

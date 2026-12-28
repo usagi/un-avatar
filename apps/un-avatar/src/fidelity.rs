@@ -37,7 +37,7 @@ fn why(why: Why) -> Msg {
 	}
 }
 
-/// 「再現できた 14、近い絵 1」。
+/// 「再現 14、一部再現 1」。
 pub fn counts(s: &AppState, row: &Row) -> String {
 	let all = [(Msg::FidelityGood, row.good), (Msg::FidelityNear, row.count(Grade::Near)), (Msg::FidelityLost, row.count(Grade::Lost))];
 	let shown = all.into_iter().filter(|(_, n)| *n > 0).map(|(msg, n)| s.i18n.format(msg, &[("count", &n.to_string())]));
@@ -86,7 +86,7 @@ mod tests {
 		s.apply(Action::CopyFidelity);
 		let text = s.to_copy.take().unwrap();
 		let want = format!(
-			"U.N. Avatar {} / Test 1\n- 材質: 近い絵 1\n  - 近い絵：対応していないシェーダーの材質は、形と基本の色で描きます（Neon） ×1\n- 揺れ: 再現できた 1\n",
+			"U.N. Avatar {} / Test 1\n- 材質: 一部再現 1\n  - 一部再現：対応していないシェーダーの材質は、形と基本の色で描きます（Neon） ×1\n- 揺れ: 再現 1\n",
 			s.version
 		);
 		assert_eq!(text, want);

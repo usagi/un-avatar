@@ -16892,7 +16892,7 @@ mod tests {
 
 	#[test]
 	fn spout_sender_initialization_is_deferred_until_runtime_output() {
-		let source = include_str!("gpu.rs");
+		let source = include_str!("gpu.rs").replace("\r\n", "\n");
 		let new_body = source
 			.split("impl GpuState {")
 			.nth(1)
