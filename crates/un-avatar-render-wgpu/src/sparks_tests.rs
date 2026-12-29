@@ -159,3 +159,40 @@ fn a_sign_lights_hidden_particles_and_puts_them_out() {
 	assert_eq!(play(&mut s), [0, 0]);
 	assert!(s.draws.is_empty());
 }
+
+#[test]
+fn particle_atlas_uses_the_attachment_limit_and_never_exceeds_the_device() {
+	let image = || un_avatar_core::UnaImageRgba {
+		width: 6144,
+		height: 8,
+		pixel_format: un_avatar_core::UnaImagePixelFormat::R8G8B8A8,
+		pixels: vec![255; 6144 * 8 * 4],
+	};
+	let mut sparks = Sparks::default();
+	for (requested, device, expected) in [
+		(None, 8192, (6144, 8)),
+		(Some(8192), 4096, (3072, 4)),
+		(Some(4096), 8192, (3072, 4)),
+		(Some(2048), 8192, (1536, 2)),
+		(Some(1024), 8192, (768, 1)),
+		(None, 2048, (1536, 2)),
+	] {
+		sparks.set_texture_limit(requested, device);
+		let levels = crate::texture_pipeline::particle_mips(image(), sparks.picture_limit.unwrap());
+		assert_eq!((levels[0].0, levels[0].1), expected);
+		assert_eq!(levels.last().unwrap().2.len(), 4);
+	}
+}
+
+#[test]
+fn changing_limit_discards_pending_particle_decodes() {
+	let mut sparks = Sparks::default();
+	sparks.set_texture_limit(None, 8192);
+	let (_, rx) = std::sync::mpsc::channel();
+	sparks.opening.insert(0, rx);
+	sparks.set_texture_limit(Some(8192), 8192);
+	assert_eq!(sparks.opening.len(), 1);
+	sparks.fresh = false;
+	sparks.set_texture_limit(Some(2048), 8192);
+	assert!(sparks.opening.is_empty() && sparks.waits());
+}

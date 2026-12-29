@@ -373,6 +373,7 @@ pub(super) struct Sparks {
 	vertices: Vec<Vertex>,
 	indices: Vec<u32>,
 	draws: Vec<Draw>,
+	picture_limit: Option<u32>,
 	pictures: HashMap<usize, wgpu::BindGroup>,
 	/// 別のスレッドで開いている画像。
 	opening: HashMap<usize, Receiver<Picture>>,
@@ -392,6 +393,16 @@ impl Sparks {
 		self.bursts.add(kind, Spot { head, unit }, mirrored(eye) - head);
 	}
 
+	pub(super) fn set_texture_limit(&mut self, requested: Option<u32>, device_limit: u32) {
+		let limit = requested.unwrap_or(device_limit).min(device_limit).max(1);
+		if self.picture_limit != Some(limit) {
+			self.picture_limit = Some(limit);
+			self.opening.clear();
+			self.pictures.clear();
+			self.fresh = true;
+		}
+	}
+
 	pub(super) fn load(&mut self, doc: &UnaDocument, owner: &Arc<RwLock<UnaDocument>>) {
 		let list = doc.unavatar.as_ref().and_then(|u| u.source["particles"].as_array());
 		let of = (Arc::downgrade(owner), list.map_or((0, 0), |l| (l.as_ptr() as usize, l.len())));
@@ -400,6 +411,7 @@ impl Sparks {
 		}
 		*self = Self {
 			of: Some(of),
+			picture_limit: self.picture_limit,
 			gpu: self.gpu.take(),
 			signs: std::mem::take(&mut self.signs),
 			bursts: std::mem::take(&mut self.bursts),
@@ -465,7 +477,7 @@ impl Sparks {
 			e.visible = seen(e.node);
 			for look in e.looks.iter().flatten().filter(|_| e.visible) {
 				if !self.pictures.contains_key(&look.material) {
-					self.opening.entry(look.material).or_insert_with(|| Picture::open(scene, look.material));
+					self.opening.entry(look.material).or_insert_with(|| Picture::open(scene, look.material, self.picture_limit.unwrap_or(u32::MAX)));
 				}
 			}
 		}
@@ -702,19 +714,22 @@ struct Picture {
 }
 
 impl Picture {
-	const LARGEST: u32 = 2048;
-
-	fn open(scene: &UnaSceneSnapshot, material: usize) -> Receiver<Self> {
+	fn open(scene: &UnaSceneSnapshot, material: usize, limit: u32) -> Receiver<Self> {
 		let index = scene.materials.get(material).and_then(|m| m.base_color_texture_index);
 		let image = index.and_then(|i| scene.images.get(i)).filter(|i| i.width > 0 && i.height > 0).cloned();
 		let source = index.and_then(|i| scene.image_sources.get(i)?.clone());
 		let (send, open) = std::sync::mpsc::channel();
 		std::thread::spawn(move || {
 			let image = image.or_else(|| crate::mesh_pass::decode_encoded_source_image(source.as_ref()?));
-			let mut mips = image.map_or(vec![(1, 1, vec![255; 4])], |image| {
-				crate::texture_pipeline::picture_mips(&image.rgba8_compat_pixels(), image.width, image.height)
+			let mips = image.map_or_else(|| vec![(1, 1, vec![255; 4])], |image| {
+				let (w, h) = (image.width, image.height);
+				let levels = crate::texture_pipeline::particle_mips(image, limit);
+				let (width, height, _) = levels[0];
+				if (w, h) != (width, height) {
+					eprintln!("[UNA particles] material {material}: {w}x{h} -> {width}x{height} (effective limit {limit})");
+				}
+				levels
 			});
-			mips.retain(|(w, h, _)| *w.max(h) <= Self::LARGEST);
 			// 受け取る側は、別のアバターに替わると先にいなくなる。
 			let _ = send.send(Self {
 				mips,
@@ -769,11 +784,9 @@ impl Gpu {
 	}
 
 	fn picture(&self, device: &wgpu::Device, queue: &wgpu::Queue, picture: &Picture) -> wgpu::BindGroup {
-		use wgpu::util::DeviceExt;
 		let (width, height, _) = picture.mips[0];
 		let how = picture.how;
-		let texture = device.create_texture_with_data(
-			queue,
+		let texture = device.create_texture(
 			&wgpu::TextureDescriptor {
 				label: Some("spark picture"),
 				size: wgpu::Extent3d {
@@ -785,12 +798,14 @@ impl Gpu {
 				sample_count: 1,
 				dimension: wgpu::TextureDimension::D2,
 				format: if picture.plain { wgpu::TextureFormat::Rgba8Unorm } else { wgpu::TextureFormat::Rgba8UnormSrgb },
-				usage: wgpu::TextureUsages::TEXTURE_BINDING,
+				usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
 				view_formats: &[],
 			},
-			wgpu::util::TextureDataOrder::LayerMajor,
-			&picture.mips.iter().map(|(_, _, data)| data.as_slice()).collect::<Vec<_>>().concat(),
 		);
+		// Upload directly from each level instead of cloning the whole atlas chain.
+		for (level, (w, h, bytes)) in picture.mips.iter().enumerate() {
+			crate::mesh_pass::write_texture_level(device, queue, &texture, level as u32, (*w, *h), (*w * 4, *h), bytes, None);
+		}
 		let wrap = |mode| match mode {
 			UnaTextureWrapMode::ClampToEdge => wgpu::AddressMode::ClampToEdge,
 			UnaTextureWrapMode::MirrorOnce | UnaTextureWrapMode::MirroredRepeat => wgpu::AddressMode::MirrorRepeat,

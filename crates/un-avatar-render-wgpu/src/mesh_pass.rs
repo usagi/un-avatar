@@ -5091,7 +5091,7 @@ impl UploadPace {
 
 /// 1段分の絵を送る。`pace` があれば、行の束に分けて送る。
 #[allow(clippy::too_many_arguments)]
-fn write_texture_level(
+pub(crate) fn write_texture_level(
 	device: &wgpu::Device,
 	queue: &wgpu::Queue,
 	texture: &wgpu::Texture,

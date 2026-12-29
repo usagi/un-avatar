@@ -12262,6 +12262,7 @@ impl GpuState {
 			..
 		} = options;
 		let options_elapsed = attach_start.elapsed();
+		self.sparks.set_texture_limit(options.texture_max_dimension, self.device.limits().max_texture_dimension_2d);
 		let prepared_timings = prepared.timings;
 		prepared_timings.log_slow();
 		self.runtime_dynamics_enabled = dynamics_enabled;
