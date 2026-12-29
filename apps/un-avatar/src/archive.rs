@@ -53,13 +53,23 @@ fn unique() -> String {
 	format!("{}-{now}-0", std::process::id())
 }
 
+// Windows と Unix のどちらで保管しても、復元先のファイル名は一つに限る。
+fn profile_filename(name: &str) -> bool {
+	name.ends_with(".toml") && !name.contains(['/', '\\', ':', '\0'])
+}
+
 /// 控えを書き終えてから、元のファイルを消す。中身が読んだ物と違えば消さない。
 pub fn put_away(root: &Path, id: &str, name: &str, path: &Path, expected: &[u8]) -> Result<(), String> {
 	let manifest = fs::read(path).map_err(|e| e.to_string())?;
 	if manifest != expected {
 		return Err("the file was changed elsewhere".into());
 	}
-	let original_filename = path.file_name().and_then(|n| n.to_str()).ok_or("file name")?.to_string();
+	let original_filename = path
+		.file_name()
+		.and_then(|n| n.to_str())
+		.filter(|name| profile_filename(name))
+		.ok_or("file name")?
+		.to_string();
 	let record = Record {
 		version: 1,
 		profile_id: id.into(),
@@ -76,8 +86,7 @@ pub fn put_away(root: &Path, id: &str, name: &str, path: &Path, expected: &[u8])
 
 fn read(file: &Path) -> Option<Record> {
 	let record: Record = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
-	let plain = Path::new(&record.original_filename).file_name().and_then(|n| n.to_str()) == Some(record.original_filename.as_str());
-	(record.version == 1 && record.origin == Origin::User && plain && record.original_filename.ends_with(".toml")).then_some(record)
+	(record.version == 1 && record.origin == Origin::User && profile_filename(&record.original_filename)).then_some(record)
 }
 
 /// 新しく片付けた順。同じアバターを何度も片付けていれば、最後の1つだけ。
@@ -137,10 +146,22 @@ mod tests {
 		assert!(restore(&kept[0], &profiles).is_err());
 	}
 
+	#[cfg(unix)]
+	#[test]
+	fn a_nonportable_name_is_rejected_before_removing_the_original() {
+		let dir = tempfile::tempdir().unwrap();
+		let root = dir.path().join("deleted");
+		let path = dir.path().join(r"a\b.toml");
+		fs::write(&path, b"original").unwrap();
+		assert!(put_away(&root, "a", "A", &path, b"original").is_err());
+		assert_eq!(fs::read(path).unwrap(), b"original");
+		assert!(!root.exists());
+	}
+
 	#[test]
 	fn a_record_cannot_write_outside_the_folder() {
 		let dir = tempfile::tempdir().unwrap();
-		for name in ["../x.toml", "a\\b.toml", "x.exe"] {
+		for name in ["../x.toml", "a/b.toml", "a\\b.toml", "C:x.toml", "a\0b.toml", "x.exe"] {
 			let json = serde_json::json!({"version": 1, "profile_id": "x", "name": "x", "original_filename": name, "origin": "User", "seed_was_hidden": false, "manifest": [1]});
 			let file = dir.path().join("1.json");
 			fs::write(&file, json.to_string()).unwrap();
