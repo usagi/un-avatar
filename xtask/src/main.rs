@@ -3314,7 +3314,7 @@ fn run_unity_fpng(repo: &Path, args: impl Iterator<Item = String>) -> bool {
 	build_unity_fpng(repo) && stage_unity_fpng_for_development(repo, true)
 }
 
-fn stage_unity_exporter_package(repo: &Path, dst: &Path) -> bool {
+fn stage_unity_exporter_package(repo: &Path, dst: &Path, install_dev_plugin: bool) -> bool {
 	let source = unity_exporter_source_dir(repo);
 	if !source.is_dir() {
 		eprintln!("unity-exporter-package: source directory not found: {}", source.display());
@@ -3332,7 +3332,7 @@ fn stage_unity_exporter_package(repo: &Path, dst: &Path) -> bool {
 	if !copy_unity_exporter_source_package(&source, dst) {
 		return false;
 	}
-	if !stage_unity_fpng(repo, dst) || !stage_unity_fpng_for_development(repo, false) {
+	if !stage_unity_fpng(repo, dst) || (install_dev_plugin && !stage_unity_fpng_for_development(repo, false)) {
 		return false;
 	}
 	println!("unity-exporter-package: staged {}", dst.display());
@@ -3363,7 +3363,7 @@ fn run_unity_exporter_package(repo: &Path, args: impl Iterator<Item = String>) -
 		}
 	}
 	let dst = output_dir.unwrap_or_else(|| repo.join("target").join("unity").join(UNITY_EXPORTER_PACKAGE));
-	stage_unity_exporter_package(repo, &dst)
+	stage_unity_exporter_package(repo, &dst, true)
 }
 
 fn run_unity_exporter_vcc(repo: &Path, args: impl Iterator<Item = String>) -> bool {
@@ -3428,14 +3428,19 @@ fn run_unity_exporter_vcc(repo: &Path, args: impl Iterator<Item = String>) -> bo
 	};
 	let output_dir = output_dir.unwrap_or_else(|| repo.join("target").join("unity").join("vcc"));
 	let repo_index = repo_index.unwrap_or_else(|| repo.join("docs").join("vcc").join("index.json"));
-	let staging_dir = repo.join("target").join("unity").join("vcc-staging").join(UNITY_EXPORTER_PACKAGE);
+	// A VCC release must not replace a developer's Unity plugin or reuse an old staging tree.
+	let Ok(staging) = tempfile::Builder::new().prefix("vcc-").tempdir_in(repo.join("target")) else {
+		eprintln!("unity-exporter-vcc: cannot create a private staging directory");
+		return false;
+	};
+	let staging_dir = staging.path().join(UNITY_EXPORTER_PACKAGE);
 	let package_file_name = format!("{UNITY_EXPORTER_PACKAGE_ID}-{version}.zip");
 	let package_url = package_url.unwrap_or_else(|| {
 		let base = base_url.unwrap_or_else(|| format!("https://github.com/usagi/un-avatar/releases/download/{version}"));
 		format!("{}/{}", base.trim_end_matches('/'), package_file_name)
 	});
 
-	if !stage_unity_exporter_package(repo, &staging_dir) {
+	if !stage_unity_exporter_package(repo, &staging_dir, false) {
 		return false;
 	}
 	let Some(manifest) = write_unity_exporter_package_manifest(&staging_dir, &version, Some(&package_url)) else {
@@ -4578,7 +4583,7 @@ fn run_package(repo: &Path, args: impl Iterator<Item = String>) -> bool {
 	let ok = stage_exe(&target_dir, "un-avatar-supervisor", &package, "un-avatar-supervisor")
 		&& stage_exe(&target_dir, "un-avatar-renderer", &package, "un-avatar-renderer")
 		&& stage_package_docs(repo)
-		&& stage_unity_exporter_package(repo, &package.join("unity").join(UNITY_EXPORTER_PACKAGE));
+		&& stage_unity_exporter_package(repo, &package.join("unity").join(UNITY_EXPORTER_PACKAGE), true);
 	if ok {
 		if let Err(error) = record_normal_package(&package) {
 			eprintln!("package: {error}");

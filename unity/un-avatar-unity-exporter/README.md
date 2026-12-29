@@ -1,17 +1,27 @@
 # U.N. Avatar Unity Exporter
 
-This is the v0.1 prototype Unity Editor exporter for `.unavatar`.
+Unity で仕上げたアバターと衣装を、配信用の `.unavatar` に書き出します。
+
+1. VCC の **Settings → Packages → Add Repository** に下の URL を登録します。登録済みなら追加し直す必要はありません。
+2. プロジェクトの **Manage Project** で **U.N. Avatar Unity Exporter** を追加または更新します。
+3. Unity の **Tools → U.N. Avatar → Export .unavatar** でアバターと保存先を選びます。今の姿だけなら **Current to Base Only** で書き出し、ファイルを U.N. Avatar にドロップしてください。
+
+Export an avatar and its outfits from Unity for use on stream. In VCC, add this URL under **Settings → Packages → Add Repository**. In **Manage Project**, add or update **U.N. Avatar Unity Exporter**. Existing subscribers keep the same URL.
+
+```text
+https://usagi.github.io/un-avatar/vcc/index.json
+```
 
 ## Requirements
 
 - Unity 2022.3 LTS
 - Optional: VRC SDK Avatars, Modular Avatar, NDMF, lilToon
 
-The exporter includes a built-in minimal GLB writer. UnityGLTF is not required or used by this prototype.
+The exporter includes a built-in minimal GLB writer. UnityGLTF is not required.
 
 ## Usage
 
-1. Add this package as a local package from `unity/un-avatar-unity-exporter`.
+1. Install via VCC as above, or add the local package from `unity/un-avatar-unity-exporter` for development.
 2. Open `Tools > U.N. Avatar > Export .unavatar`.
 3. Select the avatar root.
 4. Choose `Wardrobe` for a full wardrobe-capable `.unavatar`, or `Current to Base Only` to write the current scene state as Base while keeping captured wardrobe settings untouched.
