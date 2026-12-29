@@ -10265,7 +10265,14 @@ impl GpuState {
 		}
 		// 借りたまま描けるよう、終わるまで手元に置く。
 		let Some(mut target) = self.preview.take() else { return };
-		let Some(meshes) = &self.scene_meshes else { return };
+		let Some(meshes) = &self.scene_meshes else {
+			self.preview = Some(target);
+			return;
+		};
+		// The fitting camera can have a different projection and size from the live output.
+		let grab = meshes.needs_screen_refraction().then(|| {
+			target.grab.get_or_insert_with(|| ScreenGrabTarget::new(&self.device, size.0, size.1, format))
+		});
 		if finish && target.post.is_none() {
 			target.post = Some(PostProcess::new(&self.device, size.0, size.1, format));
 		}
@@ -10280,38 +10287,60 @@ impl GpuState {
 				(None, Some(post)) => (end, None, post.depth_view()),
 				(None, None) => (end, None, &target.depth_view),
 			};
-			let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-				label: Some("preview"),
-				color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-					view,
-					depth_slice: None,
-					resolve_target,
-					ops: wgpu::Operations {
-						load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-						store: wgpu::StoreOp::Store,
-					},
-				})],
-				depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-					view: depth,
-					depth_ops: Some(wgpu::Operations {
-						load: wgpu::LoadOp::Clear(1.0),
-						store: wgpu::StoreOp::Store,
+			fn begin<'a>(
+				encoder: &'a mut wgpu::CommandEncoder,
+				view: &wgpu::TextureView,
+				resolve_target: Option<&wgpu::TextureView>,
+				depth: &wgpu::TextureView,
+				load: bool,
+			) -> wgpu::RenderPass<'a> {
+				encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+					label: Some(if load { "preview-refraction" } else { "preview" }),
+					color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+						view,
+						depth_slice: None,
+						resolve_target,
+						ops: wgpu::Operations {
+							load: if load { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) },
+							store: wgpu::StoreOp::Store,
+						},
+					})],
+					depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+						view: depth,
+						depth_ops: Some(wgpu::Operations {
+							load: if load { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(1.0) },
+							store: wgpu::StoreOp::Store,
+						}),
+						stencil_ops: Some(if load { stencil_load_ops() } else { stencil_clear_ops() }),
 					}),
-					stencil_ops: Some(wgpu::Operations {
-						load: wgpu::LoadOp::Clear(0),
-						store: wgpu::StoreOp::Discard,
-					}),
-				}),
-				timestamp_writes: None,
-				occlusion_query_set: None,
-				multiview_mask: None,
-			});
+					timestamp_writes: None,
+					occlusion_query_set: None,
+					multiview_mask: None,
+				})
+			}
+			let mut pass = begin(&mut encoder, view, resolve_target, depth, false);
 			meshes.draw_opaque(&mut pass);
 			if shadow {
 				self.draw_contact_shadow(&mut pass);
 			}
 			meshes.draw_toon_outlines(&mut pass);
-			meshes.draw_blended(&mut pass);
+			if let Some(grab) = grab {
+				meshes.draw_blended_before_screen_refraction(&mut pass);
+				drop(pass);
+				let source = post.map_or(&target.texture, |p| p.source_texture());
+				encoder.copy_texture_to_texture(source.as_image_copy(), grab.texture().as_image_copy(), source.size());
+				let meshes = self.scene_meshes.as_mut().unwrap();
+				meshes.set_screen_grab_view(&self.device, grab.view());
+				pass = begin(&mut encoder, view, resolve_target, depth, true);
+				meshes.draw_blended_after_screen_refraction(&mut pass);
+				if let Some(live) = &self.screen_grab_target {
+					meshes.set_screen_grab_view(&self.device, live.view());
+				} else {
+					meshes.reset_screen_grab_view(&self.device);
+				}
+			} else {
+				meshes.draw_blended(&mut pass);
+			}
 			self.draw_particles(&mut pass);
 		}
 		if let Some(post) = target.post.as_mut().filter(|_| finish) {
@@ -14063,6 +14092,7 @@ struct PreviewTarget {
 	view: wgpu::TextureView,
 	msaa: Option<crate::post_process::MsaaTarget>,
 	post: Option<PostProcess>,
+	grab: Option<ScreenGrabTarget>,
 	depth_view: wgpu::TextureView,
 	staging: wgpu::Buffer,
 	row_bytes: u32,
@@ -14100,6 +14130,7 @@ impl PreviewTarget {
 			texture,
 			msaa: (samples > 1).then(|| crate::post_process::MsaaTarget::new(device, size.0, size.1, format, samples)),
 			post: None,
+			grab: None,
 			depth_view: create_depth(device, size.0, size.1).1,
 			staging,
 			row_bytes,
