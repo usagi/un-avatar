@@ -1178,16 +1178,20 @@ fn path_str(path: &Path) -> &str {
 	path.to_str().expect("path is not valid UTF-8")
 }
 
+const CLI_BIN: &str = "un-avatar-cli";
+
+fn cli_command(repo: &Path) -> Command {
+	let mut cmd = Command::new("cargo");
+	cmd.args(["run", "--locked", "-q", "-p", CLI_BIN, "--bin", CLI_BIN, "--"])
+		.current_dir(repo);
+	cmd
+}
+
 fn run_un_avatar(repo: &Path, args: &[&str]) -> process::ExitStatus {
-	Command::new("cargo")
-		.args(["run", "--locked", "-q", "-p", "un-avatar-cli", "--bin", "un-avatar", "--"])
+	cli_command(repo)
 		.args(args)
-		.current_dir(repo)
-		.stdin(Stdio::inherit())
-		.stdout(Stdio::inherit())
-		.stderr(Stdio::inherit())
 		.status()
-		.expect("cargo run un-avatar を実行できない")
+		.expect("cargo run un-avatar-cli を実行できない")
 }
 
 /// CLI formats / sample plugin / convert 経路を確認する（CI と同趣旨）。
@@ -1204,21 +1208,9 @@ fn run_smoke(repo: &Path) -> bool {
 		return false;
 	}
 
-	let list_out = Command::new("cargo")
-		.args([
-			"run",
-			"--locked",
-			"-q",
-			"-p",
-			"un-avatar-cli",
-			"--bin",
-			"un-avatar",
-			"--",
-			"formats",
-			"list",
-			"--json",
-		])
-		.current_dir(repo)
+	let list_out = cli_command(repo)
+		.args(["formats", "list", "--json"])
+		.stderr(Stdio::inherit())
 		.output();
 	let list_ok = match list_out {
 		Ok(o) if o.status.success() => {
@@ -1239,23 +1231,15 @@ fn run_smoke(repo: &Path) -> bool {
 		let _ = fs::remove_dir_all(&dir);
 		return false;
 	}
-	let plugin_list_out = Command::new("cargo")
+	let plugin_list_out = cli_command(repo)
 		.args([
-			"run",
-			"--locked",
-			"-q",
-			"-p",
-			"un-avatar-cli",
-			"--bin",
-			"un-avatar",
-			"--",
 			"--plugin-dir",
 			plugins_dir.to_str().expect("plugins path utf-8"),
 			"formats",
 			"list",
 			"--json",
 		])
-		.current_dir(repo)
+		.stderr(Stdio::inherit())
 		.output();
 	let plugin_list_ok = match plugin_list_out {
 		Ok(o) if o.status.success() => {
@@ -1270,16 +1254,8 @@ fn run_smoke(repo: &Path) -> bool {
 		return false;
 	}
 
-	let plugin_probe_out = Command::new("cargo")
+	let plugin_probe_out = cli_command(repo)
 		.args([
-			"run",
-			"--locked",
-			"-q",
-			"-p",
-			"un-avatar-cli",
-			"--bin",
-			"un-avatar",
-			"--",
 			"--plugin-dir",
 			plugins_dir.to_str().expect("plugins path utf-8"),
 			"formats",
@@ -1287,7 +1263,7 @@ fn run_smoke(repo: &Path) -> bool {
 			"xtask-smoke.exampleavatar",
 			"--json",
 		])
-		.current_dir(repo)
+		.stderr(Stdio::inherit())
 		.output();
 	let plugin_probe_ok = match plugin_probe_out {
 		Ok(o) if o.status.success() => {
@@ -1460,13 +1436,17 @@ fn resolve_unphysics_audit_paths(repo: &Path, paths: Vec<PathBuf>, label: &str) 
 }
 
 fn un_avatar_cli_bin(repo: &Path) -> PathBuf {
-	let bin_name = if cfg!(windows) { "un-avatar.exe" } else { "un-avatar" };
-	repo.join("target").join("debug").join(bin_name)
+	let target = env::var_os("CARGO_TARGET_DIR")
+		.map(PathBuf::from)
+		.unwrap_or_else(|| PathBuf::from("target"));
+	repo.join(target)
+		.join("debug")
+		.join(format!("{CLI_BIN}{}", env::consts::EXE_SUFFIX))
 }
 
 fn ensure_un_avatar_cli_built(repo: &Path, label: &str) -> bool {
 	let status = Command::new("cargo")
-		.args(["build", "--locked", "-q", "-p", "un-avatar-cli", "--bin", "un-avatar"])
+		.args(["build", "--locked", "-q", "-p", CLI_BIN, "--bin", CLI_BIN])
 		.current_dir(repo)
 		.status();
 	match status {
