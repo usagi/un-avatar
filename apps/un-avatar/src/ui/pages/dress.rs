@@ -145,6 +145,9 @@ fn choose(pen: &mut Pen<'_, '_>, d: &Dressing) {
 		return;
 	}
 	pen.para(s.tr(Msg::DressOutfitNote));
+	if !d.worn.is_empty() {
+		pen.switch(s.tr(Msg::DressMaterialsLabel), s.tr(Msg::DressMaterialsNote), d.fbx_materials, Action::DressMaterials);
+	}
 	groups(pen, d, &own);
 	if !others.is_empty() {
 		pen.gap(10.);

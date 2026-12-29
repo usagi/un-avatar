@@ -51,6 +51,7 @@ pub struct Mix {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Recipe {
+	pub fbx_materials: bool,
 	pub files: Vec<PathBuf>,
 	pub avatar: String,
 	pub worn: Vec<String>,
@@ -101,6 +102,7 @@ impl Drop for Work {
 
 #[derive(Default)]
 pub struct Dressing {
+	pub fbx_materials: bool,
 	pub files: Vec<PathBuf>,
 	/// 最後に読み終えたファイル。読むのをやめた時は、ここへ戻る。
 	read: Option<Vec<PathBuf>>,
@@ -165,9 +167,9 @@ impl Dressing {
 
 	/// 前に作ったファイルを、控えの通りに開く。
 	pub fn reopen(recipe: &Recipe, target: &Path) -> Self {
-		let Recipe { files, avatar, worn, picks, mixes } = recipe.clone();
+		let Recipe { fbx_materials, files, avatar, worn, picks, mixes } = recipe.clone();
 		let known = mixes.iter().map(|m| m.name.clone()).collect();
-		Self { files, worn, picks, mixes, known, wanted: Some(avatar), target: Some(target.to_path_buf()), ..Self::default() }
+		Self { fbx_materials, files, worn, picks, mixes, known, wanted: Some(avatar), target: Some(target.to_path_buf()), ..Self::default() }
 	}
 
 	pub fn recipe(&self) -> Recipe {
@@ -177,6 +179,7 @@ impl Dressing {
 			worn: self.worn.clone(),
 			picks: self.picks.clone(),
 			mixes: self.mixes.clone(),
+			fbx_materials: self.fbx_materials,
 		}
 	}
 
@@ -595,7 +598,7 @@ impl Dressing {
 		let (avatar, name) = self.ready()?;
 		let (outfits, sets) = (self.worn.clone(), self.sets());
 		let to = self.target.clone();
-		Some(self.ask(if to.is_some() { Busy::Making } else { Busy::Asking }, Job::Make { avatar, outfits, sets, name, to }))
+		Some(self.ask(if to.is_some() { Busy::Making } else { Busy::Asking }, Job::Make { fbx_materials: self.fbx_materials, avatar, outfits, sets, name, to }))
 	}
 }
 
@@ -705,6 +708,8 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("dressing.json");
 		assert!(load_recipes(&path).unwrap().is_empty());
+		assert!(!serde_json::from_str::<Recipe>(r#"{}"#).unwrap().fbx_materials);
+		d.fbx_materials = true;
 		let all = Recipes::from([(PathBuf::from("a.unavatar"), d.recipe())]);
 		std::fs::write(&path, serde_json::to_string(&all).unwrap()).unwrap();
 		assert_eq!(load_recipes(&path).unwrap(), all);
@@ -717,7 +722,7 @@ mod tests {
 		assert_eq!(again.recipe(), d.recipe());
 		again.planned(d.plan.clone().unwrap());
 		assert_eq!(again.first_look("dress:Ribbon Dress White").as_deref(), Some("dress:Ribbon Dress White"));
-		assert!(matches!(again.make(), Some((_, Job::Make { to: Some(_), .. }))) && again.busy == Some(Busy::Making));
+		assert!(matches!(again.make(), Some((_, Job::Make { fbx_materials: true, to: Some(_), .. }))) && again.busy == Some(Busy::Making));
 		assert!(again.hand().is_none());
 		again.busy = None;
 		let Some((_, Job::Hand { sets, .. })) = again.hand() else { panic!("a look to hand over") };

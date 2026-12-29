@@ -91,6 +91,24 @@ pub fn wear(scene: &Scene, roots: &[usize], set: &Set, reactions: &Reactions) ->
 /// Builds the file from an avatar prefab and outfit prefabs. The first of `sets` is the plain one that the others
 /// start from. Returns what had to be left out.
 pub fn build(library: &mut Library, avatar: &str, outfits: &[&str], sets: &[Set], out: &Path) -> Result<Vec<String>, String> {
+	build_with_materials(library, avatar, outfits, sets, out, OutfitMaterials::Prefab)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OutfitMaterials {
+	Prefab,
+	/// Recover stale prefab overrides from the original FBX and the selected colorway.
+	MatchSource,
+}
+
+pub fn build_with_materials(
+	library: &mut Library,
+	avatar: &str,
+	outfits: &[&str],
+	sets: &[Set],
+	out: &Path,
+	mode: OutfitMaterials,
+) -> Result<Vec<String>, String> {
 	let first = sets.first().ok_or("there is nothing to wear")?;
 	let mut notes = Vec::new();
 	let Dressed { mut scene, base, roots } = Dressed::new(library, avatar, outfits)?;
@@ -114,6 +132,32 @@ pub fn build(library: &mut Library, avatar: &str, outfits: &[&str], sets: &[Set]
 
 	let meshes = load_meshes(library, &scene, &mut notes);
 	library.pace.check()?;
+	if mode == OutfitMaterials::MatchSource {
+		let mut palette = HashMap::new();
+		for (guid, asset) in &library.assets {
+			if let Some(path) = asset.path.strip_suffix(".mat") {
+				palette.entry(path).and_modify(|v| *v = None).or_insert(Some(guid.as_str()));
+			}
+		}
+		for i in 0..scene.components.len() {
+			let c = &scene.components[i];
+			if !is_drawn(c) || outfit_of(c.node).is_none() {
+				continue;
+			}
+			let Some(mesh) = mesh_of(&scene, c).and_then(|key| meshes.get(&key)) else { continue };
+			let slots = c.body.get("m_Materials").items();
+			let Some(paths) = materials_of(c).map(|g| Some(library.assets.get(g?)?.path.as_str())).collect::<Option<Vec<_>>>() else { continue };
+			let Some(ids) = match_palette(&paths, &mesh.source_materials, &palette) else { continue };
+			let mut fixed = slots.to_vec();
+			for (slot, guid) in fixed.iter_mut().zip(ids) {
+				slot.put("guid", &Yaml::Text(guid.to_owned()));
+			}
+			if fixed != slots {
+				notes.push(format!("FBX slots {}: {:?}", mesh.name, mesh.source_materials));
+				scene.components[i].body.put("m_Materials", &Yaml::List(fixed));
+			}
+		}
+	}
 	let mut materials = HashMap::new();
 	let mut plain = 0;
 	let switched = animator::materials(library, &scene);
@@ -459,6 +503,24 @@ fn write_glb(out: &Path, gltf: &Value, bin: &[u8], pace: &Pace) -> io::Result<()
 		pace.step(part.len() as u64);
 	}
 	f.flush()
+}
+
+// Never guess across palettes or replace a layered submesh with fewer draws.
+fn match_palette<'a>(
+	paths: &[&str],
+	names: &[String],
+	palette: &HashMap<&str, Option<&'a str>>,
+) -> Option<Vec<&'a str>> {
+	let (folder, _) = paths.first()?.rsplit_once('/')?;
+	if paths.len() != names.len() || paths.iter().any(|p| p.rsplit_once('/').map(|p| p.0) != Some(folder)) {
+		return None;
+	}
+	names.iter().map(|name| {
+		if name.is_empty() || name.contains(['/', '\\']) {
+			return None;
+		}
+		*palette.get(format!("{folder}/{name}").as_str())?
+	}).collect()
 }
 
 pub fn is_drawn(c: &Component) -> bool {
@@ -881,4 +943,22 @@ pub fn prefabs(library: &Library) -> Vec<(String, String)> {
 		.collect::<Vec<_>>();
 	out.sort_by(|a, b| a.1.cmp(&b.1));
 	out
+}
+
+#[cfg(test)]
+mod palette_tests {
+	use super::*;
+
+	#[test]
+	fn requires_one_unambiguous_palette_and_matching_slot_count() {
+		let palette = HashMap::from([("A/One", Some("1")), ("A/Two", Some("2")), ("A/Duplicate", None)]);
+		let paths = ["A/Two.mat", "A/One.mat"];
+		let names = ["One".to_owned(), "Two".to_owned()];
+		assert_eq!(match_palette(&paths, &names, &palette), Some(vec!["1", "2"]));
+		assert_eq!(match_palette(&paths[..1], &names, &palette), None);
+		assert_eq!(match_palette(&["A/Two.mat", "B/One.mat"], &names, &palette), None);
+		for name in ["Missing", "Duplicate", "", "../One"] {
+			assert_eq!(match_palette(&paths[..1], &[name.to_owned()], &palette), None);
+		}
+	}
 }

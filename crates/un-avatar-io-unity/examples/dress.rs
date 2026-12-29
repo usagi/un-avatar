@@ -1,4 +1,5 @@
 //! `dress <out.unavatar> <avatar prefab> <outfit prefab,...|-> <package>...` where a prefab is a GUID or the end of its path.
+//! Prefix with --fbx-materials to match outfit slots to FBX face materials within each color folder.
 //! With only packages after `list`, it lists the prefabs.
 
 use std::{path::PathBuf, time::Instant};
@@ -6,7 +7,16 @@ use std::{path::PathBuf, time::Instant};
 use un_avatar_io_unity::{contents::Contents, dress, package::Library};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-	let args = std::env::args().skip(1).collect::<Vec<_>>();
+	let mut args = std::env::args().skip(1).collect::<Vec<_>>();
+	let mode = if args.first().is_some_and(|s| s == "--fbx-materials") {
+		args.remove(0);
+		if args.len() < 4 || !args[0].ends_with(".unavatar") {
+			return Err("--fbx-materials requires an .unavatar output, avatar, outfit and packages".into());
+		}
+		dress::OutfitMaterials::MatchSource
+	} else {
+		dress::OutfitMaterials::Prefab
+	};
 	let listing = args.first().is_some_and(|a| a == "list");
 	let files = args.iter().skip(if listing { 1 } else { 3 }).map(PathBuf::from).collect::<Vec<_>>();
 	let start = Instant::now();
@@ -109,7 +119,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		println!("done in {:.2?}", start.elapsed());
 		return Ok(());
 	}
-	for note in dress::build(&mut library, &avatar, &outfits, &sets, args[0].as_ref())? {
+	for note in dress::build_with_materials(&mut library, &avatar, &outfits, &sets, args[0].as_ref(), mode)? {
 		println!("- {note}");
 	}
 	println!("done in {:.2?}", start.elapsed());

@@ -230,6 +230,7 @@ pub enum Action {
 	DressAvatar(usize),
 	/// 衣装を着せる、または外す。値は、読んだ衣装の順番。
 	DressWear(usize),
+	DressMaterials,
 	DressOthers,
 	DressView(View),
 	/// 前に着せて作ったアバターの、衣装を足したり外したりする。
@@ -1767,6 +1768,7 @@ impl AppState {
 			Action::DropPackage(_)
 			| Action::DressAvatar(_)
 			| Action::DressWear(_)
+			| Action::DressMaterials
 			| Action::DressOthers
 			| Action::DressView(_)
 			| Action::DressMix
@@ -2068,6 +2070,10 @@ impl AppState {
 			}
 			Action::DressAvatar(i) => d.choose_avatar(i),
 			Action::DressWear(i) => d.wear(i),
+			Action::DressMaterials => {
+				d.fbx_materials = !d.fbx_materials;
+				None
+			}
 			Action::DressOthers => {
 				d.others = !d.others;
 				None

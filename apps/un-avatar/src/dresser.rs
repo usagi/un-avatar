@@ -17,7 +17,7 @@ pub enum Job {
 	Open(Vec<PathBuf>),
 	Plan { avatar: String, outfits: Vec<String>, mixes: Vec<Set> },
 	/// `to` へ作る。なければ、置き場所をたずねる。
-	Make { avatar: String, outfits: Vec<String>, sets: Vec<Set>, name: String, to: Option<PathBuf> },
+	Make { fbx_materials: bool, avatar: String, outfits: Vec<String>, sets: Vec<Set>, name: String, to: Option<PathBuf> },
 	/// 着せた姿を、Unity に入れる `.unitypackage` にする。
 	Hand { avatar: String, outfits: Vec<String>, sets: Vec<Set>, name: String },
 	/// 読んだ物を手放す。
@@ -99,13 +99,14 @@ fn try_work(library: &mut Library, job: Job, pace: &Arc<Pace>, tell: &dyn Fn(Don
 			let outfits = outfits.iter().map(String::as_str).collect::<Vec<_>>();
 			Ok(Some(Done::Planned(Box::new(plan::plan(library, &avatar, &outfits, &mixes)?))))
 		}
-		Job::Make { avatar, outfits, sets, name, to } => {
+		Job::Make { fbx_materials, avatar, outfits, sets, name, to } => {
 			let dialog = rfd::FileDialog::new().set_file_name(format!("{name}.unavatar")).add_filter("U.N. Avatar", &["unavatar"]);
 			let Some(path) = to.or_else(|| dialog.save_file()) else { return Ok(Some(Done::Cancelled)) };
 			tell(Done::Making);
 			let path = ending(path, "unavatar");
 			let outfits = outfits.iter().map(String::as_str).collect::<Vec<_>>();
-			let notes = make(&path, |part| dress::build(library, &avatar, &outfits, &sets, part))?;
+			let mode = if fbx_materials { dress::OutfitMaterials::MatchSource } else { dress::OutfitMaterials::Prefab };
+			let notes = make(&path, |part| dress::build_with_materials(library, &avatar, &outfits, &sets, part, mode))?;
 			Ok(Some(Done::Made { path, notes }))
 		}
 		Job::Hand { avatar, outfits, sets, name } => {
@@ -149,7 +150,7 @@ mod tests {
 	#[test]
 	fn only_the_newest_question_is_answered() {
 		let plan = || Job::Plan { avatar: String::new(), outfits: Vec::new(), mixes: Vec::new() };
-		let make = Job::Make { avatar: String::new(), outfits: Vec::new(), sets: Vec::new(), name: String::new(), to: None };
+		let make = Job::Make { fbx_materials: false, avatar: String::new(), outfits: Vec::new(), sets: Vec::new(), name: String::new(), to: None };
 		assert!(replaces(&plan(), &plan()) && replaces(&Job::Open(Vec::new()), &plan()) && replaces(&Job::Forget, &Job::Open(Vec::new())));
 		assert!(!replaces(&plan(), &Job::Open(Vec::new())) && !replaces(&Job::Forget, &make) && !replaces(&make, &plan()));
 	}

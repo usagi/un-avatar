@@ -33,6 +33,8 @@ pub struct Mesh {
 	pub joints: Vec<[u16; 4]>,
 	pub weights: Vec<[f32; 4]>,
 	pub submeshes: Vec<Vec<u32>>,
+	/// Source material per emitted submesh, in face order (not FBX slot order).
+	pub source_materials: Vec<String>,
 	pub bindposes: Vec<Mat4>,
 	pub bone_names: Vec<String>,
 	pub shapes: Vec<Shape>,
@@ -424,7 +426,7 @@ fn convert(node: &ufbx::Node, mesh: &ufbx::Mesh, scale: f64, settings: &ImportSe
 				corner.extend([t[0], t[2], t[1]]);
 			}
 		}
-		ends.push(corner.len());
+		ends.push((corner.len(), part.index as usize));
 	}
 	let mut c = Corners {
 		position: corner.iter().map(|i| point(mesh.vertex_position[*i as usize])).collect(),
@@ -461,7 +463,7 @@ fn convert(node: &ufbx::Node, mesh: &ufbx::Mesh, scale: f64, settings: &ImportSe
 	let mut seen: HashMap<[u32; 20], u32> = HashMap::new();
 	let mut control = Vec::new();
 	let mut at = 0;
-	for end in ends {
+	for (end, slot) in ends {
 		let mut indices = Vec::with_capacity(end - at);
 		for k in at..end {
 			let v = mesh.vertex_indices[corner[k] as usize];
@@ -510,6 +512,7 @@ fn convert(node: &ufbx::Node, mesh: &ufbx::Mesh, scale: f64, settings: &ImportSe
 		// Unity leaves out materials that no face uses.
 		if !indices.is_empty() {
 			out.submeshes.push(indices);
+			out.source_materials.push(node.materials.get(slot).map(|m| m.element.name.to_string()).unwrap_or_default());
 		}
 	}
 	skin(mesh, scale, settings, &control, &mut out);
