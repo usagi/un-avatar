@@ -48,7 +48,11 @@ impl MotionSigns {
 	pub fn observe(&mut self, frame: &UNMotionFrame, now: u64) {
 		let of = (&frame.sender_id, &frame.header.stream_id);
 		let at = self.senders.iter().position(|s| (&s.id, &s.stream) == of);
-		let told = frame.metadata.extensions.iter().find(|e| e.namespace == NAMESPACE && e.name == NAME);
+		let told = frame
+			.metadata
+			.extensions
+			.iter()
+			.find(|e| e.namespace == NAMESPACE && e.name == NAME);
 		let Some(sign) = told.and_then(|e| serde_json::from_str::<Sign>(&e.value).ok()) else {
 			// 送り手が合図を切った。
 			if let Some(at) = at {
@@ -58,15 +62,25 @@ impl MotionSigns {
 		};
 		let Some(at) = at else {
 			self.senders.retain(|s| now.saturating_sub(s.at) < FORGET);
-			self.senders.push(Sender { id: of.0.clone(), stream: of.1.clone(), sign, at: now });
+			self.senders.push(Sender {
+				id: of.0.clone(),
+				stream: of.1.clone(),
+				sign,
+				at: now,
+			});
 			return;
 		};
 		let sender = &mut self.senders[at];
 		let made = sign.count > sender.sign.count;
 		(sender.sign, sender.at) = (sign, now);
-		let Some(name) = known(&sender.sign.name).filter(|_| made) else { return };
+		let Some(name) = known(&sender.sign.name).filter(|_| made) else {
+			return;
+		};
 		let of = (sender.id.clone(), sender.stream.clone());
-		let twin = self.last.as_ref().is_some_and(|(n, t, by)| n == name && *by != of && now.saturating_sub(*t) < TWIN);
+		let twin = self
+			.last
+			.as_ref()
+			.is_some_and(|(n, t, by)| n == name && *by != of && now.saturating_sub(*t) < TWIN);
 		if !twin {
 			self.last = Some((name.to_string(), now, of));
 			self.fresh.push(name);

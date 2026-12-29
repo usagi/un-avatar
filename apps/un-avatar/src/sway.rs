@@ -29,10 +29,34 @@ pub struct SwayKnob {
 const STEP: f64 = 0.05;
 
 pub const SWAY_KNOBS: [SwayKnob; 4] = [
-	SwayKnob { key: "swing_time_scale", label: Msg::SwayTime, note: Msg::SwayTimeNote, min: 0.2, max: 3. },
-	SwayKnob { key: "rest_response_scale", label: Msg::SwayPull, note: Msg::SwayPullNote, min: 0.2, max: 3. },
-	SwayKnob { key: "motion_coupling_scale", label: Msg::SwayFollow, note: Msg::SwayFollowNote, min: 0., max: 2. },
-	SwayKnob { key: "gravity_scale", label: Msg::SwayWeight, note: Msg::SwayWeightNote, min: 0., max: 3. },
+	SwayKnob {
+		key: "swing_time_scale",
+		label: Msg::SwayTime,
+		note: Msg::SwayTimeNote,
+		min: 0.2,
+		max: 3.,
+	},
+	SwayKnob {
+		key: "rest_response_scale",
+		label: Msg::SwayPull,
+		note: Msg::SwayPullNote,
+		min: 0.2,
+		max: 3.,
+	},
+	SwayKnob {
+		key: "motion_coupling_scale",
+		label: Msg::SwayFollow,
+		note: Msg::SwayFollowNote,
+		min: 0.,
+		max: 2.,
+	},
+	SwayKnob {
+		key: "gravity_scale",
+		label: Msg::SwayWeight,
+		note: Msg::SwayWeightNote,
+		min: 0.,
+		max: 3.,
+	},
 ];
 
 /// 揺れの感じ。`SWAY_KNOBS` と同じ順の倍率。先頭は、作者の設定のまま。
@@ -60,7 +84,11 @@ const RETIRED: [&str; 9] = [
 pub type Part = Option<usize>;
 
 fn ids(part: Part) -> impl Iterator<Item = &'static str> {
-	PARTS.iter().enumerate().filter(move |(i, _)| part.is_none_or(|p| p == *i)).map(|(_, (id, _))| *id)
+	PARTS
+		.iter()
+		.enumerate()
+		.filter(move |(i, _)| part.is_none_or(|p| p == *i))
+		.map(|(_, (id, _))| *id)
 }
 
 /// つまみの値。全部を選んでいて、部位ごとに違う時は `None`。
@@ -115,7 +143,11 @@ pub fn command(p: &AvatarProfile, enabled: bool) -> Json {
 		&& let Some(Json::Object(surface)) = map.remove("surface_constraints")
 	{
 		for (key, value) in surface {
-			let name = if key == "enabled" { "surface_constraints_enabled".to_string() } else { format!("surface_constraint_{key}") };
+			let name = if key == "enabled" {
+				"surface_constraints_enabled".to_string()
+			} else {
+				format!("surface_constraint_{key}")
+			};
 			map.insert(name, value);
 		}
 	}
@@ -141,14 +173,24 @@ mod tests {
 	fn one_part_changes_without_touching_the_others() {
 		let mut p = profile("title = \"a\"\n[physics.dynamics.solver]\noverrides = []\n");
 		put(&mut p, Some(0), 1, 1.52);
-		assert_eq!((value(&p, Some(0), 1), value(&p, Some(1), 1), value(&p, None, 1)), (Some(1.5), Some(1.), None));
+		assert_eq!(
+			(value(&p, Some(0), 1), value(&p, Some(1), 1), value(&p, None, 1)),
+			(Some(1.5), Some(1.), None)
+		);
 		nudge(&mut p, Some(0), 1, 2.);
 		assert_eq!(p.sway("hair", "rest_response_scale"), Some(1.6));
 		let sent = command(&p, true);
-		assert_eq!(sent["physics_config"]["overrides"], json!([{ "category": "hair", "rest_response_scale": 1.6 }]));
+		assert_eq!(
+			sent["physics_config"]["overrides"],
+			json!([{ "category": "hair", "rest_response_scale": 1.6 }])
+		);
 		put(&mut p, Some(0), 1, 1.);
 		assert_eq!(p.sway("hair", "rest_response_scale"), None);
-		assert!(command(&p, true)["physics_config"]["overrides"].as_array().is_none_or(Vec::is_empty));
+		assert!(
+			command(&p, true)["physics_config"]["overrides"]
+				.as_array()
+				.is_none_or(Vec::is_empty)
+		);
 	}
 
 	#[test]
@@ -177,11 +219,17 @@ mod tests {
 		assert_eq!(sent["bone_colliders"]["enabled"], json!(true));
 		let solver = &sent["physics_config"];
 		assert_eq!(solver["overrides"][0]["swing_time_scale"], json!(2.0));
-		assert_eq!((&solver["surface_constraints_enabled"], &solver["surface_constraint_min_edge_count"]), (&json!(true), &json!(4)));
+		assert_eq!(
+			(&solver["surface_constraints_enabled"], &solver["surface_constraint_min_edge_count"]),
+			(&json!(true), &json!(4))
+		);
 		choose_feel(&mut p, Some(1), 0);
 		assert!(!has_retired(&p));
 		assert!(p.json(&["physics", "dynamics", "solver", "overrides"]).is_null());
 		let cape = &p.json(&["physics", "dynamics", "solver", "match_overrides"])[0];
-		assert_eq!((&cape["name"], &cape["bounce_scale"], &cape["rest_response"]), (&json!("cape"), &json!(0.0), &Json::Null));
+		assert_eq!(
+			(&cape["name"], &cape["bounce_scale"], &cape["rest_response"]),
+			(&json!("cape"), &json!(0.0), &Json::Null)
+		);
 	}
 }

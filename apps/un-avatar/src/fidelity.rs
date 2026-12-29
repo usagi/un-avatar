@@ -39,8 +39,15 @@ fn why(why: Why) -> Msg {
 
 /// 「再現 14、一部再現 1」。
 pub fn counts(s: &AppState, row: &Row) -> String {
-	let all = [(Msg::FidelityGood, row.good), (Msg::FidelityNear, row.count(Grade::Near)), (Msg::FidelityLost, row.count(Grade::Lost))];
-	let shown = all.into_iter().filter(|(_, n)| *n > 0).map(|(msg, n)| s.i18n.format(msg, &[("count", &n.to_string())]));
+	let all = [
+		(Msg::FidelityGood, row.good),
+		(Msg::FidelityNear, row.count(Grade::Near)),
+		(Msg::FidelityLost, row.count(Grade::Lost)),
+	];
+	let shown = all
+		.into_iter()
+		.filter(|(_, n)| *n > 0)
+		.map(|(msg, n)| s.i18n.format(msg, &[("count", &n.to_string())]));
 	shown.collect::<Vec<_>>().join(s.tr(Msg::TermsListMark))
 }
 
@@ -49,7 +56,10 @@ pub fn reason(s: &AppState, note: &Note) -> String {
 	if note.names.is_empty() {
 		return text.to_string();
 	}
-	s.i18n.format(Msg::FidelityNamed, &[("why", text), ("names", &note.names.join(s.tr(Msg::TermsListMark)))])
+	s.i18n.format(
+		Msg::FidelityNamed,
+		&[("why", text), ("names", &note.names.join(s.tr(Msg::TermsListMark)))],
+	)
 }
 
 /// 不具合の報告に貼る文。アバターの名前やファイルの場所は入れない。
@@ -82,7 +92,13 @@ mod tests {
 			"materials": [{"name": "Rin_secret", "extras": {"UN_avatar_material": {"sourceShader": "Bought/From/Shop/Neon"}}}],
 			"extensions": {"UN_avatar": {"generator": "Test 1", "manifest": {"name": "Rin"}, "particles": [], "dynamics": [{}]}},
 		});
-		s.about.insert(s.profiles[0].id.clone(), About { terms: None, fidelity: un_avatar_core::fidelity::read(&model) });
+		s.about.insert(
+			s.profiles[0].id.clone(),
+			About {
+				terms: None,
+				fidelity: un_avatar_core::fidelity::read(&model),
+			},
+		);
 		s.apply(Action::CopyFidelity);
 		let text = s.to_copy.take().unwrap();
 		let want = format!(

@@ -141,8 +141,14 @@ pub(crate) fn texture_roles_for_scene(scene: &UnaSceneSnapshot) -> Vec<TextureRo
 		mark_texture_role(&mut roles, mat.emissive_texture_index, TextureRole::Emissive);
 		if let Some(liltoon_like) = mat.liltoon_like_runtime() {
 			// UniVRM reads every VRM 0.x texture but the normal map as a color, masks too.
-			let is_mtoon_v0 = liltoon_like.mtoon.is_some_and(|mtoon| mtoon.version == un_avatar_core::UnaMtoonVersion::V0);
-			let mask_role = if is_mtoon_v0 { TextureRole::GenericColor } else { TextureRole::Data };
+			let is_mtoon_v0 = liltoon_like
+				.mtoon
+				.is_some_and(|mtoon| mtoon.version == un_avatar_core::UnaMtoonVersion::V0);
+			let mask_role = if is_mtoon_v0 {
+				TextureRole::GenericColor
+			} else {
+				TextureRole::Data
+			};
 			if liltoon_like.mtoon.is_some() {
 				mark_texture_role(&mut roles, liltoon_like.main_color.uv_animation_mask_texture_index, mask_role);
 			}

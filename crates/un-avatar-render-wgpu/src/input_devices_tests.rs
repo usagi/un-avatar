@@ -2,7 +2,10 @@ use super::*;
 use std::time::Duration;
 
 fn devices(change: impl FnOnce(&mut Config)) -> Devices {
-	let mut config = Config { keyboard: true, ..Default::default() };
+	let mut config = Config {
+		keyboard: true,
+		..Default::default()
+	};
 	change(&mut config);
 	let mut devices = Devices::default();
 	devices.configure(config);
@@ -17,7 +20,10 @@ fn run(devices: &mut Devices, seconds: f32) {
 }
 
 fn lit(devices: &Devices) -> Vec<KeyCode> {
-	(0..KEYS).filter(|i| devices.press[*i] > 0.5).map(|i| devices.keys[i].code).collect()
+	(0..KEYS)
+		.filter(|i| devices.press[*i] > 0.5)
+		.map(|i| devices.keys[i].code)
+		.collect()
 }
 
 #[test]
@@ -49,7 +55,11 @@ fn shuffled_keys_say_nothing_about_the_real_ones() {
 #[test]
 fn plain_keys_light_where_they_are_and_go_out() {
 	let mut d = devices(|c| c.shuffle = false);
-	for (real, shown) in [(KeyCode::KeyW, KeyCode::KeyW), (KeyCode::Numpad5, KeyCode::Digit5), (KeyCode::IntlRo, KeyCode::ShiftRight)] {
+	for (real, shown) in [
+		(KeyCode::KeyW, KeyCode::KeyW),
+		(KeyCode::Numpad5, KeyCode::Digit5),
+		(KeyCode::IntlRo, KeyCode::ShiftRight),
+	] {
 		d.key(real, true);
 		run(&mut d, 0.1);
 		assert_eq!(lit(&d), [shown]);
@@ -157,7 +167,11 @@ fn the_ball_rolls_the_way_the_pointer_goes() {
 	assert!(hand(&d).thumb.unwrap().z < before.z - 0.02);
 	let mut out = Vec::new();
 	d.draw(Mat4::IDENTITY, &mut out);
-	assert!(out.len() < 30_000 && out.iter().all(|v| v.position.iter().chain(&v.normal).all(|n| n.is_finite())), "{}", out.len());
+	assert!(
+		out.len() < 30_000 && out.iter().all(|v| v.position.iter().chain(&v.normal).all(|n| n.is_finite())),
+		"{}",
+		out.len()
+	);
 }
 
 #[test]
@@ -167,7 +181,10 @@ fn drawn_devices_face_outwards_and_carry_the_opacity() {
 	let mut out = Vec::new();
 	d.draw(Mat4::IDENTITY, &mut out);
 	assert!(!out.is_empty() && out.len() % 3 == 0 && out.len() < 20_000, "{}", out.len());
-	assert!(out.iter().all(|v| (v.color[3] - 0.4).abs() < 1e-5 && v.position.iter().chain(&v.normal).all(|n| n.is_finite())));
+	assert!(
+		out.iter()
+			.all(|v| (v.color[3] - 0.4).abs() < 1e-5 && v.position.iter().chain(&v.normal).all(|n| n.is_finite()))
+	);
 	let mut boxed = Vec::new();
 	block(&mut boxed, Mat4::IDENTITY, Vec3::ZERO, Vec3::ONE, 0.1, [1.; 4]);
 	assert!(boxed.iter().all(|v| Vec3::from(v.position).dot(Vec3::from(v.normal)) > 0.));

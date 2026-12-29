@@ -146,7 +146,15 @@ impl<T: Mix> Track<T> {
 			Ease::Cubic => {
 				let (k2, k3) = (k * k, k * k * k);
 				let parts = [value(a), self.values[a * 3 + 2], value(b), self.values[b * 3]];
-				T::cubic(parts, [2. * k3 - 3. * k2 + 1., span * (k3 - 2. * k2 + k), 3. * k2 - 2. * k3, span * (k3 - k2)])
+				T::cubic(
+					parts,
+					[
+						2. * k3 - 3. * k2 + 1.,
+						span * (k3 - 2. * k2 + k),
+						3. * k2 - 2. * k3,
+						span * (k3 - k2),
+					],
+				)
 			}
 		}
 	}
@@ -206,7 +214,9 @@ pub fn load(path: &Path) -> Result<Clip, ImportError> {
 
 pub fn parse(bytes: &[u8]) -> Result<Clip, ImportError> {
 	let root = super::gltf_root_json_from_bytes(bytes)?;
-	let extension = root["extensions"].get("VRMC_vrm_animation").ok_or_else(|| bad("not a VRM animation"))?;
+	let extension = root["extensions"]
+		.get("VRMC_vrm_animation")
+		.ok_or_else(|| bad("not a VRM animation"))?;
 	let (document, buffers, _) = gltf::import_slice(bytes).map_err(|e| bad(e.to_string()))?;
 	let animation = document.animations().next().ok_or_else(|| bad("no animation in the file"))?;
 	let nodes = Nodes::of(&document)?;
@@ -220,27 +230,47 @@ pub fn parse(bytes: &[u8]) -> Result<Clip, ImportError> {
 			Interpolation::CubicSpline => Ease::Cubic,
 		};
 		let reader = channel.reader(|buffer| buffers.get(buffer.index()).map(|data| &data.0[..]));
-		let (Some(times), Some(outputs)) = (reader.read_inputs(), reader.read_outputs()) else { continue };
+		let (Some(times), Some(outputs)) = (reader.read_inputs(), reader.read_outputs()) else {
+			continue;
+		};
 		let (times, node) = (times.collect(), channel.target().node().index());
 		match outputs {
 			ReadOutputs::Rotations(values) => {
 				let values = values.into_f32().map(Quat::from_array);
 				// 傾きは長さ 1 ではないので、そのまま持つ。
-				let values = if ease == Ease::Cubic { values.collect() } else { values.map(|q| q.try_normalize_or_identity()).collect() };
+				let values = if ease == Ease::Cubic {
+					values.collect()
+				} else {
+					values.map(|q| q.try_normalize_or_identity()).collect()
+				};
 				turns[node] = Track { ease, times, values }.check();
 			}
-			ReadOutputs::Translations(values) => moves[node] = Track { ease, times, values: values.map(Vec3::from_array).collect() }.check(),
+			ReadOutputs::Translations(values) => {
+				moves[node] = Track {
+					ease,
+					times,
+					values: values.map(Vec3::from_array).collect(),
+				}
+				.check()
+			}
 			_ => {}
 		}
 	}
 
 	let mut clip = Clip::default();
 	for (bone, (name, _)) in HUMAN_BONES.iter().enumerate() {
-		let Some(node) = node_of(&extension["humanoid"]["humanBones"][name]).filter(|n| *n < nodes.local.len()) else { continue };
+		let Some(node) = node_of(&extension["humanoid"]["humanBones"][name]).filter(|n| *n < nodes.local.len()) else {
+			continue;
+		};
 		let rest = nodes.world_turn(node);
 		if let Some(track) = turns[node].take() {
 			let before = nodes.parent[node].map_or(Quat::IDENTITY, |p| nodes.world_turn(p));
-			clip.bones.push(BoneTrack { bone, before, track, after: rest.inverse() });
+			clip.bones.push(BoneTrack {
+				bone,
+				before,
+				track,
+				after: rest.inverse(),
+			});
 		}
 		let height = nodes.world[node].w_axis.y;
 		if *name == "hips"
@@ -248,14 +278,25 @@ pub fn parse(bytes: &[u8]) -> Result<Clip, ImportError> {
 			&& let Some(track) = moves[node].take()
 		{
 			let within = nodes.parent[node].map_or(Mat4::IDENTITY, |p| nodes.world[p]);
-			clip.hips = Some(HipsTrack { within: Affine3A::from_mat4(within), track, height });
+			clip.hips = Some(HipsTrack {
+				within: Affine3A::from_mat4(within),
+				track,
+				height,
+			});
 		}
 	}
 	for kind in ["preset", "custom"] {
 		for (name, to) in extension["expressions"][kind].as_object().into_iter().flatten() {
 			if let Some(track) = node_of(to).and_then(|n| moves.get_mut(n)?.take()) {
 				let values = track.values.iter().map(|v| v.x).collect();
-				clip.faces.push((name.clone(), Track { ease: track.ease, times: track.times, values }));
+				clip.faces.push((
+					name.clone(),
+					Track {
+						ease: track.ease,
+						times: track.times,
+						values,
+					},
+				));
 			}
 		}
 	}
@@ -263,8 +304,14 @@ pub fn parse(bytes: &[u8]) -> Result<Clip, ImportError> {
 	if clip.bones.is_empty() && clip.hips.is_none() && clip.faces.is_empty() && clip.look.is_none() {
 		return Err(bad("nothing in the animation moves an avatar"));
 	}
-	let ends = clip.bones.iter().map(|b| &b.track.times).chain(clip.hips.iter().map(|h| &h.track.times));
-	let ends = ends.chain(clip.faces.iter().map(|(_, t)| &t.times)).chain(clip.look.iter().map(|t| &t.times));
+	let ends = clip
+		.bones
+		.iter()
+		.map(|b| &b.track.times)
+		.chain(clip.hips.iter().map(|h| &h.track.times));
+	let ends = ends
+		.chain(clip.faces.iter().map(|(_, t)| &t.times))
+		.chain(clip.look.iter().map(|t| &t.times));
 	clip.seconds = ends.filter_map(|t| t.last().copied()).fold(0., f32::max);
 	Ok(clip)
 }
@@ -279,7 +326,11 @@ trait Tidy {
 
 impl Tidy for Quat {
 	fn try_normalize_or_identity(self) -> Quat {
-		if self.is_finite() && self.length_squared() > 1e-8 { self.normalize() } else { Quat::IDENTITY }
+		if self.is_finite() && self.length_squared() > 1e-8 {
+			self.normalize()
+		} else {
+			Quat::IDENTITY
+		}
 	}
 }
 
@@ -292,11 +343,17 @@ struct Nodes {
 impl Nodes {
 	fn of(document: &gltf::Document) -> Result<Self, ImportError> {
 		let count = document.nodes().len();
-		let mut nodes = Self { parent: vec![None; count], local: Vec::with_capacity(count), world: vec![Mat4::IDENTITY; count] };
+		let mut nodes = Self {
+			parent: vec![None; count],
+			local: Vec::with_capacity(count),
+			world: vec![Mat4::IDENTITY; count],
+		};
 		for node in document.nodes() {
 			let (at, turn, scale) = node.transform().decomposed();
 			let turn = Quat::from_array(turn).try_normalize_or_identity();
-			nodes.local.push((turn, Mat4::from_scale_rotation_translation(scale.into(), turn, at.into())));
+			nodes
+				.local
+				.push((turn, Mat4::from_scale_rotation_translation(scale.into(), turn, at.into())));
 			for child in node.children() {
 				nodes.parent[child.index()] = Some(node.index());
 			}
@@ -309,12 +366,20 @@ impl Nodes {
 
 	/// 自分から根まで。
 	fn up(&self, from: usize) -> Result<Vec<usize>, ImportError> {
-		let path: Vec<_> = std::iter::successors(Some(from), |i| self.parent[*i]).take(self.parent.len() + 1).collect();
-		if path.len() > self.parent.len() { Err(bad("the nodes form a ring")) } else { Ok(path) }
+		let path: Vec<_> = std::iter::successors(Some(from), |i| self.parent[*i])
+			.take(self.parent.len() + 1)
+			.collect();
+		if path.len() > self.parent.len() {
+			Err(bad("the nodes form a ring"))
+		} else {
+			Ok(path)
+		}
 	}
 
 	fn world_turn(&self, node: usize) -> Quat {
-		std::iter::successors(Some(node), |i| self.parent[*i]).fold(Quat::IDENTITY, |q, i| self.local[i].0 * q).normalize()
+		std::iter::successors(Some(node), |i| self.parent[*i])
+			.fold(Quat::IDENTITY, |q, i| self.local[i].0 * q)
+			.normalize()
 	}
 }
 
@@ -344,7 +409,16 @@ mod tests {
 				{{"bufferView":0,"byteOffset":64,"componentType":5126,"count":2,"type":"VEC3"}}],
 			"animations":[{{"samplers":[{{"input":0,"output":1}},{{"input":0,"output":2}},{{"input":0,"output":3}}],
 				"channels":[{{"sampler":0,"target":{{"node":2,"path":"rotation"}}}},{{"sampler":1,"target":{{"node":1,"path":"translation"}}}},{{"sampler":2,"target":{{"node":3,"path":"translation"}}}}]}}]}}"#,
-			t[0], t[1], t[2], t[3], -t[0], -t[1], -t[2], t[3], bytes.len(), bytes.len()
+			t[0],
+			t[1],
+			t[2],
+			t[3],
+			-t[0],
+			-t[1],
+			-t[2],
+			t[3],
+			bytes.len(),
+			bytes.len()
 		);
 		let mut json = json.into_bytes();
 		json.resize(json.len().next_multiple_of(4), b' ');
@@ -366,7 +440,10 @@ mod tests {
 	#[test]
 	fn turns_are_told_from_the_t_pose_whatever_way_the_bones_point() {
 		let clip = parse(&file(EXTENSION)).unwrap();
-		assert_eq!((clip.seconds, clip.bones.len(), HUMAN_BONES[clip.bones[0].bone].0), (2., 1, "leftUpperArm"));
+		assert_eq!(
+			(clip.seconds, clip.bones.len(), HUMAN_BONES[clip.bones[0].bone].0),
+			(2., 1, "leftUpperArm")
+		);
 		assert!(clip.bones[0].at(0.).angle_between(Quat::IDENTITY) < 1e-3);
 		assert!((clip.bones[0].at(2.) * Vec3::X - Vec3::NEG_Y).length() < 1e-3);
 		assert!((clip.bones[0].at(1.) * Vec3::X - Vec3::new(1., -1., 0.).normalize()).length() < 1e-3);
@@ -384,7 +461,11 @@ mod tests {
 
 	#[test]
 	fn tracks_hold_their_ends_and_follow_their_curves() {
-		let of = |ease, values: Vec<f32>| Track { ease, times: vec![1., 3.], values };
+		let of = |ease, values: Vec<f32>| Track {
+			ease,
+			times: vec![1., 3.],
+			values,
+		};
 		let line = of(Ease::Linear, vec![0., 4.]);
 		assert_eq!([0., 1., 2., 3., 9.].map(|t| line.at(t)), [0., 0., 2., 4., 4.]);
 		assert_eq!([2.9, 3.].map(|t| of(Ease::Step, vec![0., 4.]).at(t)), [0., 4.]);

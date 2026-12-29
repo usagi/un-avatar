@@ -42,7 +42,11 @@ pub(crate) struct PreviewLease {
 impl PreviewLease {
 	pub(crate) fn renew(previous: Option<Self>, request: PreviewRequest, now: Instant) -> Self {
 		let next = previous.map_or(now, |lease| lease.next.min(now + request.interval));
-		Self { request, until: now + PREVIEW_LEASE, next }
+		Self {
+			request,
+			until: now + PREVIEW_LEASE,
+			next,
+		}
 	}
 
 	pub(crate) fn expired(&self, now: Instant) -> bool {
@@ -91,15 +95,29 @@ impl PreviewImage {
 			}
 		}
 		if x1 <= x0 {
-			return Self { canvas, origin: (0, 0), size: (0, 0), rgba: Vec::new() };
+			return Self {
+				canvas,
+				origin: (0, 0),
+				size: (0, 0),
+				rgba: Vec::new(),
+			};
 		}
 		let mut rgba = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
 		for y in y0..y1 {
 			for px in row(y)[x0 * 4..x1 * 4].chunks_exact(4) {
-				rgba.extend_from_slice(&if bgra { [px[2], px[1], px[0], px[3]] } else { [px[0], px[1], px[2], px[3]] });
+				rgba.extend_from_slice(&if bgra {
+					[px[2], px[1], px[0], px[3]]
+				} else {
+					[px[0], px[1], px[2], px[3]]
+				});
 			}
 		}
-		Self { canvas, origin: (x0 as u32, y0 as u32), size: ((x1 - x0) as u32, (y1 - y0) as u32), rgba }
+		Self {
+			canvas,
+			origin: (x0 as u32, y0 as u32),
+			size: ((x1 - x0) as u32, (y1 - y0) as u32),
+			rgba,
+		}
 	}
 
 	/// 目印 4 バイト、`canvas` `origin` `size` の順に u32 LE を6つ、続けて RGBA。
@@ -138,7 +156,10 @@ pub(crate) struct PreviewPublisher {
 }
 
 impl PreviewPublisher {
-	pub(crate) fn start(key: String, session: impl FnOnce() -> Result<un_link_session::Session, String> + Send + 'static) -> std::io::Result<Self> {
+	pub(crate) fn start(
+		key: String,
+		session: impl FnOnce() -> Result<un_link_session::Session, String> + Send + 'static,
+	) -> std::io::Result<Self> {
 		let (tx, rx) = sync_channel::<PreviewImage>(1);
 		std::thread::Builder::new().name("un-avatar-preview".into()).spawn(move || {
 			use un_link_session::Wait as _;
@@ -212,7 +233,10 @@ mod tests {
 	#[test]
 	fn requests_and_sizes_stay_within_bounds() {
 		let request = PreviewRequest::new(0, 99_999, 1);
-		assert_eq!((request.max_width, request.max_height, request.interval), (64, 1080, Duration::from_millis(66)));
+		assert_eq!(
+			(request.max_width, request.max_height, request.interval),
+			(64, 1080, Duration::from_millis(66))
+		);
 		assert_eq!(fit_within((1920, 1080), (640, 640)), (640, 360));
 		assert_eq!(fit_within((300, 200), (640, 640)), (300, 200));
 		assert_eq!(fit_within((0, 0), (64, 64)), (1, 1));

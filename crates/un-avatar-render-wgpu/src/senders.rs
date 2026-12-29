@@ -115,9 +115,8 @@ impl Senders {
 		let states = [frame.parts.left_hand.state, frame.parts.right_hand.state];
 		for (i, part) in [&mut frame.left_hand, &mut frame.right_hand].into_iter().enumerate() {
 			let Some(hand) = part else { continue };
-			let good = hand.tracking_state != TrackingState::Lost
-				&& measured(states[i])
-				&& (hand.wrist.is_some() || !hand.fingers.is_empty());
+			let good =
+				hand.tracking_state != TrackingState::Lost && measured(states[i]) && (hand.wrist.is_some() || !hand.fingers.is_empty());
 			if !self.hands[i].take(&sender, good, now) {
 				*part = None;
 			} else if self.has_bone(i + 1, now) {
@@ -147,7 +146,8 @@ impl Senders {
 		if !lost && bones.peek().is_none() && pose.is_none_or(|p| p.root.is_none()) {
 			return;
 		}
-		let good = !lost && measured(frame.parts.body.state) && (pose.is_some_and(|p| p.root.is_some()) || bones.any(|b| measured(Some(b.state))));
+		let good =
+			!lost && measured(frame.parts.body.state) && (pose.is_some_and(|p| p.root.is_some()) || bones.any(|b| measured(Some(b.state))));
 		if !self.body.take(sender, good, now) {
 			frame.body = None;
 			return;
@@ -252,7 +252,12 @@ mod tests {
 	fn turned() -> TransformSample {
 		TransformSample {
 			translation: None,
-			rotation: Some(Quatf { x: 0., y: 0., z: 0., w: 1. }),
+			rotation: Some(Quatf {
+				x: 0.,
+				y: 0.,
+				z: 0.,
+				w: 1.,
+			}),
 			scale: None,
 			linear_velocity: None,
 			angular_velocity: None,
@@ -296,7 +301,10 @@ mod tests {
 	}
 	fn mouth(sender: &str, origin: MouthOrigin) -> UNMotionFrame {
 		let mut f = from(sender, "mouth");
-		f.mouth = Some(MouthMotion { origin, ..Default::default() });
+		f.mouth = Some(MouthMotion {
+			origin,
+			..Default::default()
+		});
 		f
 	}
 	fn pass(s: &mut Senders, mut f: UNMotionFrame, now: u64) -> UNMotionFrame {
@@ -304,7 +312,11 @@ mod tests {
 		f
 	}
 	fn values(f: &UNMotionFrame) -> Vec<(&str, f32)> {
-		f.face.iter().flat_map(|f| &f.expressions).map(|e| (e.name.as_str(), e.value)).collect()
+		f.face
+			.iter()
+			.flat_map(|f| &f.expressions)
+			.map(|e| (e.name.as_str(), e.value))
+			.collect()
 	}
 	const VALID: SampleState = SampleState::Valid;
 	const HEAD: &[HumanoidBone] = &[HumanoidBone::Head];
@@ -320,7 +332,10 @@ mod tests {
 		assert!(pass(&mut s, body(from("a", "gesture"), HEAD, VALID), 500).body.is_some());
 		assert!(pass(&mut s, body(from("b", ""), HEAD, VALID), 1499).body.is_none());
 		assert!(pass(&mut s, body(from("b", ""), HEAD, VALID), 1500).body.is_some());
-		assert!(pass(&mut s, body(from("a", ""), HEAD, VALID), 1510).body.is_none(), "戻っても替えない");
+		assert!(
+			pass(&mut s, body(from("a", ""), HEAD, VALID), 1510).body.is_none(),
+			"戻っても替えない"
+		);
 	}
 
 	#[test]
@@ -383,8 +398,14 @@ mod tests {
 		let mut s = Senders::default();
 		pass(&mut s, face(from("a", "x"), false, &[("jawOpen", 0.5), ("Joy", 1.)]), 0);
 		pass(&mut s, face(from("a", "y"), false, &[("Angry", 1.)]), 5);
-		assert_eq!(values(&pass(&mut s, face(from("a", "x"), false, &[("JawOpen", 0.4)]), 10)), [("JawOpen", 0.4), ("Joy", 0.)]);
-		assert_eq!(values(&pass(&mut s, face(from("a", "x"), false, &[("jawOpen", 0.4)]), 20)), [("jawOpen", 0.4)]);
+		assert_eq!(
+			values(&pass(&mut s, face(from("a", "x"), false, &[("JawOpen", 0.4)]), 10)),
+			[("JawOpen", 0.4), ("Joy", 0.)]
+		);
+		assert_eq!(
+			values(&pass(&mut s, face(from("a", "x"), false, &[("jawOpen", 0.4)]), 20)),
+			[("jawOpen", 0.4)]
+		);
 		// `face` の無いフレームは、何も言っていない。
 		assert!(pass(&mut s, body(from("a", "x"), HEAD, VALID), 30).face.is_none());
 		// 替わった送り手が知らない表情も戻す。

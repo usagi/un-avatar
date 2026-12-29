@@ -113,21 +113,23 @@ fn three_peers() {
 }
 
 fn probe_session() -> un_link_session::Session {
-    use un_link_session::local::{Place,Role,open_in};
-    if let Ok(endpoint)=std::env::var("UN_AVATAR_PROBE_ENDPOINT") {
-        open_in(&Place::new(endpoint,8).unwrap(),&[],Role::Sender,None).unwrap().session
-    } else {
-        un_link_session::open().wait().unwrap()
-    }
+	use un_link_session::local::{Place, Role, open_in};
+	if let Ok(endpoint) = std::env::var("UN_AVATAR_PROBE_ENDPOINT") {
+		open_in(&Place::new(endpoint, 8).unwrap(), &[], Role::Sender, None).unwrap().session
+	} else {
+		un_link_session::open().wait().unwrap()
+	}
 }
 
 #[test]
 #[ignore = "explicit bounded transport diagnostic only"]
 fn loopback_three_peers() {
-    use un_link_session::local::{Place,Role,open_in};
-    let endpoint=format!("probe-{}",std::process::id());
-    let session=open_in(&Place::new(&endpoint,8).unwrap(),&[],Role::Sender,None).unwrap().session;
-    shared_session_probe(session, Some(&endpoint));
+	use un_link_session::local::{Place, Role, open_in};
+	let endpoint = format!("probe-{}", std::process::id());
+	let session = open_in(&Place::new(&endpoint, 8).unwrap(), &[], Role::Sender, None)
+		.unwrap()
+		.session;
+	shared_session_probe(session, Some(&endpoint));
 }
 
 #[test]

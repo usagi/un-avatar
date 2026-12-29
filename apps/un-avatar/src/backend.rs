@@ -4,7 +4,7 @@
 
 use crate::knobs::Group;
 use crate::picture::Picture;
-use crate::stage::{Source, Dial, Live, Prop, PropChoices, Shot, SwayPart, choosable_faces};
+use crate::stage::{Dial, Live, Prop, PropChoices, Shot, Source, SwayPart, choosable_faces};
 use crate::wardrobe::{self, Look};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -37,16 +37,29 @@ pub enum AppEvent {
 
 #[derive(Clone, Debug)]
 pub enum BackendEvent {
-	FitApplied { id: u32, ticket: u64, ok: bool },
+	FitApplied {
+		id: u32,
+		ticket: u64,
+		ok: bool,
+	},
 	RendererUpdate(RendererSnapshot),
-	RendererExited { id: u32, code: Option<i32> },
-	Log { level: String, text: String },
+	RendererExited {
+		id: u32,
+		code: Option<i32>,
+	},
+	Log {
+		level: String,
+		text: String,
+	},
 	Toast(String),
 	Notice(Notice),
 	MicList(Vec<String>),
 	UnpmResult(String),
 	/// `owner` のモデルを替える。無ければ、新しいアバター。
-	ModelFilePicked { path: String, owner: Option<String> },
+	ModelFilePicked {
+		path: String,
+		owner: Option<String>,
+	},
 	PackagesPicked(Vec<PathBuf>),
 	/// 衣装のファイル。選んだ時のアバターの ID と一緒に返す。
 	OutfitsPicked(String, Vec<PathBuf>),
@@ -56,15 +69,30 @@ pub enum BackendEvent {
 	MissingDecoder(String),
 	DecoderReady,
 	/// 着付け係の返事。何番目の頼みの分か。
-	Dress { turn: u64, done: crate::dresser::Done },
+	Dress {
+		turn: u64,
+		done: crate::dresser::Done,
+	},
 	/// 舞台に立つ1人の、いまの姿が届いた。
-	Picture { id: u32, slot: PictureSlot },
-	Looks { profile_id: String, looks: Vec<Look> },
-	About { profile_id: String, about: Box<wardrobe::About> },
+	Picture {
+		id: u32,
+		slot: PictureSlot,
+	},
+	Looks {
+		profile_id: String,
+		looks: Vec<Look>,
+	},
+	About {
+		profile_id: String,
+		about: Box<wardrobe::About>,
+	},
 	/// LAN で待っている相手。探せなければ `None`。
 	PcsFound(Option<Vec<Pc>>),
 	/// つなごうとした送り手と、使う住所か、つながらない理由。
-	LinkChecked { asked: Vec<Vec<String>>, answer: Result<Vec<String>, Step> },
+	LinkChecked {
+		asked: Vec<Vec<String>>,
+		answer: Result<Vec<String>, Step>,
+	},
 	/// 割り当てを待つ間に、MIDI の音が届いた。チャンネル（1〜16）と、音の番号。
 	MidiNote(u8, u8),
 }
@@ -133,13 +161,19 @@ pub enum BackendCmd {
 	RefreshMics,
 	/// LAN で待っている相手を探す。Windows が通信の許可を求めることがある。
 	FindPcs,
-	CheckLink { senders: Vec<Vec<String>>, code: Code },
+	CheckLink {
+		senders: Vec<Vec<String>>,
+		code: Code,
+	},
 	/// 衣装の絵を読む。アバターの ID と、モデルの場所。
 	ReadLooks(Vec<(String, wardrobe::Source)>),
 	/// 利用条件と通知簿を読む。アバターの ID と、モデルの場所。
 	ReadAbout(Vec<(String, PathBuf)>),
 	/// 舞台で見た衣装の姿を残す。
-	KeepLook { model: PathBuf, look: Look },
+	KeepLook {
+		model: PathBuf,
+		look: Look,
+	},
 	OpenUnpm {
 		check_only: bool,
 	},
@@ -190,7 +224,11 @@ pub enum RendererCommand {
 	SetCameraShot {
 		shot: Shot,
 	},
-	RefreshFit { set_id: String, model: String, ticket: u64 },
+	RefreshFit {
+		set_id: String,
+		model: String,
+		ticket: u64,
+	},
 	SetWardrobe {
 		set_id: String,
 	},
@@ -242,13 +280,32 @@ impl ControlQueue {
 					let ticket = command["ticket"].as_u64().filter(|_| name == "refresh_fit");
 					let result = send_control_bus(&session, &bus_key, command);
 					if let Some(ticket) = ticket {
-						emit(&proxy, BackendEvent::FitApplied { id, ticket, ok: result.is_ok() });
+						emit(
+							&proxy,
+							BackendEvent::FitApplied {
+								id,
+								ticket,
+								ok: result.is_ok(),
+							},
+						);
 					}
 					match result {
 						Ok(()) if group.is_some() => {}
-						Ok(()) => emit(&proxy, BackendEvent::Log { level: "INFO".into(), text: format!("[R#{id}] {name}") }),
+						Ok(()) => emit(
+							&proxy,
+							BackendEvent::Log {
+								level: "INFO".into(),
+								text: format!("[R#{id}] {name}"),
+							},
+						),
 						Err(error) => {
-							emit(&proxy, BackendEvent::Log { level: "WARN".into(), text: format!("[R#{id}] {name}: {error}") });
+							emit(
+								&proxy,
+								BackendEvent::Log {
+									level: "WARN".into(),
+									text: format!("[R#{id}] {name}: {error}"),
+								},
+							);
 							emit(&proxy, BackendEvent::Notice(Notice::ControlFailed));
 						}
 					}
@@ -409,7 +466,11 @@ impl RawTelemetry {
 		}
 		Live {
 			// 作者が仕上げた顔があれば、それを選ばせる。形の名前には、顔の部品が混ざる。
-			faces: if self.made_faces.is_empty() { choosable_faces(&self.expression_presets) } else { self.made_faces.clone() },
+			faces: if self.made_faces.is_empty() {
+				choosable_faces(&self.expression_presets)
+			} else {
+				self.made_faces.clone()
+			},
 			outfits,
 			outfit: self.active_wardrobe_set.clone(),
 			outfit_base: self.base_wardrobe_set.clone().unwrap_or_default(),
@@ -432,7 +493,11 @@ impl RawTelemetry {
 				.dynamics_response_categories
 				.iter()
 				.filter(|c| c.visual_target_group_count > 0)
-				.map(|c| SwayPart { id: c.category.clone(), joints: c.joint_count, weighted: c.max_gravity_power > 0. })
+				.map(|c| SwayPart {
+					id: c.category.clone(),
+					joints: c.joint_count,
+					weighted: c.max_gravity_power > 0.,
+				})
 				.collect(),
 			camera: self.camera.as_ref().map(|c| {
 				let [x, y, z] = c.target;
@@ -467,7 +532,11 @@ pub fn spawn_backend(proxy: EventLoopProxy<AppEvent>) -> (mpsc::Sender<BackendCm
 }
 
 pub(crate) fn find_renderer_exe() -> Option<PathBuf> {
-	let exe_name = if cfg!(windows) { "un-avatar-renderer.exe" } else { "un-avatar-renderer" };
+	let exe_name = if cfg!(windows) {
+		"un-avatar-renderer.exe"
+	} else {
+		"un-avatar-renderer"
+	};
 	if let Ok(cur) = std::env::current_exe() {
 		if let Some(dir) = cur.parent() {
 			for p in [dir.join(exe_name), dir.join("runtimes").join(exe_name)] {
@@ -526,10 +595,7 @@ fn find_spout_dir(renderer_exe: &Path) -> Option<PathBuf> {
 
 fn session_id() -> String {
 	let pid = std::process::id();
-	let ms = SystemTime::now()
-		.duration_since(UNIX_EPOCH)
-		.map(|d| d.as_millis())
-		.unwrap_or(0);
+	let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
 	format!("{pid}-{ms}")
 }
 
@@ -549,10 +615,7 @@ fn send_control_bus(session: &un_link_session::Session, base_key: &str, command:
 	let req_id = format!(
 		"{}-{}",
 		std::process::id(),
-		SystemTime::now()
-			.duration_since(UNIX_EPOCH)
-			.map(|d| d.as_nanos())
-			.unwrap_or(0)
+		SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
 	);
 	let request = BusControlRequest {
 		request_id: req_id.clone(),
@@ -591,18 +654,15 @@ fn send_control_bus(session: &un_link_session::Session, base_key: &str, command:
 		std::thread::sleep(Duration::from_millis(25));
 	}
 	let payload = serde_json::to_string(&request).map_err(|e| format!("encode request: {e}"))?;
-	publisher
-		.put(payload)
-		.wait()
-		.map_err(|e| format!("publish control: {e}"))?;
+	publisher.put(payload).wait().map_err(|e| format!("publish control: {e}"))?;
 
 	if let Some(sub) = resp_sub {
 		if let Some(sample) = sub
 			.recv_timeout(Duration::from_secs(5))
 			.map_err(|e| format!("recv response: {e}"))?
 		{
-			let resp: BusControlResponse = serde_json::from_slice(&sample.payload().to_bytes())
-				.map_err(|e| format!("parse response: {e}"))?;
+			let resp: BusControlResponse =
+				serde_json::from_slice(&sample.payload().to_bytes()).map_err(|e| format!("parse response: {e}"))?;
 			if is_fit && resp.request_id != req_id {
 				return Err("wrong fitting response".into());
 			}
@@ -623,45 +683,59 @@ fn spawn_status_subscriber(
 	slot: Arc<Mutex<Option<RawTelemetry>>>,
 ) {
 	use un_link_session::Wait as _;
-	let _ = std::thread::Builder::new()
-		.name("un-avatar-status-sub".into())
-		.spawn(move || {
-			let status_key = format!("{base_key}/status");
-			let Ok(sub) = session.declare_subscriber(&status_key).wait() else {
-				return;
-			};
-			while !stop.load(Ordering::Acquire) {
-				match sub.recv_timeout(Duration::from_millis(250)) {
-					Ok(Some(sample)) => {
-						if let Ok(t) = serde_json::from_slice::<RawTelemetry>(&sample.payload().to_bytes()) {
-							if let Ok(mut guard) = slot.lock() {
-								*guard = Some(t);
-							}
+	let _ = std::thread::Builder::new().name("un-avatar-status-sub".into()).spawn(move || {
+		let status_key = format!("{base_key}/status");
+		let Ok(sub) = session.declare_subscriber(&status_key).wait() else {
+			return;
+		};
+		while !stop.load(Ordering::Acquire) {
+			match sub.recv_timeout(Duration::from_millis(250)) {
+				Ok(Some(sample)) => {
+					if let Ok(t) = serde_json::from_slice::<RawTelemetry>(&sample.payload().to_bytes()) {
+						if let Ok(mut guard) = slot.lock() {
+							*guard = Some(t);
 						}
 					}
-					Ok(None) => {}
-					Err(_) => return,
 				}
+				Ok(None) => {}
+				Err(_) => return,
 			}
-		});
+		}
+	});
 }
 
 /// 見るのをやめると、数秒でレンダラーの側が止まる。それより短い間隔で頼み直す。
 const PREVIEW_RENEW: Duration = Duration::from_millis(1_500);
 
-fn spawn_picture_subscriber(session: un_link_session::Session, base_key: String, id: u32, stop: Arc<AtomicBool>, proxy: EventLoopProxy<AppEvent>) {
+fn spawn_picture_subscriber(
+	session: un_link_session::Session,
+	base_key: String,
+	id: u32,
+	stop: Arc<AtomicBool>,
+	proxy: EventLoopProxy<AppEvent>,
+) {
 	use un_link_session::Wait as _;
 	let _ = std::thread::Builder::new().name("un-avatar-picture-sub".into()).spawn(move || {
-		let Ok(sub) = session.declare_subscriber(format!("{base_key}/preview")).wait() else { return };
+		let Ok(sub) = session.declare_subscriber(format!("{base_key}/preview")).wait() else {
+			return;
+		};
 		let slot = PictureSlot::default();
 		while !stop.load(Ordering::Acquire) {
 			match sub.recv_timeout(Duration::from_millis(250)) {
 				Ok(Some(sample)) => {
-					let Some(picture) = Picture::decode(&sample.payload().to_bytes()) else { continue };
+					let Some(picture) = Picture::decode(&sample.payload().to_bytes()) else {
+						continue;
+					};
 					// 前の1枚がまだ取られていなければ、知らせは出したままになっている。
 					let waiting = slot.lock().is_ok_and(|mut slot| slot.replace(picture).is_some());
 					if !waiting {
-						emit(&proxy, BackendEvent::Picture { id, slot: Arc::clone(&slot) });
+						emit(
+							&proxy,
+							BackendEvent::Picture {
+								id,
+								slot: Arc::clone(&slot),
+							},
+						);
 					}
 				}
 				Ok(None) => {}
@@ -678,9 +752,18 @@ fn find_motion_exe() -> Option<PathBuf> {
 		places.push(dir);
 	}
 	if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-		places.extend(std::fs::read_dir(local.join("UNPM")).into_iter().flatten().flatten().map(|entry| entry.path()));
+		places.extend(
+			std::fs::read_dir(local.join("UNPM"))
+				.into_iter()
+				.flatten()
+				.flatten()
+				.map(|entry| entry.path()),
+		);
 	}
-	if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from) {
+	if let Some(home) = std::env::var_os("USERPROFILE")
+		.or_else(|| std::env::var_os("HOME"))
+		.map(PathBuf::from)
+	{
 		for sub in ["target/review/release", "target/release"] {
 			places.push(home.join("projects/un-motion").join(sub));
 		}
@@ -734,10 +817,7 @@ fn run_backend(rx: mpsc::Receiver<BackendCmd>, proxy: EventLoopProxy<AppEvent>) 
 					continue;
 				}
 				let Some(exe) = find_renderer_exe() else {
-					emit(
-						&proxy,
-						BackendEvent::Notice(Notice::RendererMissing),
-					);
+					emit(&proxy, BackendEvent::Notice(Notice::RendererMissing));
 					emit(
 						&proxy,
 						BackendEvent::Log {
@@ -748,10 +828,7 @@ fn run_backend(rx: mpsc::Receiver<BackendCmd>, proxy: EventLoopProxy<AppEvent>) 
 					continue;
 				};
 				if !manifest_path.is_file() {
-					emit(
-						&proxy,
-						BackendEvent::Notice(Notice::ProfileMissing),
-					);
+					emit(&proxy, BackendEvent::Notice(Notice::ProfileMissing));
 					continue;
 				}
 				let id = next_id;
@@ -899,12 +976,22 @@ fn run_backend(rx: mpsc::Receiver<BackendCmd>, proxy: EventLoopProxy<AppEvent>) 
 			}
 			Ok(BackendCmd::StopRenderer(id)) => {
 				if let Some(mc) = children.remove(&id) {
-					stopping.push(stop_aside(id, mc, zenoh_slot.as_ref().map(|(session, _)| session.clone()), proxy.clone()));
+					stopping.push(stop_aside(
+						id,
+						mc,
+						zenoh_slot.as_ref().map(|(session, _)| session.clone()),
+						proxy.clone(),
+					));
 				}
 			}
 			Ok(BackendCmd::StopAll) => {
 				for (id, mc) in children.drain() {
-					stopping.push(stop_aside(id, mc, zenoh_slot.as_ref().map(|(session, _)| session.clone()), proxy.clone()));
+					stopping.push(stop_aside(
+						id,
+						mc,
+						zenoh_slot.as_ref().map(|(session, _)| session.clone()),
+						proxy.clone(),
+					));
 				}
 			}
 			Ok(BackendCmd::SendControl { id, command }) => {
@@ -936,7 +1023,13 @@ fn run_backend(rx: mpsc::Receiver<BackendCmd>, proxy: EventLoopProxy<AppEvent>) 
 				std::thread::spawn(move || {
 					let found = lan::find(Duration::from_secs(3));
 					if let Err(error) = &found {
-						emit(&p_find, BackendEvent::Log { level: "WARN".into(), text: format!("Looking for PCs: {error}") });
+						emit(
+							&p_find,
+							BackendEvent::Log {
+								level: "WARN".into(),
+								text: format!("Looking for PCs: {error}"),
+							},
+						);
 					}
 					emit(&p_find, BackendEvent::PcsFound(found.ok().map(crate::link::gather)));
 				});
@@ -949,7 +1042,13 @@ fn run_backend(rx: mpsc::Receiver<BackendCmd>, proxy: EventLoopProxy<AppEvent>) 
 						Trouble::Moved => Step::Moved,
 						Trouble::NoAnswer => Step::NoAnswer,
 						Trouble::Other(error) => {
-							emit(&p_link, BackendEvent::Log { level: "WARN".into(), text: format!("Joining {senders:?}: {error}") });
+							emit(
+								&p_link,
+								BackendEvent::Log {
+									level: "WARN".into(),
+									text: format!("Joining {senders:?}: {error}"),
+								},
+							);
 							Step::NoAnswer
 						}
 					});
@@ -970,7 +1069,13 @@ fn run_backend(rx: mpsc::Receiver<BackendCmd>, proxy: EventLoopProxy<AppEvent>) 
 					for (profile_id, source) in models {
 						match wardrobe::read_all(&source, home.as_deref()) {
 							Ok(looks) => emit(&p_looks, BackendEvent::Looks { profile_id, looks }),
-							Err(text) => emit(&p_looks, BackendEvent::Log { level: "WARN".into(), text: format!("Outfit pictures: {text}") }),
+							Err(text) => emit(
+								&p_looks,
+								BackendEvent::Log {
+									level: "WARN".into(),
+									text: format!("Outfit pictures: {text}"),
+								},
+							),
 						}
 					}
 				});
@@ -980,10 +1085,22 @@ fn run_backend(rx: mpsc::Receiver<BackendCmd>, proxy: EventLoopProxy<AppEvent>) 
 				std::thread::spawn(move || {
 					for (profile_id, model) in models {
 						let about = wardrobe::read_about(&model).unwrap_or_else(|text| {
-							emit(&p_about, BackendEvent::Log { level: "WARN".into(), text: format!("About the model: {text}") });
+							emit(
+								&p_about,
+								BackendEvent::Log {
+									level: "WARN".into(),
+									text: format!("About the model: {text}"),
+								},
+							);
 							Default::default()
 						});
-						emit(&p_about, BackendEvent::About { profile_id, about: Box::new(about) });
+						emit(
+							&p_about,
+							BackendEvent::About {
+								profile_id,
+								about: Box::new(about),
+							},
+						);
 					}
 				});
 			}
@@ -991,7 +1108,13 @@ fn run_backend(rx: mpsc::Receiver<BackendCmd>, proxy: EventLoopProxy<AppEvent>) 
 				let p_look = proxy.clone();
 				std::thread::spawn(move || {
 					if let Some(Err(text)) = wardrobe::home().map(|home| wardrobe::keep(&model, &home, &look)) {
-						emit(&p_look, BackendEvent::Log { level: "WARN".into(), text });
+						emit(
+							&p_look,
+							BackendEvent::Log {
+								level: "WARN".into(),
+								text,
+							},
+						);
 					}
 				});
 			}
@@ -1008,7 +1131,10 @@ fn run_backend(rx: mpsc::Receiver<BackendCmd>, proxy: EventLoopProxy<AppEvent>) 
 			Ok(BackendCmd::ExportLogs { lines }) => {
 				let p_pick = proxy.clone();
 				std::thread::spawn(move || {
-					let picked = rfd::FileDialog::new().set_file_name("un-avatar-logs.txt").add_filter("Text", &["txt", "log"]).save_file();
+					let picked = rfd::FileDialog::new()
+						.set_file_name("un-avatar-logs.txt")
+						.add_filter("Text", &["txt", "log"])
+						.save_file();
 					let Some(path) = picked else { return };
 					match std::fs::write(&path, lines.join("\n")) {
 						Ok(()) => emit(&p_pick, BackendEvent::Notice(Notice::LogsSaved)),
@@ -1019,20 +1145,30 @@ fn run_backend(rx: mpsc::Receiver<BackendCmd>, proxy: EventLoopProxy<AppEvent>) 
 			Ok(BackendCmd::BrowseModelFile { initial_dir, owner }) => {
 				let p_pick = proxy.clone();
 				std::thread::spawn(move || {
-					let mut dlg = rfd::FileDialog::new()
-						.add_filter("VRM / U.N. Avatar", &["vrm", "unavatar", "unaa", "glb", "gltf", "unitypackage", "zip"]);
+					let mut dlg = rfd::FileDialog::new().add_filter(
+						"VRM / U.N. Avatar",
+						&["vrm", "unavatar", "unaa", "glb", "gltf", "unitypackage", "zip"],
+					);
 					if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
 						dlg = dlg.set_directory(dir);
 					}
 					if let Some(path) = dlg.pick_file() {
-						emit(&p_pick, BackendEvent::ModelFilePicked { path: path.to_string_lossy().into_owned(), owner });
+						emit(
+							&p_pick,
+							BackendEvent::ModelFilePicked {
+								path: path.to_string_lossy().into_owned(),
+								owner,
+							},
+						);
 					}
 				});
 			}
 			Ok(BackendCmd::BrowsePackages) => {
 				let p_pick = proxy.clone();
 				std::thread::spawn(move || {
-					let picked = rfd::FileDialog::new().add_filter("Unity package", &["unitypackage", "zip"]).pick_files();
+					let picked = rfd::FileDialog::new()
+						.add_filter("Unity package", &["unitypackage", "zip"])
+						.pick_files();
 					if let Some(files) = picked {
 						emit(&p_pick, BackendEvent::PackagesPicked(files));
 					}
@@ -1167,13 +1303,25 @@ fn run_backend(rx: mpsc::Receiver<BackendCmd>, proxy: EventLoopProxy<AppEvent>) 
 				let (session, key) = (session.clone(), mc.bus_key.clone());
 				// 届かなくても、次の頼み直しで続く。
 				std::thread::spawn(move || {
-					let _ = send_control_bus(&session, &key, RendererCommand::SetPreview { max_width, max_height, interval_ms }.json());
+					let _ = send_control_bus(
+						&session,
+						&key,
+						RendererCommand::SetPreview {
+							max_width,
+							max_height,
+							interval_ms,
+						}
+						.json(),
+					);
 				});
 			}
 		}
 
 		// 手の合図は、形を作っている本人が見て確かめる。次の知らせまで待たせない。
-		let signs = children.iter().map(|(id, mc)| (*id, mc.telemetry.lock().ok().and_then(|t| Some(t.as_ref()?.hand_signs.hands)))).collect::<HashMap<_, _>>();
+		let signs = children
+			.iter()
+			.map(|(id, mc)| (*id, mc.telemetry.lock().ok().and_then(|t| Some(t.as_ref()?.hand_signs.hands))))
+			.collect::<HashMap<_, _>>();
 		if last_tick.elapsed() >= Duration::from_millis(850) || signs != shown_signs {
 			last_tick = Instant::now();
 			shown_signs = signs;
@@ -1219,11 +1367,22 @@ fn run_backend(rx: mpsc::Receiver<BackendCmd>, proxy: EventLoopProxy<AppEvent>) 
 }
 
 /// 止まった人や準備中の人は、答えるまで時間がかかる。その間も、ほかの人は動かせるように待つ。
-fn stop_aside(id: u32, mut mc: ManagedChild, session: Option<un_link_session::Session>, proxy: EventLoopProxy<AppEvent>) -> std::thread::JoinHandle<()> {
+fn stop_aside(
+	id: u32,
+	mut mc: ManagedChild,
+	session: Option<un_link_session::Session>,
+	proxy: EventLoopProxy<AppEvent>,
+) -> std::thread::JoinHandle<()> {
 	std::thread::spawn(move || {
 		stop_managed_child(&mut mc, session.as_ref());
 		emit(&proxy, BackendEvent::RendererExited { id, code: Some(0) });
-		emit(&proxy, BackendEvent::Log { level: "INFO".into(), text: format!("Stopped renderer #{id} ({})", mc.profile_name) });
+		emit(
+			&proxy,
+			BackendEvent::Log {
+				level: "INFO".into(),
+				text: format!("Stopped renderer #{id} ({})", mc.profile_name),
+			},
+		);
 	})
 }
 
@@ -1278,7 +1437,13 @@ mod tests {
 	#[test]
 	fn only_the_last_position_of_a_dragged_slider_is_sent() {
 		let mut waiting = Vec::new();
-		for (group, value) in [(Some(Group::Color), 1), (None, 2), (Some(Group::Light), 3), (Some(Group::Color), 4), (None, 5)] {
+		for (group, value) in [
+			(Some(Group::Color), 1),
+			(None, 2),
+			(Some(Group::Light), 3),
+			(Some(Group::Color), 4),
+			(None, 5),
+		] {
 			keep_latest(&mut waiting, (group, json!(value)));
 		}
 		let sent: Vec<_> = waiting.iter().map(|(_, v)| v.as_i64().unwrap()).collect();
@@ -1306,11 +1471,28 @@ fn fitting_bus_loopback() {
 	let start = Instant::now();
 	send_control_bus(&session, &key, command).unwrap();
 	println!("refresh_fit acknowledgement {:?}", start.elapsed());
-	send_control_bus(&session, &key, RendererCommand::SetPreview { max_width: 800, max_height: 900, interval_ms: 150 }.json()).unwrap();
+	send_control_bus(
+		&session,
+		&key,
+		RendererCommand::SetPreview {
+			max_width: 800,
+			max_height: 900,
+			interval_ms: 150,
+		}
+		.json(),
+	)
+	.unwrap();
 	for i in 0..3 {
 		let sample = sub.recv_timeout(Duration::from_secs(5)).unwrap().expect("stage frame");
 		let pic = Picture::decode(&sample.payload().to_bytes()).unwrap();
-		println!("stage frame {i} {:?} {:?}",pic.canvas,pic.size);
-		image::save_buffer(dir.join(format!("frame{i}.png")), &pic.rgba, pic.size.0, pic.size.1, image::ColorType::Rgba8).unwrap();
+		println!("stage frame {i} {:?} {:?}", pic.canvas, pic.size);
+		image::save_buffer(
+			dir.join(format!("frame{i}.png")),
+			&pic.rgba,
+			pic.size.0,
+			pic.size.1,
+			image::ColorType::Rgba8,
+		)
+		.unwrap();
 	}
 }

@@ -15,11 +15,27 @@ use winit::event_loop::EventLoopProxy;
 #[derive(Clone, Debug)]
 pub enum Job {
 	Open(Vec<PathBuf>),
-	Plan { avatar: String, outfits: Vec<String>, mixes: Vec<Set> },
+	Plan {
+		avatar: String,
+		outfits: Vec<String>,
+		mixes: Vec<Set>,
+	},
 	/// `to` へ作る。なければ、置き場所をたずねる。
-	Make { fbx_materials: bool, avatar: String, outfits: Vec<String>, sets: Vec<Set>, name: String, to: Option<PathBuf> },
+	Make {
+		fbx_materials: bool,
+		avatar: String,
+		outfits: Vec<String>,
+		sets: Vec<Set>,
+		name: String,
+		to: Option<PathBuf>,
+	},
 	/// 着せた姿を、Unity に入れる `.unitypackage` にする。
-	Hand { avatar: String, outfits: Vec<String>, sets: Vec<Set>, name: String },
+	Hand {
+		avatar: String,
+		outfits: Vec<String>,
+		sets: Vec<Set>,
+		name: String,
+	},
 	/// 読んだ物を手放す。
 	Forget,
 }
@@ -30,9 +46,15 @@ pub enum Done {
 	Planned(Box<Plan>),
 	/// 置き場所が決まり、作り始めた。
 	Making,
-	Made { path: PathBuf, notes: Vec<String> },
+	Made {
+		path: PathBuf,
+		notes: Vec<String>,
+	},
 	/// Unity に入れるファイルができた。
-	Handed { path: PathBuf, notes: Vec<String> },
+	Handed {
+		path: PathBuf,
+		notes: Vec<String>,
+	},
 	/// 置き場所を選ばずに戻ったか、途中で止めた。
 	Cancelled,
 	Failed(String),
@@ -99,23 +121,52 @@ fn try_work(library: &mut Library, job: Job, pace: &Arc<Pace>, tell: &dyn Fn(Don
 			let outfits = outfits.iter().map(String::as_str).collect::<Vec<_>>();
 			Ok(Some(Done::Planned(Box::new(plan::plan(library, &avatar, &outfits, &mixes)?))))
 		}
-		Job::Make { fbx_materials, avatar, outfits, sets, name, to } => {
-			let dialog = rfd::FileDialog::new().set_file_name(format!("{name}.unavatar")).add_filter("U.N. Avatar", &["unavatar"]);
-			let Some(path) = to.or_else(|| dialog.save_file()) else { return Ok(Some(Done::Cancelled)) };
+		Job::Make {
+			fbx_materials,
+			avatar,
+			outfits,
+			sets,
+			name,
+			to,
+		} => {
+			let dialog = rfd::FileDialog::new()
+				.set_file_name(format!("{name}.unavatar"))
+				.add_filter("U.N. Avatar", &["unavatar"]);
+			let Some(path) = to.or_else(|| dialog.save_file()) else {
+				return Ok(Some(Done::Cancelled));
+			};
 			tell(Done::Making);
 			let path = ending(path, "unavatar");
 			let outfits = outfits.iter().map(String::as_str).collect::<Vec<_>>();
-			let mode = if fbx_materials { dress::OutfitMaterials::MatchSource } else { dress::OutfitMaterials::Prefab };
-			let notes = make(&path, |part| dress::build_with_materials(library, &avatar, &outfits, &sets, part, mode))?;
+			let mode = if fbx_materials {
+				dress::OutfitMaterials::MatchSource
+			} else {
+				dress::OutfitMaterials::Prefab
+			};
+			let notes = make(&path, |part| {
+				dress::build_with_materials(library, &avatar, &outfits, &sets, part, mode)
+			})?;
 			Ok(Some(Done::Made { path, notes }))
 		}
-		Job::Hand { avatar, outfits, sets, name } => {
-			let dialog = rfd::FileDialog::new().set_file_name(format!("{name}-for-unity.unitypackage")).add_filter("Unity", &["unitypackage"]);
-			let Some(path) = dialog.save_file() else { return Ok(Some(Done::Cancelled)) };
+		Job::Hand {
+			avatar,
+			outfits,
+			sets,
+			name,
+		} => {
+			let dialog = rfd::FileDialog::new()
+				.set_file_name(format!("{name}-for-unity.unitypackage"))
+				.add_filter("Unity", &["unitypackage"]);
+			let Some(path) = dialog.save_file() else {
+				return Ok(Some(Done::Cancelled));
+			};
 			tell(Done::Making);
 			let path = ending(path, "unitypackage");
 			if library.reads(&path) {
-				return Err(format!("{}: this is one of the files being read, so it was left alone", path.display()));
+				return Err(format!(
+					"{}: this is one of the files being read, so it was left alone",
+					path.display()
+				));
 			}
 			let outfits = outfits.iter().map(String::as_str).collect::<Vec<_>>();
 			let notes = make(&path, |part| export::package(library, &avatar, &outfits, &sets, part))?;
@@ -129,14 +180,21 @@ fn try_work(library: &mut Library, job: Job, pace: &Arc<Pace>, tell: &dyn Fn(Don
 }
 
 fn ending(path: PathBuf, extension: &str) -> PathBuf {
-	if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(extension)) { path } else { path.with_added_extension(extension) }
+	if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(extension)) {
+		path
+	} else {
+		path.with_added_extension(extension)
+	}
 }
 
 /// 途中で止まっても、前のファイルを壊さない。
 fn make(path: &Path, write: impl FnOnce(&Path) -> Result<Vec<String>, String>) -> Result<Vec<String>, String> {
 	let part = path.with_added_extension("part");
-	let result = write(&part)
-		.and_then(|notes| std::fs::rename(&part, path).map(|()| notes).map_err(|e| format!("{}: {e}", path.display())));
+	let result = write(&part).and_then(|notes| {
+		std::fs::rename(&part, path)
+			.map(|()| notes)
+			.map_err(|e| format!("{}: {e}", path.display()))
+	});
 	if result.is_err() {
 		let _ = std::fs::remove_file(&part);
 	}
@@ -149,8 +207,19 @@ mod tests {
 
 	#[test]
 	fn only_the_newest_question_is_answered() {
-		let plan = || Job::Plan { avatar: String::new(), outfits: Vec::new(), mixes: Vec::new() };
-		let make = Job::Make { fbx_materials: false, avatar: String::new(), outfits: Vec::new(), sets: Vec::new(), name: String::new(), to: None };
+		let plan = || Job::Plan {
+			avatar: String::new(),
+			outfits: Vec::new(),
+			mixes: Vec::new(),
+		};
+		let make = Job::Make {
+			fbx_materials: false,
+			avatar: String::new(),
+			outfits: Vec::new(),
+			sets: Vec::new(),
+			name: String::new(),
+			to: None,
+		};
 		assert!(replaces(&plan(), &plan()) && replaces(&Job::Open(Vec::new()), &plan()) && replaces(&Job::Forget, &Job::Open(Vec::new())));
 		assert!(!replaces(&plan(), &Job::Open(Vec::new())) && !replaces(&Job::Forget, &make) && !replaces(&make, &plan()));
 	}
@@ -175,7 +244,16 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("a.unavatar");
 		std::fs::write(&path, "old").unwrap();
-		assert!(make(&path, |part| dress::build(&mut Library::default(), "none", &[], &[Set::default()], part)).is_err());
+		assert!(
+			make(&path, |part| dress::build(
+				&mut Library::default(),
+				"none",
+				&[],
+				&[Set::default()],
+				part
+			))
+			.is_err()
+		);
 		assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
 		assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 	}

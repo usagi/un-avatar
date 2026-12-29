@@ -808,7 +808,11 @@ impl PostProcess {
 				color: [color[0], color[1], color[2], backdrop_alpha as f32],
 				params: [width_px.clamp(0.0, 96.0), outline.lighting_mix.unwrap_or(0.0), roundness, jump_step],
 			};
-			queue.write_buffer(&self.outline_uniform, u64::from(OUTLINE_STRIDE) * slot as u64, bytemuck::bytes_of(&uniform));
+			queue.write_buffer(
+				&self.outline_uniform,
+				u64::from(OUTLINE_STRIDE) * slot as u64,
+				bytemuck::bytes_of(&uniform),
+			);
 		}
 		self.encode_avatar_outline_stage(
 			encoder,
@@ -862,7 +866,9 @@ impl PostProcess {
 				encoder,
 				"avatar-outline-backdrop",
 				target_view,
-				self.avatar_outline_backdrop_pipeline.as_ref().expect("backdrop pipeline is initialized"),
+				self.avatar_outline_backdrop_pipeline
+					.as_ref()
+					.expect("backdrop pipeline is initialized"),
 				&targets.final_bind_group,
 				0,
 				wgpu::LoadOp::Load,
@@ -903,7 +909,9 @@ impl PostProcess {
 
 	/// MSAA の奥行きを、仕上げが読む1画素1つの奥行きへ移す。
 	pub(crate) fn encode_depth_resolve(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, msaa: &MsaaTarget) {
-		let pipeline = self.depth_resolve_pipeline.get_or_insert_with(|| create_depth_resolve_pipeline(device));
+		let pipeline = self
+			.depth_resolve_pipeline
+			.get_or_insert_with(|| create_depth_resolve_pipeline(device));
 		let view = msaa.depth_texture.create_view(&wgpu::TextureViewDescriptor {
 			aspect: wgpu::TextureAspect::DepthOnly,
 			..Default::default()

@@ -19,9 +19,10 @@ use serde_json::Value;
 use un_avatar_core::{
 	ReportStatus, UnaAlphaMode, UnaCullMode, UnaDocument, UnaDynamicsCollider, UnaDynamicsColliderShape, UnaDynamicsIntegrationType,
 	UnaDynamicsSourceKind, UnaExpressionCatalog, UnaExpressionMaterialBind, UnaExpressionMaterialTarget, UnaExpressionOverride,
-	UnaExpressionPreset, UnaExpressionRule, UnaExpressionWeights, UnaImageRgba, UnaLilToonLikeMaterial, UnaMaterialPbr, UnaMorphTargetBind, UnaMtoonMaterial, UnaMtoonOutlineWidthMode, UnaMtoonVersion, UnaNodeConstraint,
-	UnaNodeConstraintAimAxis, UnaNodeConstraintAxis, UnaNodeConstraintKind, UnaSceneSnapshot, UnaShadingModel, UnaSpringBoneGroup,
-	UnaSpringBoneSettings, UnaVrm0MtoonMaterialEntry, UnaVrmExtension,
+	UnaExpressionPreset, UnaExpressionRule, UnaExpressionWeights, UnaImageRgba, UnaLilToonLikeMaterial, UnaMaterialPbr, UnaMorphTargetBind,
+	UnaMtoonMaterial, UnaMtoonOutlineWidthMode, UnaMtoonVersion, UnaNodeConstraint, UnaNodeConstraintAimAxis, UnaNodeConstraintAxis,
+	UnaNodeConstraintKind, UnaSceneSnapshot, UnaShadingModel, UnaSpringBoneGroup, UnaSpringBoneSettings, UnaVrm0MtoonMaterialEntry,
+	UnaVrmExtension,
 };
 use un_avatar_io::{
 	AvatarImporter, Capability, FormatCapabilities, FormatDescriptor, FormatDirection, FormatId, ImportContext, ImportError, ImportInput,
@@ -840,7 +841,10 @@ fn vrm0_blend_shape_binds(group: &Value) -> Option<&Vec<Value>> {
 
 /// 仕様の `binds` は 0〜100。仕様にない `values` は、0〜1 で書かれた物もある。
 fn vrm0_blend_shape_weight_scale(v: &Value, percent: bool) -> f32 {
-	let weight = v.get("weight").and_then(|x| x.as_f64()).unwrap_or(if percent { 100.0 } else { 1.0 }) as f32;
+	let weight = v
+		.get("weight")
+		.and_then(|x| x.as_f64())
+		.unwrap_or(if percent { 100.0 } else { 1.0 }) as f32;
 	if percent || weight > 1.0 {
 		(weight / 100.0).clamp(0.0, 1.0)
 	} else {
@@ -905,7 +909,12 @@ fn expression_material_binds_v0(
 		let Some(v) = value_numbers::<4>(value.get("targetValue")) else {
 			continue;
 		};
-		let color = [srgb_channel_to_linear(v[0]), srgb_channel_to_linear(v[1]), srgb_channel_to_linear(v[2]), v[3]];
+		let color = [
+			srgb_channel_to_linear(v[0]),
+			srgb_channel_to_linear(v[1]),
+			srgb_channel_to_linear(v[2]),
+			v[3],
+		];
 		for entry in entries.iter().filter(|e| vrm0_mtoon_material_name(&e.raw) == Some(name)) {
 			let Some(material) = materials.get(entry.material_index) else {
 				continue;
@@ -920,8 +929,14 @@ fn expression_material_binds_v0(
 				"_EmissionColor" => (UnaExpressionMaterialTarget::EmissionColor, v),
 				"_MainTex_ST" => (UnaExpressionMaterialTarget::TextureTransform, moved),
 				// 横だけ、縦だけを動かす書き方。
-				"_MainTex_ST_S" => (UnaExpressionMaterialTarget::TextureTransform, [moved[0], base[1], moved[2], base[3]]),
-				"_MainTex_ST_T" => (UnaExpressionMaterialTarget::TextureTransform, [base[0], moved[1], base[2], moved[3]]),
+				"_MainTex_ST_S" => (
+					UnaExpressionMaterialTarget::TextureTransform,
+					[moved[0], base[1], moved[2], base[3]],
+				),
+				"_MainTex_ST_T" => (
+					UnaExpressionMaterialTarget::TextureTransform,
+					[base[0], moved[1], base[2], moved[3]],
+				),
 				_ => continue,
 			};
 			binds.push(UnaExpressionMaterialBind {
@@ -1007,13 +1022,21 @@ fn ready_materials_for_expressions(scene: &mut UnaSceneSnapshot, root: &Value, v
 
 /// 本人の目からだけ見える部品。見る側の絵には出さない。
 fn drop_first_person_only_meshes(scene: &mut UnaSceneSnapshot, vrm: &Value) {
-	let only = |a: &Value, key: &str| a.get(key).and_then(Value::as_str).is_some_and(|v| v.eq_ignore_ascii_case("firstPersonOnly"));
+	let only = |a: &Value, key: &str| {
+		a.get(key)
+			.and_then(Value::as_str)
+			.is_some_and(|v| v.eq_ignore_ascii_case("firstPersonOnly"))
+	};
 	let annotations = vrm.pointer("/firstPerson/meshAnnotations").and_then(Value::as_array);
 	for a in annotations.into_iter().flatten() {
 		let index = |key: &str| a.get(key).and_then(Value::as_u64).map(|i| i as usize);
 		if only(a, "firstPersonFlag") {
 			let mesh = index("mesh");
-			scene.nodes.iter_mut().filter(|n| mesh.is_some() && n.mesh == mesh).for_each(|n| n.mesh = None);
+			scene
+				.nodes
+				.iter_mut()
+				.filter(|n| mesh.is_some() && n.mesh == mesh)
+				.for_each(|n| n.mesh = None);
 		} else if only(a, "type")
 			&& let Some(node) = index("node").and_then(|i| scene.nodes.get_mut(i))
 		{
@@ -1101,7 +1124,11 @@ fn expression_catalog_v1(vrm: &Value, node_mesh: &[Option<usize>], material_coun
 			continue;
 		};
 		for (preset_name, expr_val) in cat {
-			let binds_arr = expr_val.get("morphTargetBinds").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+			let binds_arr = expr_val
+				.get("morphTargetBinds")
+				.and_then(Value::as_array)
+				.map(Vec::as_slice)
+				.unwrap_or_default();
 			let mut binds = Vec::with_capacity(binds_arr.len());
 			for b in binds_arr {
 				let node_idx = b
@@ -2055,13 +2082,19 @@ mod tests {
 
 		assert_eq!(mtoon.version, Some(UnaMtoonVersion::V0));
 		assert_eq!(mtoon.shade_multiply_texture_index, None, "the shader's own default is white");
-		assert_eq!((mtoon.shading_shift_texture_index, mtoon.shading_shift_texture_scale), (Some(7), 0.5));
+		assert_eq!(
+			(mtoon.shading_shift_texture_index, mtoon.shading_shift_texture_scale),
+			(Some(7), 0.5)
+		);
 		assert_eq!(mtoon.light_color_attenuation_factor, 0.2);
 		assert!((mtoon.outline_width_factor - 0.002).abs() < 1e-6);
 		assert_eq!(mtoon.outline_scaled_max_distance, Some(4.0));
 		assert_eq!(mtoon.uv_animation_scroll_y_speed_factor, -0.25);
 		assert!((mtoon.uv_animation_rotation_speed_factor + std::f32::consts::PI).abs() < 1e-6);
-		assert_eq!((mtoon.rim_lighting_mix_factor, mtoon.parametric_rim_fresnel_power_factor), (0.0, 1.0));
+		assert_eq!(
+			(mtoon.rim_lighting_mix_factor, mtoon.parametric_rim_fresnel_power_factor),
+			(0.0, 1.0)
+		);
 	}
 
 	#[test]
@@ -2846,9 +2879,17 @@ mod tests {
 		let catalog = expression_catalog_v1(&vrm, &[Some(0)], 0);
 		let rules = un_avatar_core::UnaExpressionRules::new(&catalog).unwrap();
 		for (happy, blink) in [(0.0, 1.0), (0.1, 0.0), (1.0, 0.0)] {
-			let mut weights = catalog.presets.iter().map(|p| if p.name == "blink" { 0.9 } else { happy }).collect::<Vec<_>>();
+			let mut weights = catalog
+				.presets
+				.iter()
+				.map(|p| if p.name == "blink" { 0.9 } else { happy })
+				.collect::<Vec<_>>();
 			rules.apply(&mut weights);
-			assert_eq!(weights[catalog.presets.iter().position(|p| p.name == "blink").unwrap()], blink, "{happy}");
+			assert_eq!(
+				weights[catalog.presets.iter().position(|p| p.name == "blink").unwrap()],
+				blink,
+				"{happy}"
+			);
 		}
 	}
 

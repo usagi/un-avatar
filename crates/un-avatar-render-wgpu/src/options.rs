@@ -1009,7 +1009,10 @@ mod tests {
 		assert_eq!(subscriptions.len(), 1);
 		assert_eq!(subscriptions[0].normalized_id(), "performer/main");
 		assert_eq!(subscriptions[0].address().as_deref(), Some("192.0.2.20:47448"));
-		let local = UnmotionZenohOptions { connect_address: Some("127.0.0.1:47447".into()), ..options };
+		let local = UnmotionZenohOptions {
+			connect_address: Some("127.0.0.1:47447".into()),
+			..options
+		};
 		let rows = local.effective_subscriptions();
 		assert!(!rows[0].lan_enabled && rows[0].address().is_none());
 		assert_eq!(rows[0].normalized_id(), "performer/main");

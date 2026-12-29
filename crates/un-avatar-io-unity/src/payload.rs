@@ -824,7 +824,9 @@ mod tests {
 			assert_eq!(v["kind"], "vrchat");
 			assert!((v["weight"].as_f64().unwrap() - 0.4).abs() < 1e-6);
 			let sources = v["sources"].as_array().unwrap();
-			let names = sources.iter().map(|s| (s["node"]["name"].as_str().unwrap(), s["weight"].as_f64().unwrap()));
+			let names = sources
+				.iter()
+				.map(|s| (s["node"]["name"].as_str().unwrap(), s["weight"].as_f64().unwrap()));
 			assert_eq!(names.collect::<Vec<_>>(), [("S1", 1.0), ("S2", 3.0)]);
 			let axes = |key: &str, on: bool| assert_eq!(v[key], if on { json!([true, true, true]) } else { Value::Null }, "{kind}");
 			axes("positionAxes", position);

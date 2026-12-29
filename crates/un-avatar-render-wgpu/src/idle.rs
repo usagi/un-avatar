@@ -87,10 +87,16 @@ impl Heard {
 			mark(FACE);
 		}
 		for (side, hand) in [&frame.left_hand, &frame.right_hand].into_iter().enumerate() {
-			if hand.as_ref().is_some_and(|h| h.tracking_state != TrackingState::Lost && !h.fingers.is_empty()) {
+			if hand
+				.as_ref()
+				.is_some_and(|h| h.tracking_state != TrackingState::Lost && !h.fingers.is_empty())
+			{
 				mark(HANDS[side]);
 			}
-			if hand.as_ref().is_some_and(|h| h.tracking_state != TrackingState::Lost && h.wrist.is_some()) {
+			if hand
+				.as_ref()
+				.is_some_and(|h| h.tracking_state != TrackingState::Lost && h.wrist.is_some())
+			{
 				mark(WRISTS[side]);
 			}
 		}
@@ -188,7 +194,9 @@ impl Idle {
 		if !std::mem::take(&mut self.mixed) {
 			return;
 		}
-		let (Some(joints), Some(scene)) = (&self.joints, &mut doc.scene) else { return };
+		let (Some(joints), Some(scene)) = (&self.joints, &mut doc.scene) else {
+			return;
+		};
 		for joint in joints {
 			scene.nodes[joint.node].transform = joint.tracked;
 		}
@@ -217,7 +225,11 @@ impl Idle {
 			let ours = self.on && (arms || !((ARMS[0]..=HANDS[1]).contains(&part) || WRISTS.contains(&part))) && !heard.live(part, now);
 			let step = if ours { seconds / RISE } else { -seconds / FALL };
 			// 呼んだ直後は、腕を広げた姿を見せずに始める。
-			self.strength[part] = if ours && first { 1. } else { (self.strength[part] + step).clamp(0., 1.) };
+			self.strength[part] = if ours && first {
+				1.
+			} else {
+				(self.strength[part] + step).clamp(0., 1.)
+			};
 		}
 		if self.strength.iter().all(|s| *s == 0.) && !self.lidded {
 			return None;
@@ -231,7 +243,9 @@ impl Idle {
 		// 周期の合わない波を重ね、同じ動きを繰り返して見えないようにする。
 		let drift = |a: f32, b: f32, phase: f32| ((t / a + phase).sin() * 0.62 + (t / b + phase * 1.7).sin() * 0.38).clamp(-1., 1.);
 		let breath = (t * std::f32::consts::TAU / 4.3).sin();
-		let deg = |x: f32, y: f32, z: f32| Quat::from_rotation_y(y.to_radians()) * Quat::from_rotation_x(x.to_radians()) * Quat::from_rotation_z(z.to_radians());
+		let deg = |x: f32, y: f32, z: f32| {
+			Quat::from_rotation_y(y.to_radians()) * Quat::from_rotation_x(x.to_radians()) * Quat::from_rotation_z(z.to_radians())
+		};
 		let (roll, turn) = (drift(1.9, 3.1, 0.4), drift(2.7, 4.3, 2.1));
 		let mut bones = Vec::with_capacity(BONES.len());
 		for (_, bone, part) in BONES {
@@ -246,7 +260,11 @@ impl Idle {
 					Chest => deg(-breath * 0.7, turn * 0.8, -roll * 0.5),
 					UpperChest => deg(-breath * 0.5, 0., 0.),
 					Neck => deg(0.8 + breath * 0.5, drift(3.7, 2.3, 1.3) * 1.6, -roll * 0.5),
-					Head => deg(0.6 + breath * 0.5 + drift(2.9, 5.3, 3.3) * 1.1, drift(3.7, 2.3, 1.1) * 2.6, drift(4.1, 2.6, 0.2) * 1.3),
+					Head => deg(
+						0.6 + breath * 0.5 + drift(2.9, 5.3, 3.3) * 1.1,
+						drift(3.7, 2.3, 1.1) * 2.6,
+						drift(4.1, 2.6, 0.2) * 1.3,
+					),
 					LeftShoulder => deg(0., 0., 2. - breath * 0.7),
 					RightShoulder => deg(0., 0., -2. + breath * 0.7),
 					// 体の揺れにつられず、下へ垂れる。
@@ -307,12 +325,19 @@ impl Idle {
 		} else if strength > 0. {
 			// 途切れた時の笑いや、閉じかけのまぶたで固まらないよう、ゆっくり素顔へ戻す。
 			let calm = 1. - ease(strength);
-			let kept = self.faces.iter().filter(|(name, _)| !lids || !LIDS.iter().any(|l| l.eq_ignore_ascii_case(name)));
+			let kept = self
+				.faces
+				.iter()
+				.filter(|(name, _)| !lids || !LIDS.iter().any(|l| l.eq_ignore_ascii_case(name)));
 			expressions.extend(kept.map(|(name, value)| put(name, value * calm)));
 			if lids {
 				let shut = self.blink(seconds);
 				for lid in LIDS {
-					let last = self.faces.iter().find(|(name, _)| name.eq_ignore_ascii_case(lid)).map_or(0., |(_, v)| *v);
+					let last = self
+						.faces
+						.iter()
+						.find(|(name, _)| name.eq_ignore_ascii_case(lid))
+						.map_or(0., |(_, v)| *v);
 					expressions.push(put(lid, (last * calm).max(shut * ease(strength))));
 				}
 				self.lidded = true;
@@ -371,7 +396,11 @@ impl Idle {
 	fn look(&mut self, seconds: f32) -> [f32; 2] {
 		self.look.at += seconds;
 		if self.look.at > self.look.until {
-			let to = if self.random(0., 1.) < 0.5 { [0.; 2] } else { [self.random(-7., 7.), self.random(-3.5, 2.5)] };
+			let to = if self.random(0., 1.) < 0.5 {
+				[0.; 2]
+			} else {
+				[self.random(-7., 7.), self.random(-3.5, 2.5)]
+			};
 			self.look = Look {
 				from: self.look.to,
 				to,
@@ -385,7 +414,9 @@ impl Idle {
 
 	/// 当てる前の姿を控える。
 	pub fn keep(&mut self, doc: &UnaDocument) {
-		let (Some(scene), Some(profile)) = (&doc.scene, &doc.humanoid_profile) else { return };
+		let (Some(scene), Some(profile)) = (&doc.scene, &doc.humanoid_profile) else {
+			return;
+		};
 		let joints = self.joints.get_or_insert_with(|| {
 			let bones = BONES.iter().map(|(name, _, part)| (name.to_string(), *part));
 			let fingers = ["left", "right"].into_iter().zip(HANDS).flat_map(|(side, part)| {
@@ -393,11 +424,17 @@ impl Idle {
 					.iter()
 					.flat_map(move |(name, ..)| ["Proximal", "Intermediate", "Distal"].map(|joint| (format!("{side}{name}{joint}"), part)))
 			});
-			let found = bones.chain(fingers).filter_map(|(name, part)| Some((humanoid_node_index(profile, &[&name])?, part)));
+			let found = bones
+				.chain(fingers)
+				.filter_map(|(name, part)| Some((humanoid_node_index(profile, &[&name])?, part)));
 			let mut joints: Vec<Joint> = Vec::new();
 			for (node, part) in found {
 				if node < scene.nodes.len() && !joints.iter().any(|j| j.node == node) {
-					joints.push(Joint { node, part, tracked: [0.; 16] });
+					joints.push(Joint {
+						node,
+						part,
+						tracked: [0.; 16],
+					});
 				}
 			}
 			joints
@@ -409,7 +446,9 @@ impl Idle {
 
 	/// 待ち姿を当てた骨を、届いた姿と混ぜる。混ぜる途中の物があれば `true`。
 	pub fn mix(&mut self, doc: &mut UnaDocument) -> bool {
-		let (Some(joints), Some(scene)) = (&self.joints, &mut doc.scene) else { return false };
+		let (Some(joints), Some(scene)) = (&self.joints, &mut doc.scene) else {
+			return false;
+		};
 		self.mixed = true;
 		let mut between = false;
 		for joint in joints {
@@ -435,7 +474,12 @@ fn ease(t: f32) -> f32 {
 fn rotation(q: Quat) -> TransformSample {
 	TransformSample {
 		translation: None,
-		rotation: Some(Quatf { x: q.x, y: q.y, z: q.z, w: q.w }),
+		rotation: Some(Quatf {
+			x: q.x,
+			y: q.y,
+			z: q.z,
+			w: q.w,
+		}),
 		scale: None,
 		linear_velocity: None,
 		angular_velocity: None,
@@ -469,13 +513,22 @@ mod tests {
 		f.body = Some(BodyMotion {
 			tracking_state: TrackingState::Valid,
 			confidence: 1.,
-			humanoid: Some(HumanoidPose { root: None, bones: vec![sample(Bone::Head, Quat::IDENTITY)] }),
+			humanoid: Some(HumanoidPose {
+				root: None,
+				bones: vec![sample(Bone::Head, Quat::IDENTITY)],
+			}),
 		});
 		f.face = Some(FaceMotion {
 			tracking_state: TrackingState::Valid,
 			confidence: 1.,
 			head: None,
-			expressions: vec![ExpressionSample { name: "smile".into(), value: smile, confidence: 1., source_index: None, state: SampleState::Valid }],
+			expressions: vec![ExpressionSample {
+				name: "smile".into(),
+				value: smile,
+				confidence: 1.,
+				source_index: None,
+				state: SampleState::Valid,
+			}],
 		});
 		f
 	}
@@ -539,7 +592,10 @@ mod tests {
 		});
 		heard.hear(&f, 0);
 		let f = idle.frame(&heard, 0, true, true).unwrap();
-		assert_eq!((idle.strength[WRISTS[0]], idle.strength[WRISTS[1]], idle.strength[ARMS[0]]), (0., 1., 1.));
+		assert_eq!(
+			(idle.strength[WRISTS[0]], idle.strength[WRISTS[1]], idle.strength[ARMS[0]]),
+			(0., 1., 1.)
+		);
 		let bones = &f.body.unwrap().humanoid.unwrap().bones;
 		assert!(!bones.iter().any(|b| b.bone == Bone::LeftHand) && bones.iter().any(|b| b.bone == Bone::LeftUpperArm));
 		let mut heard = Heard::default();
@@ -547,7 +603,10 @@ mod tests {
 		f.body = Some(BodyMotion {
 			tracking_state: TrackingState::Valid,
 			confidence: 1.,
-			humanoid: Some(HumanoidPose { root: None, bones: vec![sample(Bone::RightLowerArm, Quat::IDENTITY)] }),
+			humanoid: Some(HumanoidPose {
+				root: None,
+				bones: vec![sample(Bone::RightLowerArm, Quat::IDENTITY)],
+			}),
 		});
 		heard.hear(&f, 0);
 		assert!(heard.live(ARMS[1], 0) && heard.live(WRISTS[1], 0) && !heard.live(WRISTS[0], 0));
@@ -564,7 +623,15 @@ mod tests {
 			assert!((0. ..=1.).contains(&lid));
 			blinks += usize::from(lid > 0.9 && !shut);
 			shut = lid > 0.9;
-			let pose: Vec<Quat> = f.body.unwrap().humanoid.unwrap().bones.iter().map(|b| b.transform.rotation.map(|r| Quat::from_xyzw(r.x, r.y, r.z, r.w)).unwrap()).collect();
+			let pose: Vec<Quat> = f
+				.body
+				.unwrap()
+				.humanoid
+				.unwrap()
+				.bones
+				.iter()
+				.map(|b| b.transform.rotation.map(|r| Quat::from_xyzw(r.x, r.y, r.z, r.w)).unwrap())
+				.collect();
 			if let Some(before) = &before {
 				for (a, b) in before.iter().zip(&pose) {
 					assert!(a.angle_between(*b).to_degrees() < 0.12);

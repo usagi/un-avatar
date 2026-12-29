@@ -20,7 +20,10 @@ pub fn listen(proxy: EventLoopProxy<AppEvent>) -> Listening {
 		}
 		let (open, failed) = connect(&proxy);
 		for reason in &failed {
-			let _ = proxy.send_event(AppEvent::Backend(BackendEvent::Log { level: "WARN".into(), text: format!("MIDI: {reason}") }));
+			let _ = proxy.send_event(AppEvent::Backend(BackendEvent::Log {
+				level: "WARN".into(),
+				text: format!("MIDI: {reason}"),
+			}));
 		}
 		if open.is_empty() && !failed.is_empty() {
 			let _ = proxy.send_event(AppEvent::Backend(BackendEvent::Notice(Notice::MidiFailed)));

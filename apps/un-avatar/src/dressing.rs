@@ -7,9 +7,9 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::dresser::Job;
-use un_avatar_io_unity::pace::Pace;
 use un_avatar_io_unity::contents::{Contents, Item};
 use un_avatar_io_unity::dress::{MODELED, Set};
+use un_avatar_io_unity::pace::Pace;
 use un_avatar_io_unity::plan::{Kind, Part, Piece, Place, Plan, Shrink};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,7 +67,9 @@ pub fn load_recipes(path: &Path) -> Result<Recipes, String> {
 		Ok(bytes) => serde_json::from_slice(&bytes).or_else(|e| {
 			// 次に着せた時に上書きするので、読めない物は先に取っておく。
 			crate::history::set_aside(path).map_err(|e| format!("{}: {e}", path.display()))?;
-			let kept = crate::history::list(path).iter().find_map(|k| serde_json::from_str(&k.text().ok()?).ok());
+			let kept = crate::history::list(path)
+				.iter()
+				.find_map(|k| serde_json::from_str(&k.text().ok()?).ok());
 			kept.ok_or_else(|| format!("{}: {e}", path.display()))
 		}),
 		Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Recipes::new()),
@@ -133,13 +135,27 @@ pub struct Dressing {
 impl Dressing {
 	/// 画面の見本。
 	pub fn sample() -> Self {
-		let item = |name: &str, folder: &str, file: &str| Item { guid: format!("{folder}/{name}"), name: name.into(), folder: folder.into(), file: file.into() };
-		let avatars = ["Rin", "Rin_Quest"].map(|n| item(n, "Shop/Rin/Prefab", "Rin_v1.2.unitypackage")).into();
+		let item = |name: &str, folder: &str, file: &str| Item {
+			guid: format!("{folder}/{name}"),
+			name: name.into(),
+			folder: folder.into(),
+			file: file.into(),
+		};
+		let avatars = ["Rin", "Rin_Quest"]
+			.map(|n| item(n, "Shop/Rin/Prefab", "Rin_v1.2.unitypackage"))
+			.into();
 		let colors = ["Black", "White", "Navy", "Red", "Mint"];
-		let mut outfits: Vec<_> = colors.iter().map(|c| item(c, "Atelier/Ribbon Dress/Rin", "RibbonDress_Rin.zip")).collect();
+		let mut outfits: Vec<_> = colors
+			.iter()
+			.map(|c| item(c, "Atelier/Ribbon Dress/Rin", "RibbonDress_Rin.zip"))
+			.collect();
 		outfits.extend(["Beret", "Boston Bag"].map(|n| item(n, "Atelier/Small Things/Rin", "RibbonDress_Rin.zip")));
 		outfits.extend(colors.iter().map(|c| item(c, "Atelier/Ribbon Dress/Mochi", "RibbonDress_Rin.zip")));
-		let part = |name: &str, kind| Part { path: name.into(), name: name.into(), kind };
+		let part = |name: &str, kind| Part {
+			path: name.into(),
+			name: name.into(),
+			kind,
+		};
 		let parts = vec![
 			part("Blouse", Kind::Clothes),
 			part("Skirt", Kind::Clothes),
@@ -149,27 +165,88 @@ impl Dressing {
 			part("Hair", Kind::Hair),
 			part("Body", Kind::Body),
 		];
-		let shrinks = vec![Shrink { path: "Body".into(), name: "Socks_Shrink".into(), value: 100. }];
-		let mut out = Self { files: ["Rin_v1.2.unitypackage", "RibbonDress_Rin.zip"].map(PathBuf::from).into(), contents: Contents { avatars, outfits }, ..Self::default() };
+		let shrinks = vec![Shrink {
+			path: "Body".into(),
+			name: "Socks_Shrink".into(),
+			value: 100.,
+		}];
+		let mut out = Self {
+			files: ["Rin_v1.2.unitypackage", "RibbonDress_Rin.zip"].map(PathBuf::from).into(),
+			contents: Contents { avatars, outfits },
+			..Self::default()
+		};
 		out.worn = [0, 1, 5].map(|i: usize| out.contents.outfits[i].guid.clone()).into();
-		let dress = Set { hide: ["Blouse", "Skirt", "Socks"].map(String::from).into(), shapes: vec![("Body".into(), "Socks_Shrink".into(), 0.)], ..Set::default() };
-		let piece = |name: &str, place| Piece { path: name.into(), name: name.into(), places: vec![place] };
-		let pieces = |hat: &str| vec![piece(hat, Place::Head), piece("Bodice", Place::Top), piece("Sleeves", Place::Top), piece("Frill Skirt", Place::Bottom), piece("Lace Gloves", Place::Hands), piece("Boots", Place::Feet)];
+		let dress = Set {
+			hide: ["Blouse", "Skirt", "Socks"].map(String::from).into(),
+			shapes: vec![("Body".into(), "Socks_Shrink".into(), 0.)],
+			..Set::default()
+		};
+		let piece = |name: &str, place| Piece {
+			path: name.into(),
+			name: name.into(),
+			places: vec![place],
+		};
+		let pieces = |hat: &str| {
+			vec![
+				piece(hat, Place::Head),
+				piece("Bodice", Place::Top),
+				piece("Sleeves", Place::Top),
+				piece("Frill Skirt", Place::Bottom),
+				piece("Lace Gloves", Place::Hands),
+				piece("Boots", Place::Feet),
+			]
+		};
 		let (black, white) = (out.worn[0].clone(), out.worn[1].clone());
-		let off = [(&black, "Boots"), (&black, "Ribbon"), (&white, "Bodice"), (&white, "Sleeves"), (&white, "Frill Skirt"), (&white, "Lace Gloves")];
+		let off = [
+			(&black, "Boots"),
+			(&black, "Ribbon"),
+			(&white, "Bodice"),
+			(&white, "Sleeves"),
+			(&white, "Frill Skirt"),
+			(&white, "Lace Gloves"),
+		];
 		let off = off.map(|(guid, path)| (guid.clone(), path.to_string())).into();
-		out.mixes = vec![Mix { name: "黒に白い靴".into(), worn: [black, white].into(), off, ..Mix::default() }];
+		out.mixes = vec![Mix {
+			name: "黒に白い靴".into(),
+			worn: [black, white].into(),
+			off,
+			..Mix::default()
+		}];
 		let pieces = vec![pieces("Ribbon"), pieces("Ribbon"), vec![piece("Beret", Place::Head)]];
 		let sets = vec![Set::default(), dress.clone(), dress.clone(), Set::default(), dress];
-		out.planned(Plan { parts, shrinks, pieces, sets, strangers: Vec::new(), missing: 0 });
+		out.planned(Plan {
+			parts,
+			shrinks,
+			pieces,
+			sets,
+			strangers: Vec::new(),
+			missing: 0,
+		});
 		out
 	}
 
 	/// 前に作ったファイルを、控えの通りに開く。
 	pub fn reopen(recipe: &Recipe, target: &Path) -> Self {
-		let Recipe { fbx_materials, files, avatar, worn, picks, mixes } = recipe.clone();
+		let Recipe {
+			fbx_materials,
+			files,
+			avatar,
+			worn,
+			picks,
+			mixes,
+		} = recipe.clone();
 		let known = mixes.iter().map(|m| m.name.clone()).collect();
-		Self { fbx_materials, files, worn, picks, mixes, known, wanted: Some(avatar), target: Some(target.to_path_buf()), ..Self::default() }
+		Self {
+			fbx_materials,
+			files,
+			worn,
+			picks,
+			mixes,
+			known,
+			wanted: Some(avatar),
+			target: Some(target.to_path_buf()),
+			..Self::default()
+		}
 	}
 
 	pub fn recipe(&self) -> Recipe {
@@ -304,15 +381,29 @@ impl Dressing {
 	}
 
 	fn mixed(&self, mix: &Mix) -> Set {
-		let off = mix.off.iter().filter_map(|(guid, path)| Some((self.at(guid)?, path.clone()))).collect();
-		Set { name: mix.name.clone(), outfits: (0..self.worn.len()).filter(|i| mix.worn.contains(&self.worn[*i])).collect(), off, ..Set::default() }
+		let off = mix
+			.off
+			.iter()
+			.filter_map(|(guid, path)| Some((self.at(guid)?, path.clone())))
+			.collect();
+		Set {
+			name: mix.name.clone(),
+			outfits: (0..self.worn.len()).filter(|i| mix.worn.contains(&self.worn[*i])).collect(),
+			off,
+			..Set::default()
+		}
 	}
 
 	pub fn planned(&mut self, plan: Plan) {
 		for (guid, set) in self.worn.iter().zip(&plan.sets[1..]) {
 			self.picks.entry(guid.clone()).or_insert_with(|| Pick {
 				hide: set.hide.iter().cloned().collect(),
-				reset: set.shapes.iter().filter(|s| s.2 == 0.).map(|(path, name, _)| (path.clone(), name.clone())).collect(),
+				reset: set
+					.shapes
+					.iter()
+					.filter(|s| s.2 == 0.)
+					.map(|(path, name, _)| (path.clone(), name.clone()))
+					.collect(),
 				// 何も脱がせない物は、服ではなく小物。
 				always: set.hide.is_empty(),
 			});
@@ -375,7 +466,11 @@ impl Dressing {
 			return None;
 		}
 		let name = (1..).map(name).find(|n| self.mixes.iter().all(|m| m.name != *n))?;
-		self.mixes.push(Mix { name, worn, ..Mix::default() });
+		self.mixes.push(Mix {
+			name,
+			worn,
+			..Mix::default()
+		});
 		self.view = View::Mix(self.mixes.len() - 1);
 		self.rethink()
 	}
@@ -396,13 +491,21 @@ impl Dressing {
 	pub fn pieces(&self, outfit: usize) -> Vec<&Piece> {
 		let all = self.plan.as_ref().and_then(|p| p.pieces.get(outfit));
 		let mut all: Vec<_> = all.into_iter().flatten().filter(|p| !p.name.starts_with("IgnoreMe")).collect();
-		all.sort_by_key(|p| p.places.first().map_or(PLACES.len(), |place| PLACES.iter().position(|q| q == place).unwrap_or(0)));
+		all.sort_by_key(|p| {
+			p.places
+				.first()
+				.map_or(PLACES.len(), |place| PLACES.iter().position(|q| q == place).unwrap_or(0))
+		});
 		all
 	}
 
 	/// `place` にある部品の場所。
 	fn pieces_at(&self, outfit: usize, place: Place) -> Vec<String> {
-		self.pieces(outfit).into_iter().filter(|p| p.places.first() == Some(&place)).map(|p| p.path.clone()).collect()
+		self.pieces(outfit)
+			.into_iter()
+			.filter(|p| p.places.first() == Some(&place))
+			.map(|p| p.path.clone())
+			.collect()
 	}
 
 	/// 混ぜ着で使う衣装のうち、`place` に部品がある物と、それを着ているか。
@@ -412,7 +515,10 @@ impl Dressing {
 			let on = list.iter().any(|p| !mix.off.contains(&(self.worn[i].clone(), p.clone())));
 			(!list.is_empty()).then_some((i, on))
 		};
-		(0..self.worn.len()).filter(|i| mix.worn.contains(&self.worn[*i])).filter_map(of).collect()
+		(0..self.worn.len())
+			.filter(|i| mix.worn.contains(&self.worn[*i]))
+			.filter_map(of)
+			.collect()
 	}
 
 	/// 混ぜ着に衣装を足す、または外す。足す時は、もう何か着ている所には重ねない。
@@ -440,10 +546,20 @@ impl Dressing {
 	pub fn mix_place(&mut self, place: Place, outfit: usize) -> Option<(u64, Job)> {
 		let now = self.at_place(self.mix()?, place);
 		let on = now.iter().any(|(i, on)| *i == outfit && !*on);
-		let change: Vec<_> = now.iter().map(|(i, _)| (self.worn[*i].clone(), self.pieces_at(*i, place), on && *i == outfit)).collect();
+		let change: Vec<_> = now
+			.iter()
+			.map(|(i, _)| (self.worn[*i].clone(), self.pieces_at(*i, place), on && *i == outfit))
+			.collect();
 		let mix = self.mix_mut()?;
-		for (guid, path, on) in change.into_iter().flat_map(|(g, list, on)| list.into_iter().map(move |p| (g.clone(), p, on))) {
-			if on { mix.off.remove(&(guid, path)) } else { mix.off.insert((guid, path)) };
+		for (guid, path, on) in change
+			.into_iter()
+			.flat_map(|(g, list, on)| list.into_iter().map(move |p| (g.clone(), p, on)))
+		{
+			if on {
+				mix.off.remove(&(guid, path))
+			} else {
+				mix.off.insert((guid, path))
+			};
 		}
 		self.rethink()
 	}
@@ -462,20 +578,39 @@ impl Dressing {
 		let (mix, set) = (self.mixes.get(index)?, self.plan.as_ref()?.sets.get(1 + self.worn.len() + index)?);
 		let mut hide: BTreeSet<_> = set.hide.iter().cloned().collect();
 		for (path, on) in &mix.hide {
-			if *on { hide.insert(path.clone()) } else { hide.remove(path) };
+			if *on {
+				hide.insert(path.clone())
+			} else {
+				hide.remove(path)
+			};
 		}
-		let mut reset: BTreeSet<_> = set.shapes.iter().filter(|s| s.2 == 0.).map(|(path, name, _)| (path.clone(), name.clone())).collect();
+		let mut reset: BTreeSet<_> = set
+			.shapes
+			.iter()
+			.filter(|s| s.2 == 0.)
+			.map(|(path, name, _)| (path.clone(), name.clone()))
+			.collect();
 		for (path, name, on) in &mix.reset {
 			let key = (path.clone(), name.clone());
-			if *on { reset.insert(key) } else { reset.remove(&key) };
+			if *on {
+				reset.insert(key)
+			} else {
+				reset.remove(&key)
+			};
 		}
-		Some(Pick { hide, reset, always: false })
+		Some(Pick {
+			hide,
+			reset,
+			always: false,
+		})
 	}
 
 	/// 脱がせる物を変える。
 	pub fn turn_hide(&mut self, path: String) {
 		if let View::Mix(i) = self.view {
-			let Some(on) = self.mix_pick(i).map(|p| !p.hide.contains(&path)) else { return };
+			let Some(on) = self.mix_pick(i).map(|p| !p.hide.contains(&path)) else {
+				return;
+			};
 			self.mixes[i].hide.insert(path, on);
 		} else if let Some(pick) = self.pick_mut()
 			&& !pick.hide.remove(&path)
@@ -487,7 +622,9 @@ impl Dressing {
 	/// 体の形を、元に戻すか変える。
 	pub fn turn_reset(&mut self, shape: (String, String)) {
 		if let View::Mix(i) = self.view {
-			let Some(on) = self.mix_pick(i).map(|p| !p.reset.contains(&shape)) else { return };
+			let Some(on) = self.mix_pick(i).map(|p| !p.reset.contains(&shape)) else {
+				return;
+			};
 			let list = &mut self.mixes[i].reset;
 			list.retain(|(path, name, _)| (path, name) != (&shape.0, &shape.1));
 			list.push((shape.0, shape.1, on));
@@ -500,7 +637,11 @@ impl Dressing {
 
 	/// 脱がせるかを選べる物。服、下着、髪、体の順。
 	pub fn parts(&self) -> Vec<&Part> {
-		let order = |k: Kind| [Kind::Clothes, Kind::Underwear, Kind::Hair, Kind::Body].iter().position(|o| *o == k);
+		let order = |k: Kind| {
+			[Kind::Clothes, Kind::Underwear, Kind::Hair, Kind::Body]
+				.iter()
+				.position(|o| *o == k)
+		};
 		let mut parts: Vec<_> = self.plan.iter().flat_map(|p| &p.parts).collect();
 		parts.sort_by_key(|p| order(p.kind));
 		parts
@@ -541,7 +682,13 @@ impl Dressing {
 			let mut shapes = Vec::new();
 			if let Some(set) = plan {
 				for (path, key, value) in &set.shapes {
-					if *value > 0. && set.shapes.iter().filter(|s| &s.0 == path && s.2 == 0.).all(|s| reset.contains(&(path.clone(), s.1.clone()))) {
+					if *value > 0.
+						&& set
+							.shapes
+							.iter()
+							.filter(|s| &s.0 == path && s.2 == 0.)
+							.all(|s| reset.contains(&(path.clone(), s.1.clone())))
+					{
 						shapes.push((path.clone(), key.clone(), *value));
 					}
 				}
@@ -555,7 +702,13 @@ impl Dressing {
 			let picks = || outfits.iter().filter_map(|o| self.picks.get(&self.worn[*o]));
 			let hide: BTreeSet<_> = picks().flat_map(|p| &p.hide).cloned().collect();
 			let reset: BTreeSet<_> = picks().flat_map(|p| &p.reset).cloned().collect();
-			Set { name, hide: hide.into_iter().collect(), shapes: fitted(extra.map_or(0, |i| i + 1), reset), outfits, ..Set::default() }
+			Set {
+				name,
+				hide: hide.into_iter().collect(),
+				shapes: fitted(extra.map_or(0, |i| i + 1), reset),
+				outfits,
+				..Set::default()
+			}
 		};
 		let title = |i: usize| self.outfit(&self.worn[i]).map(Item::title).unwrap_or_default();
 		let mut out = vec![set("base".into(), None)];
@@ -570,10 +723,20 @@ impl Dressing {
 		}
 		for (i, mix) in self.mixes.iter().enumerate() {
 			let pick = self.mix_pick(i).unwrap_or_default();
-			let still = self.plan.as_ref().and_then(|p| p.sets.get(1 + self.worn.len() + i)).map(|s| s.still.clone());
+			let still = self
+				.plan
+				.as_ref()
+				.and_then(|p| p.sets.get(1 + self.worn.len() + i))
+				.map(|s| s.still.clone());
 			let shapes = fitted(1 + self.worn.len() + i, pick.reset);
 			let name = apart(&out, mix.name.clone());
-			out.push(Set { name, hide: pick.hide.into_iter().collect(), shapes, still: still.unwrap_or_default(), ..self.mixed(mix) });
+			out.push(Set {
+				name,
+				hide: pick.hide.into_iter().collect(),
+				shapes,
+				still: still.unwrap_or_default(),
+				..self.mixed(mix)
+			});
 		}
 		out
 	}
@@ -605,14 +768,32 @@ impl Dressing {
 			return None;
 		}
 		let outfits = self.worn.clone();
-		Some(self.ask(Busy::Asking, Job::Hand { avatar, outfits, sets, name }))
+		Some(self.ask(
+			Busy::Asking,
+			Job::Hand {
+				avatar,
+				outfits,
+				sets,
+				name,
+			},
+		))
 	}
 
 	pub fn make(&mut self) -> Option<(u64, Job)> {
 		let (avatar, name) = self.ready()?;
 		let (outfits, sets) = (self.worn.clone(), self.sets());
 		let to = self.target.clone();
-		Some(self.ask(if to.is_some() { Busy::Making } else { Busy::Asking }, Job::Make { fbx_materials: self.fbx_materials, avatar, outfits, sets, name, to }))
+		Some(self.ask(
+			if to.is_some() { Busy::Making } else { Busy::Asking },
+			Job::Make {
+				fbx_materials: self.fbx_materials,
+				avatar,
+				outfits,
+				sets,
+				name,
+				to,
+			},
+		))
 	}
 }
 
@@ -621,21 +802,42 @@ mod tests {
 	use super::*;
 
 	fn item(name: &str, folder: &str, file: &str) -> Item {
-		Item { guid: name.into(), name: name.into(), folder: folder.into(), file: file.into() }
+		Item {
+			guid: name.into(),
+			name: name.into(),
+			folder: folder.into(),
+			file: file.into(),
+		}
 	}
 
 	fn plan(hides: &[&[&str]]) -> Plan {
-		let set = |hide: &[&str]| Set { hide: hide.iter().map(|h| h.to_string()).collect(), ..Set::default() };
+		let set = |hide: &[&str]| Set {
+			hide: hide.iter().map(|h| h.to_string()).collect(),
+			..Set::default()
+		};
 		let sets = std::iter::once(Set::default()).chain(hides.iter().map(|h| set(h))).collect();
-		Plan { parts: Vec::new(), shrinks: Vec::new(), pieces: Vec::new(), sets, strangers: Vec::new(), missing: 0 }
+		Plan {
+			parts: Vec::new(),
+			shrinks: Vec::new(),
+			pieces: Vec::new(),
+			sets,
+			strangers: Vec::new(),
+			missing: 0,
+		}
 	}
 
 	#[test]
 	fn stopping_goes_back_to_what_was_read_before() {
-		let mut d = Dressing { files: vec!["a.zip".into()], ..Default::default() };
+		let mut d = Dressing {
+			files: vec!["a.zip".into()],
+			..Default::default()
+		};
 		d.read();
 		assert!(!d.stop(), "nothing to go back to");
-		let contents = || Contents { avatars: vec![item("Mizuki", "I/mizuki", "m")], outfits: Vec::new() };
+		let contents = || Contents {
+			avatars: vec![item("Mizuki", "I/mizuki", "m")],
+			outfits: Vec::new(),
+		};
 		d.opened(contents()).unwrap();
 		d.planned(plan(&[]));
 		let old = d.pace();
@@ -663,8 +865,17 @@ mod tests {
 	#[test]
 	fn small_things_go_with_every_outfit() {
 		let mut d = Dressing::default();
-		let outfits = vec![item("Dress", "S/A/Mizuki", "a"), item("Hat", "S/B/Mizuki", "b"), item("Suit", "S/C/Rurune", "c")];
-		let (turn, _) = d.opened(Contents { avatars: vec![item("Mizuki", "I/mizuki", "m")], outfits }).unwrap();
+		let outfits = vec![
+			item("Dress", "S/A/Mizuki", "a"),
+			item("Hat", "S/B/Mizuki", "b"),
+			item("Suit", "S/C/Rurune", "c"),
+		];
+		let (turn, _) = d
+			.opened(Contents {
+				avatars: vec![item("Mizuki", "I/mizuki", "m")],
+				outfits,
+			})
+			.unwrap();
 		assert!(d.expects(turn) && d.make().is_none());
 		assert_eq!(d.groups().map(|g| g.len()), [2, 1]);
 		for i in 0..3 {
@@ -691,7 +902,9 @@ mod tests {
 		let mut plan = d.plan.take().unwrap();
 		d.picks.clear();
 		let pose = ("Body".to_owned(), "Pose".to_owned(), 100.);
-		for i in [1,4] { plan.sets[i].shapes.push(pose.clone()); }
+		for i in [1, 4] {
+			plan.sets[i].shapes.push(pose.clone());
+		}
 		d.planned(plan);
 		assert!(d.sets()[1].shapes.contains(&pose));
 		assert!(d.sets().last().unwrap().shapes.contains(&pose));
@@ -749,11 +962,28 @@ mod tests {
 		again.opened(d.contents.clone()).unwrap();
 		assert_eq!(again.recipe(), d.recipe());
 		again.planned(d.plan.clone().unwrap());
-		assert_eq!(again.first_look("dress:Ribbon Dress White").as_deref(), Some("dress:Ribbon Dress White"));
-		assert!(matches!(again.make(), Some((_, Job::Make { fbx_materials: true, to: Some(_), .. }))) && again.busy == Some(Busy::Making));
+		assert_eq!(
+			again.first_look("dress:Ribbon Dress White").as_deref(),
+			Some("dress:Ribbon Dress White")
+		);
+		assert!(
+			matches!(
+				again.make(),
+				Some((
+					_,
+					Job::Make {
+						fbx_materials: true,
+						to: Some(_),
+						..
+					}
+				))
+			) && again.busy == Some(Busy::Making)
+		);
 		assert!(again.hand().is_none());
 		again.busy = None;
-		let Some((_, Job::Hand { sets, .. })) = again.hand() else { panic!("a look to hand over") };
+		let Some((_, Job::Hand { sets, .. })) = again.hand() else {
+			panic!("a look to hand over")
+		};
 		assert!(sets.len() == 3 && sets.iter().all(|s| s.name != "base"));
 		// 衣装を外すと、その部品も混ぜ着から消える。
 		again.busy = None;

@@ -1,7 +1,12 @@
 use super::*;
 use serde_json::json;
 
-const HERE: Place = Place { position: Vec3::ZERO, rotation: Quat::IDENTITY, lossy: Vec3::ONE, local: Vec3::ONE };
+const HERE: Place = Place {
+	position: Vec3::ZERO,
+	rotation: Quat::IDENTITY,
+	lossy: Vec3::ONE,
+	local: Vec3::ONE,
+};
 
 /// 毎秒 `rate` 個、1 秒で消える粒に、設定を書き足した物。
 fn system(rate: f32, main: Value, more: Value) -> System {
@@ -25,7 +30,10 @@ fn run(s: &mut System, seconds: f32, at: Place) {
 fn spread(values: impl Iterator<Item = f32>) -> (f32, f32) {
 	let all: Vec<f32> = values.collect();
 	let mean = all.iter().sum::<f32>() / all.len() as f32;
-	(mean, (all.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / all.len() as f32).sqrt())
+	(
+		mean,
+		(all.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / all.len() as f32).sqrt(),
+	)
 }
 
 fn near(a: Vec3, b: [f32; 3], slack: f32) {
@@ -39,7 +47,10 @@ fn particles_are_born_at_the_set_rate_and_die_in_time() {
 	assert!(s.particles.len().abs_diff(100) <= 2, "{}", s.particles.len());
 	run(&mut s, 3., HERE);
 	assert!(s.particles.len().abs_diff(200) <= 5, "{}", s.particles.len());
-	assert!(s.shown().all(|p| (0. ..=1.).contains(&p.position.z)), "without a shape they fly forward at 1 m/s");
+	assert!(
+		s.shown().all(|p| (0. ..=1.).contains(&p.position.z)),
+		"without a shape they fly forward at 1 m/s"
+	);
 	s.stop();
 	assert!(s.is_empty());
 	run(&mut s, 0.1, HERE);
@@ -48,7 +59,8 @@ fn particles_are_born_at_the_set_rate_and_die_in_time() {
 
 #[test]
 fn bursts_repeat_and_a_single_run_ends() {
-	let bursts = json!({"rateOverTime": 0, "m_Bursts": [{"time": 0, "countCurve": 10, "cycleCount": 3, "repeatInterval": 0.2, "probability": 1}]});
+	let bursts =
+		json!({"rateOverTime": 0, "m_Bursts": [{"time": 0, "countCurve": 10, "cycleCount": 3, "repeatInterval": 0.2, "probability": 1}]});
 	let mut s = system(0., json!({}), json!({"looping": 0, "lengthInSec": 1, "EmissionModule": bursts}));
 	for (seconds, count) in [(0.1, 10), (0.2, 20), (0.2, 30), (3., 0)] {
 		run(&mut s, seconds, HERE);
@@ -77,9 +89,19 @@ fn values_are_fixed_or_follow_a_curve_or_differ_by_particle() {
 #[test]
 fn particles_in_world_space_stay_where_they_were_left() {
 	for (world, left) in [(0, 10.), (1, 0.)] {
-		let mut s = system(50., json!({"startSpeed": 0, "startLifetime": 9}), json!({"moveWithTransform": world}));
+		let mut s = system(
+			50.,
+			json!({"startSpeed": 0, "startLifetime": 9}),
+			json!({"moveWithTransform": world}),
+		);
 		run(&mut s, 0.2, HERE);
-		s.advance(0., Place { position: Vec3::X * 10., ..HERE });
+		s.advance(
+			0.,
+			Place {
+				position: Vec3::X * 10.,
+				..HERE
+			},
+		);
 		assert!((s.shown().next().unwrap().position.x - left).abs() < 1e-4, "world {world}");
 	}
 }
@@ -90,7 +112,19 @@ fn every_shape_stays_in_its_bounds_and_an_unknown_one_is_not_played() {
 		json!({"ShapeModule": {"type": kind, "radius": {"value": 0.7}, "arc": {"value": 360}, "radiusThickness": 1, "angle": 25,
 			"length": 3, "donutRadius": 0.2, "m_Scale": {"x": 1, "y": 1, "z": 1}}})
 	};
-	for (kind, most) in [(0, 0.7), (2, 0.7), (4, 0.7), (5, 0.87), (8, 3.8), (10, 0.7), (12, 0.7), (15, 0.87), (16, 0.87), (17, 0.9), (18, 0.71)] {
+	for (kind, most) in [
+		(0, 0.7),
+		(2, 0.7),
+		(4, 0.7),
+		(5, 0.87),
+		(8, 3.8),
+		(10, 0.7),
+		(12, 0.7),
+		(15, 0.87),
+		(16, 0.87),
+		(17, 0.9),
+		(18, 0.71),
+	] {
 		let mut s = system(5000., json!({"startSpeed": 0}), shape(kind));
 		run(&mut s, 0.4, HERE);
 		let far = s.shown().map(|p| p.position.length()).fold(0., f32::max);
@@ -118,11 +152,17 @@ fn noise_is_as_strong_as_in_unity() {
 fn a_trail_reaches_back_along_the_way_the_particle_came() {
 	let trail = json!({"mode": 0, "ratio": 1, "lifetime": 0.5, "minVertexDistance": 0.1, "worldSpace": 0, "dieWithParticles": 1,
 		"sizeAffectsWidth": 1, "widthOverTrail": 0.2});
-	let mut s = system(0., json!({"startSpeed": 2, "startLifetime": 9, "startSize": 0.5}), json!({"TrailModule": trail,
-		"EmissionModule": {"rateOverTime": 0, "m_Bursts": [{"time": 0, "countCurve": 1, "cycleCount": 1, "probability": 1}]}}));
+	let mut s = system(
+		0.,
+		json!({"startSpeed": 2, "startLifetime": 9, "startSize": 0.5}),
+		json!({"TrailModule": trail,
+		"EmissionModule": {"rateOverTime": 0, "m_Bursts": [{"time": 0, "countCurve": 1, "cycleCount": 1, "probability": 1}]}}),
+	);
 	run(&mut s, 2., HERE);
 	let ribbons = s.ribbons();
-	let [ribbon] = &ribbons[..] else { panic!("{} trails", ribbons.len()) };
+	let [ribbon] = &ribbons[..] else {
+		panic!("{} trails", ribbons.len())
+	};
 	let (head, tail) = (ribbon.points[0], ribbon.points.last().unwrap());
 	assert!((head.position.z - s.shown().next().unwrap().position.z).abs() < 1e-4);
 	// 寿命 9 秒の半分だけ残るので、まだ出た所まで届いている。
@@ -149,8 +189,14 @@ fn sub(kind: i64, inherits: u32) -> Value {
 #[test]
 fn particles_from_a_particle_head_the_way_it_goes() {
 	let turned = |x: f32, y: f32, z: f32| euler(Vec3::new(x, y, z) * std::f32::consts::PI / 180.);
-	let parent = Place { rotation: turned(0., 30., 0.), ..HERE };
-	let child = Place { rotation: parent.rotation * turned(40., 20., 10.), ..HERE };
+	let parent = Place {
+		rotation: turned(0., 30., 0.),
+		..HERE
+	};
+	let child = Place {
+		rotation: parent.rotation * turned(40., 20., 10.),
+		..HERE
+	};
 	for (speed, want) in [(2., [0.413, -0.691, 0.593]), (0., [0.262, -0.643, 0.720])] {
 		for world in [0, 1] {
 			let mut from = system(100., json!({"startSpeed": speed}), sub(0, 0));
@@ -165,13 +211,25 @@ fn particles_from_a_particle_head_the_way_it_goes() {
 
 #[test]
 fn a_dying_particle_leaves_others_that_take_after_it() {
-	let mut from = system(100., json!({"startLifetime": 0.3, "startSize": 0.5, "startColor": [1., 0.5, 0.25, 1.]}), sub(2, 3));
+	let mut from = system(
+		100.,
+		json!({"startLifetime": 0.3, "startSize": 0.5, "startColor": [1., 0.5, 0.25, 1.]}),
+		sub(2, 3),
+	);
 	let burst = json!({"rateOverTime": 0, "m_Bursts": [{"time": 0, "countCurve": 5, "cycleCount": 1, "probability": 1}]});
-	let mut to = system(0., json!({"startSpeed": 0, "startLifetime": 9, "startSize": 0.4, "startColor": [0.5, 1., 1., 1.]}), json!({"EmissionModule": burst}));
+	let mut to = system(
+		0.,
+		json!({"startSpeed": 0, "startLifetime": 9, "startSize": 0.4, "startColor": [0.5, 1., 1., 1.]}),
+		json!({"EmissionModule": burst}),
+	);
 	feed(&mut from, &mut to, 0.26, [HERE; 2]);
 	assert!(to.is_empty(), "nothing has died yet");
 	feed(&mut from, &mut to, 0.54, [HERE; 2]);
-	assert!(to.particles.len().abs_diff(250) <= 15 && to.particles.len() % 5 == 0, "{}", to.particles.len());
+	assert!(
+		to.particles.len().abs_diff(250) <= 15 && to.particles.len() % 5 == 0,
+		"{}",
+		to.particles.len()
+	);
 	for p in to.shown() {
 		assert_eq!((p.color, p.size.x), ([0.5, 0.5, 0.25, 1.], 0.2));
 		assert!((p.position.z - 0.3).abs() < 0.03, "{}", p.position);

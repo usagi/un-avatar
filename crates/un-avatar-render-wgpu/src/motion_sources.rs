@@ -44,13 +44,13 @@ fn alive(state: TrackingState) -> bool {
 fn carries(frame: &UNMotionFrame, part: Part) -> bool {
 	match part {
 		Part::Body => frame.body.as_ref().is_some_and(|b| {
-			let bone = |b: &BoneSample| b.state != SampleState::Missing && !matches!(b.bone, HumanoidBone::LeftEye | HumanoidBone::RightEye);
+			let bone =
+				|b: &BoneSample| b.state != SampleState::Missing && !matches!(b.bone, HumanoidBone::LeftEye | HumanoidBone::RightEye);
 			alive(b.tracking_state) && b.humanoid.as_ref().is_some_and(|h| h.root.is_some() || h.bones.iter().any(bone))
 		}),
-		Part::Face => frame
-			.face
-			.as_ref()
-			.is_some_and(|f| alive(f.tracking_state) && (f.head.is_some() || f.expressions.iter().any(|e| e.state != SampleState::Missing))),
+		Part::Face => frame.face.as_ref().is_some_and(|f| {
+			alive(f.tracking_state) && (f.head.is_some() || f.expressions.iter().any(|e| e.state != SampleState::Missing))
+		}),
 		Part::Eyes => frame
 			.eyes
 			.as_ref()
@@ -106,7 +106,11 @@ mod tests {
 			tracking_state: state,
 			confidence: 1.,
 			wrist: None,
-			fingers: vec![FingerPose { finger: Finger::Index, joints: vec![], confidence: 1. }],
+			fingers: vec![FingerPose {
+				finger: Finger::Index,
+				joints: vec![],
+				confidence: 1.,
+			}],
 		});
 		f
 	}
@@ -116,7 +120,13 @@ mod tests {
 		let mut s = Sources::default();
 		s.note(&hand(Some("cam\n"), CoordinateSpace::UNMotion, TrackingState::Valid), 0);
 		s.note(&hand(None, CoordinateSpace::Vmc, TrackingState::Valid), 10);
-		assert_eq!(s.list(20), [Source { part: Part::Hands, from: "cam".into() }]);
+		assert_eq!(
+			s.list(20),
+			[Source {
+				part: Part::Hands,
+				from: "cam".into()
+			}]
+		);
 		assert!(s.list(HOLD_NS).is_empty());
 		s.note(&hand(None, CoordinateSpace::Vmc, TrackingState::Valid), HOLD_NS);
 		assert_eq!(s.list(HOLD_NS)[0].from, "vmc");

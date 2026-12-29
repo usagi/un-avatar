@@ -83,7 +83,12 @@ impl Reach {
 			None => (
 				source.get("firstPerson")?,
 				"lookAtTypeName",
-				["lookAtHorizontalInner", "lookAtHorizontalOuter", "lookAtVerticalUp", "lookAtVerticalDown"],
+				[
+					"lookAtHorizontalInner",
+					"lookAtHorizontalOuter",
+					"lookAtVerticalUp",
+					"lookAtVerticalDown",
+				],
 				"xRange",
 				"yRange",
 			),
@@ -256,7 +261,10 @@ impl Gaze {
 			if free >= 1. && eye.held.is_none() {
 				continue;
 			}
-			let full = eye.held.filter(|(_, held)| *held == node.transform).map_or(node.transform, |(full, _)| full);
+			let full = eye
+				.held
+				.filter(|(_, held)| *held == node.transform)
+				.map_or(node.transform, |(full, _)| full);
 			let held = if free >= 1. {
 				full
 			} else {
@@ -344,7 +352,9 @@ impl Gaze {
 		if !seen.is_empty() {
 			// The expressions move both eyes at once.
 			let count = seen.len() as f32;
-			let (yaw, pitch) = seen.into_iter().fold((0., 0.), |(a, b), (yaw, pitch)| (a + yaw / count, b + pitch / count));
+			let (yaw, pitch) = seen
+				.into_iter()
+				.fold((0., 0.), |(a, b), (yaw, pitch)| (a + yaw / count, b + pitch / count));
 			looks.put(frame, yaw, pitch);
 			self.raised = true;
 		} else if self.raised && !self.eyes.iter().any(|eye| fresh(eye.gaze)) {

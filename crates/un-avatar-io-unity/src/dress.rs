@@ -144,10 +144,19 @@ pub fn build_with_materials(
 			if !is_drawn(c) || outfit_of(c.node).is_none() {
 				continue;
 			}
-			let Some(mesh) = mesh_of(&scene, c).and_then(|key| meshes.get(&key)) else { continue };
+			let Some(mesh) = mesh_of(&scene, c).and_then(|key| meshes.get(&key)) else {
+				continue;
+			};
 			let slots = c.body.get("m_Materials").items();
-			let Some(paths) = materials_of(c).map(|g| Some(library.assets.get(g?)?.path.as_str())).collect::<Option<Vec<_>>>() else { continue };
-			let Some(ids) = match_palette(&paths, &mesh.source_materials, &palette) else { continue };
+			let Some(paths) = materials_of(c)
+				.map(|g| Some(library.assets.get(g?)?.path.as_str()))
+				.collect::<Option<Vec<_>>>()
+			else {
+				continue;
+			};
+			let Some(ids) = match_palette(&paths, &mesh.source_materials, &palette) else {
+				continue;
+			};
 			let mut fixed = slots.to_vec();
 			for (slot, guid) in fixed.iter_mut().zip(ids) {
 				slot.put("guid", &Yaml::Text(guid.to_owned()));
@@ -506,21 +515,20 @@ fn write_glb(out: &Path, gltf: &Value, bin: &[u8], pace: &Pace) -> io::Result<()
 }
 
 // Never guess across palettes or replace a layered submesh with fewer draws.
-fn match_palette<'a>(
-	paths: &[&str],
-	names: &[String],
-	palette: &HashMap<&str, Option<&'a str>>,
-) -> Option<Vec<&'a str>> {
+fn match_palette<'a>(paths: &[&str], names: &[String], palette: &HashMap<&str, Option<&'a str>>) -> Option<Vec<&'a str>> {
 	let (folder, _) = paths.first()?.rsplit_once('/')?;
 	if paths.len() != names.len() || paths.iter().any(|p| p.rsplit_once('/').map(|p| p.0) != Some(folder)) {
 		return None;
 	}
-	names.iter().map(|name| {
-		if name.is_empty() || name.contains(['/', '\\']) {
-			return None;
-		}
-		*palette.get(format!("{folder}/{name}").as_str())?
-	}).collect()
+	names
+		.iter()
+		.map(|name| {
+			if name.is_empty() || name.contains(['/', '\\']) {
+				return None;
+			}
+			*palette.get(format!("{folder}/{name}").as_str())?
+		})
+		.collect()
 }
 
 pub fn is_drawn(c: &Component) -> bool {

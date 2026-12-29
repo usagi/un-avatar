@@ -374,7 +374,14 @@ impl Spec {
 			limit: (number(main, "maxNumParticles", 1000.).max(0.) as usize).min(MOST),
 			life: range(main, "startLifetime", 5.),
 			start_speed: range(main, "startSpeed", 5.),
-			start_size: Axes::read(main, if size_3d { ["startSize", "startSizeY", "startSizeZ"] } else { ["startSize"; 3] }),
+			start_size: Axes::read(
+				main,
+				if size_3d {
+					["startSize", "startSizeY", "startSizeZ"]
+				} else {
+					["startSize"; 3]
+				},
+			),
 			size_3d,
 			start_turn: Axes::read(main, ["startRotationX", "startRotationY", "startRotation"]),
 			turn_3d,
@@ -408,7 +415,14 @@ impl Spec {
 			noise: part("NoiseModule").map(|m| {
 				let separate = flag(m, "separateAxes");
 				Noise {
-					strength: Axes::read(m, if separate { ["strength", "strengthY", "strengthZ"] } else { ["strength"; 3] }),
+					strength: Axes::read(
+						m,
+						if separate {
+							["strength", "strengthY", "strengthZ"]
+						} else {
+							["strength"; 3]
+						},
+					),
 					separate,
 					frequency: number(m, "frequency", 0.5),
 					damping: flag(m, "damping"),
@@ -509,7 +523,11 @@ impl Place {
 		let (lossy, rotation, position) = (mirror * *world * mirror).to_scale_rotation_translation();
 		Self {
 			position,
-			rotation: if rotation.is_finite() { rotation.normalize() } else { Quat::IDENTITY },
+			rotation: if rotation.is_finite() {
+				rotation.normalize()
+			} else {
+				Quat::IDENTITY
+			},
 			lossy,
 			local: local.to_scale_rotation_translation().0,
 		}
@@ -548,11 +566,19 @@ impl Frame {
 	}
 	/// 世界から見た向き。
 	fn outer(&self, v: Vec3) -> Vec3 {
-		if self.world { v } else { (self.at.rotation.inverse() * v) / self.scale }
+		if self.world {
+			v
+		} else {
+			(self.at.rotation.inverse() * v) / self.scale
+		}
 	}
 	/// 粒が動く空間の点を、世界の点にする。
 	fn point(&self, v: Vec3) -> Vec3 {
-		if self.world { v } else { self.at.position + self.at.rotation * (v * self.scale) }
+		if self.world {
+			v
+		} else {
+			self.at.position + self.at.rotation * (v * self.scale)
+		}
 	}
 	fn turn(&self, v: Vec3, world: bool) -> Vec3 {
 		// 世界の向きで決めた力や速さにも、仕掛けの拡大が掛かる。
@@ -814,7 +840,10 @@ impl System {
 			drive(&self.spec, &frame, p, dt, self.scroll);
 		}
 		self.trails(&frame);
-		let (keeps, feeds) = (self.spec.trail.as_ref().is_some_and(|t| !t.die && !t.ribbon), self.feeds && !self.spec.subs.is_empty());
+		let (keeps, feeds) = (
+			self.spec.trail.as_ref().is_some_and(|t| !t.die && !t.ribbon),
+			self.feeds && !self.spec.subs.is_empty(),
+		);
 		if keeps || feeds {
 			for p in self.particles.iter().filter(|p| p.age >= p.life) {
 				if feeds {
@@ -853,10 +882,18 @@ impl System {
 		if let Some((host, inherits)) = host {
 			let to = host.from.lerp(host.to, birth.when);
 			let bend = host.bend(now.rotation);
-			let (bend, center) = if frame.world { (bend, place.position) } else { (now.rotation.inverse() * bend * now.rotation, Vec3::ZERO) };
+			let (bend, center) = if frame.world {
+				(bend, place.position)
+			} else {
+				(now.rotation.inverse() * bend * now.rotation, Vec3::ZERO)
+			};
 			p.position = center + bend * (p.position - center);
 			p.velocity = bend * p.velocity;
-			p.position += if frame.world { to - place.position } else { frame.outer(to - now.position) };
+			p.position += if frame.world {
+				to - place.position
+			} else {
+				frame.outer(to - now.position)
+			};
 			if inherits & 1 != 0 {
 				p.color.iter_mut().zip(host.color).for_each(|(c, b)| *c *= b);
 			}
@@ -927,7 +964,9 @@ impl System {
 	}
 
 	fn trails(&mut self, frame: &Frame) {
-		let Some(t) = self.spec.trail.as_ref().filter(|t| !t.ribbon) else { return };
+		let Some(t) = self.spec.trail.as_ref().filter(|t| !t.ribbon) else {
+			return;
+		};
 		let now = self.now;
 		let lasts = |p: &Particle| {
 			let life = t.life.at(p.time().min(1.), pick(p.seed, 72)) * p.life;
@@ -953,7 +992,9 @@ impl System {
 
 	/// 尾と帯の形。
 	pub(super) fn ribbons(&self) -> Vec<Ribbon> {
-		let (Some(t), Some(at)) = (&self.spec.trail, self.last) else { return Vec::new() };
+		let (Some(t), Some(at)) = (&self.spec.trail, self.last) else {
+			return Vec::new();
+		};
 		let frame = Frame::new(&self.spec, at);
 		let grow = (frame.scale.x * frame.scale.y * frame.scale.z).abs().cbrt();
 		let raw = |p: &Particle, at: Vec3| {
@@ -972,15 +1013,27 @@ impl System {
 		let mut out = Vec::new();
 		if t.ribbon {
 			for i in 0..t.ribbons {
-				let mut points: Vec<Knot> = self.particles.iter().skip(i).step_by(t.ribbons).map(|p| raw(p, frame.point(p.position))).collect();
+				let mut points: Vec<Knot> = self
+					.particles
+					.iter()
+					.skip(i)
+					.step_by(t.ribbons)
+					.map(|p| raw(p, frame.point(p.position)))
+					.collect();
 				if let (true, Some(last)) = (t.attach, points.last().copied()) {
-					points.push(Knot { position: at.position, ..last });
+					points.push(Knot {
+						position: at.position,
+						..last
+					});
 				}
 				out.push(self.finish(t, points, 0.5));
 			}
 		} else {
 			let alive = self.particles.iter().map(|p| (p, true));
-			for (p, alive) in alive.chain(self.left.iter().map(|p| (p, false))).filter(|(p, _)| !p.trail.is_empty()) {
+			for (p, alive) in alive
+				.chain(self.left.iter().map(|p| (p, false)))
+				.filter(|(p, _)| !p.trail.is_empty())
+			{
 				let place = |v: Vec3| if t.world { v } else { frame.point(v) };
 				let head = alive.then(|| raw(p, frame.point(p.position)));
 				let points = head.into_iter().chain(p.trail.iter().rev().map(|m| raw(p, place(m.at)))).collect();
@@ -997,7 +1050,11 @@ impl System {
 		let mut far = 0.;
 		let lengths: Vec<f32> = (0..points.len())
 			.map(|i| {
-				far += if i > 0 { points[i].position.distance(points[i - 1].position) } else { 0. };
+				far += if i > 0 {
+					points[i].position.distance(points[i - 1].position)
+				} else {
+					0.
+				};
 				far
 			})
 			.collect();
@@ -1029,7 +1086,11 @@ impl System {
 			let frame = frame.as_ref()?;
 			let velocity = p.velocity + p.drift;
 			let position = frame.point(p.position);
-			let velocity = if frame.world { velocity } else { frame.at.rotation * (velocity * frame.scale) };
+			let velocity = if frame.world {
+				velocity
+			} else {
+				frame.at.rotation * (velocity * frame.scale)
+			};
 			let mirror = |axis| pick(p.seed, channel::MIRROR + axis);
 			Some(Shown {
 				position,
@@ -1070,7 +1131,11 @@ fn host(spec: &Spec, frame: &Frame, p: &Particle) -> Host {
 		size: size_now(spec, p),
 		turn: p.turn,
 		left: (p.life - p.age).max(0.),
-		velocity: if frame.world { p.velocity + p.drift } else { frame.at.rotation * ((p.velocity + p.drift) * frame.scale) },
+		velocity: if frame.world {
+			p.velocity + p.drift
+		} else {
+			frame.at.rotation * ((p.velocity + p.drift) * frame.scale)
+		},
 		facing: frame.at.rotation,
 	}
 }
@@ -1125,7 +1190,11 @@ fn begin(spec: &Spec, frame: &Frame, seed: u32, time: f32) -> Particle {
 		life: at(&spec.life, channel::LIFE).max(1e-4),
 		position,
 		// 出る形を使わない仕掛けでは、始めの速さに拡大が掛からない。
-		velocity: if frame.world && spec.shape.is_none() { frame.at.rotation * direction } else { frame.own(direction) },
+		velocity: if frame.world && spec.shape.is_none() {
+			frame.at.rotation * direction
+		} else {
+			frame.own(direction)
+		},
 		drift: Vec3::ZERO,
 		size,
 		turn: turn * spin,
@@ -1154,7 +1223,13 @@ fn drive(spec: &Spec, frame: &Frame, p: &mut Particle, dt: f32, scroll: f32) {
 		let total = p.velocity + p.drift;
 		// 1/30 秒ごとに、はみ出した分の決まった割合を削る。
 		let keep = (1. - limit.dampen).powf(dt * 30.);
-		let held = |v: f32, most: f32| if v.abs() > most { v.signum() * (most + (v.abs() - most) * keep) } else { v };
+		let held = |v: f32, most: f32| {
+			if v.abs() > most {
+				v.signum() * (most + (v.abs() - most) * keep)
+			} else {
+				v
+			}
+		};
 		let mut next = match &limit.axes {
 			Some(axes) => {
 				let most = axes.at(t, p.seed, channel::LIMIT);
@@ -1190,7 +1265,11 @@ fn drive(spec: &Spec, frame: &Frame, p: &mut Particle, dt: f32, scroll: f32) {
 	if let Some(v) = &spec.velocity {
 		// 仕掛けを中心にした回りと広がり。
 		let center = v.center.at(t, p.seed, channel::ORBIT + 40);
-		let center = if frame.world { frame.at.position + frame.own(center) } else { center };
+		let center = if frame.world {
+			frame.at.position + frame.own(center)
+		} else {
+			center
+		};
 		let from = p.position - center;
 		let around = v.orbital.at(t, p.seed, channel::ORBIT);
 		let radial = own(&v.radial, channel::RADIAL);
@@ -1350,7 +1429,10 @@ impl Shape {
 		if self.jitter > 0. {
 			at += (Vec3::new(r(13), r(14), r(15)) * 2. - 1.) * self.jitter;
 		}
-		(self.position + self.rotation * (at * self.scale), self.rotation * (to * self.scale).normalize_or(to))
+		(
+			self.position + self.rotation * (at * self.scale),
+			self.rotation * (to * self.scale).normalize_or(to),
+		)
 	}
 }
 
@@ -1369,7 +1451,8 @@ impl Noise {
 }
 
 fn gradient(cell: [i32; 3], salt: u32) -> Vec3 {
-	let key = (cell[0] as u32).wrapping_mul(73_856_093) ^ (cell[1] as u32).wrapping_mul(19_349_663) ^ (cell[2] as u32).wrapping_mul(83_492_791);
+	let key =
+		(cell[0] as u32).wrapping_mul(73_856_093) ^ (cell[1] as u32).wrapping_mul(19_349_663) ^ (cell[2] as u32).wrapping_mul(83_492_791);
 	Vec3::new(pick(key, salt), pick(key, salt + 1), pick(key, salt + 2)) * 2. - 1.
 }
 

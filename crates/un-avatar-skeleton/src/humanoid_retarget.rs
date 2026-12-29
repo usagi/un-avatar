@@ -7,7 +7,9 @@ use un_avatar_core::{
 	UnaRuntimeRetargetInputs, UnaSceneNode, UnaSceneSnapshot, UnaUnityConstraintWorldUpType, UnaVrchatConstraint, resolved_scene_roots,
 };
 use un_avatar_types::HumanoidProfile;
-use un_motion_frame::{CoordinateSpace, Finger, HandMotion, HumanoidBone, HumanoidPose, LengthUnit, SampleState, TransformSample, UNMotionFrame};
+use un_motion_frame::{
+	CoordinateSpace, Finger, HandMotion, HumanoidBone, HumanoidPose, LengthUnit, SampleState, TransformSample, UNMotionFrame,
+};
 
 type StringIndexLookup = Vec<(String, usize)>;
 type ProfileNodeLookup = StringIndexLookup;
@@ -180,11 +182,7 @@ fn convert_unmotion_humanoid_translation_to_target(translation: Vec3, target_bas
 	}
 }
 
-fn transform_humanoid_sample_rotation(
-	t: &TransformSample,
-	coordinate_space: CoordinateSpace,
-	target_basis: TargetHumanoidBasis,
-) -> Quat {
+fn transform_humanoid_sample_rotation(t: &TransformSample, coordinate_space: CoordinateSpace, target_basis: TargetHumanoidBasis) -> Quat {
 	if coordinate_space == CoordinateSpace::UNMotion {
 		let mut rotation = t
 			.rotation
@@ -310,7 +308,9 @@ fn unavatar_unmotion_limb_source_axis_in_target(role: HumanoidBone) -> Option<Ve
 	match role {
 		HumanoidBone::LeftShoulder | HumanoidBone::LeftUpperArm | HumanoidBone::LeftLowerArm | HumanoidBone::LeftHand => Some(Vec3::X),
 		HumanoidBone::RightShoulder | HumanoidBone::RightUpperArm | HumanoidBone::RightLowerArm | HumanoidBone::RightHand => Some(-Vec3::X),
-		HumanoidBone::LeftUpperLeg | HumanoidBone::LeftLowerLeg | HumanoidBone::RightUpperLeg | HumanoidBone::RightLowerLeg => Some(-Vec3::Y),
+		HumanoidBone::LeftUpperLeg | HumanoidBone::LeftLowerLeg | HumanoidBone::RightUpperLeg | HumanoidBone::RightLowerLeg => {
+			Some(-Vec3::Y)
+		}
 		HumanoidBone::LeftFoot | HumanoidBone::RightFoot => Some(Vec3::Z),
 		_ => None,
 	}
@@ -669,7 +669,14 @@ impl HumanoidRetargetContext {
 		let shoulder_width = scene.map_or(0.0, |scene| {
 			let nodes = rest_nodes.unwrap_or(&scene.nodes);
 			let world = scene_world_matrices(nodes, &scene.roots);
-			let joint = |bone| Some(world.get(runtime.body_bone_nodes[humanoid_bone_index(bone)]?.node_index)?.w_axis.truncate());
+			let joint = |bone| {
+				Some(
+					world
+						.get(runtime.body_bone_nodes[humanoid_bone_index(bone)]?.node_index)?
+						.w_axis
+						.truncate(),
+				)
+			};
 			match (joint(HumanoidBone::LeftUpperArm), joint(HumanoidBone::RightUpperArm)) {
 				(Some(left), Some(right)) => left.distance(right),
 				_ => 0.0,
@@ -936,14 +943,7 @@ fn precompute_unavatar_rest_axes(
 		let Some(node_index) = profile_node_index_with_lookup(profile, Some(profile_lookup), key) else {
 			continue;
 		};
-		if let Some(axis) = rest_humanoid_child_axis_in_parent(
-			profile,
-			Some(profile_lookup),
-			nodes,
-			Some(cache),
-			node_index,
-			bone,
-		) {
+		if let Some(axis) = rest_humanoid_child_axis_in_parent(profile, Some(profile_lookup), nodes, Some(cache), node_index, bone) {
 			axes.insert(node_index, axis);
 		}
 	}
@@ -1649,7 +1649,13 @@ fn filter_constraint_rotation_axes(authored: Quat, blended: Quat, [x, y, z]: [bo
 	}
 	let (ay, ax, az) = authored.normalize().to_euler(EulerRot::YXZ);
 	let (by, bx, bz) = blended.normalize().to_euler(EulerRot::YXZ);
-	Quat::from_euler(EulerRot::YXZ, if y { by } else { ay }, if x { bx } else { ax }, if z { bz } else { az }).normalize()
+	Quat::from_euler(
+		EulerRot::YXZ,
+		if y { by } else { ay },
+		if x { bx } else { ax },
+		if z { bz } else { az },
+	)
+	.normalize()
 }
 
 fn constraint_parent_world(world: &[Mat4], parents: &[usize], node: usize) -> Mat4 {
@@ -1782,8 +1788,18 @@ fn apply_vrchat_constraint(
 	}
 	let held = rest_world.get(index).filter(|_| v.freeze_to_world);
 	let in_world = held.is_some() || !v.solve_in_local_space;
-	let matrix = |node: usize| if in_world { world[node] } else { Mat4::from_cols_array(&nodes[node].transform) };
-	let parent = if in_world { constraint_parent_world(world, parents, index) } else { Mat4::IDENTITY };
+	let matrix = |node: usize| {
+		if in_world {
+			world[node]
+		} else {
+			Mat4::from_cols_array(&nodes[node].transform)
+		}
+	};
+	let parent = if in_world {
+		constraint_parent_world(world, parents, index)
+	} else {
+		Mat4::IDENTITY
+	};
 	let size = |matrix: Mat4| matrix.to_scale_rotation_translation().0.abs().max(Vec3::splat(1e-6));
 
 	let sources: Vec<_> = c
@@ -1804,7 +1820,11 @@ fn apply_vrchat_constraint(
 		(None, false) => 0.0,
 	};
 	// 元が 1 つだけの時は、1 に満たない重みで割らず、そのまま掛ける。
-	let shared = if sources.len() == 1 { total.max(1.0) } else { total.max(f32::MIN_POSITIVE) };
+	let shared = if sources.len() == 1 {
+		total.max(1.0)
+	} else {
+		total.max(f32::MIN_POSITIVE)
+	};
 	let place = sources.iter().map(|s| s.1 * s.0).sum::<Vec3>() / shared;
 	let (mut scale, mut rotation, mut translation) = node_scale_rotation_translation(&nodes[index]);
 
@@ -1897,7 +1917,16 @@ fn apply_unity_aim_constraint(
 	let up_object = world_up_node.and_then(|node| world.get(node)).copied();
 	let up = aim_up(world_up_type, constraint_vec3(world_up_vector), up_object, target_position);
 	let target_world_rotation = aimed(local_aim, constraint_vec3(up_vector), desired_aim, up) * constraint_quat(rotation_offset);
-	write_unity_rotation(nodes, world, rest_nodes, parents, c, target_world_rotation, rotation_at_rest, [rotate_x, rotate_y, rotate_z]);
+	write_unity_rotation(
+		nodes,
+		world,
+		rest_nodes,
+		parents,
+		c,
+		target_world_rotation,
+		rotation_at_rest,
+		[rotate_x, rotate_y, rotate_z],
+	);
 }
 
 /// 世界での向きを、親から見た向きへ直し、割合と軸の選び方を効かせて書く。
@@ -1915,7 +1944,9 @@ fn write_unity_rotation(
 	let (Some(target), Some(authored)) = (nodes.get_mut(c.target_node), rest_nodes.get(c.target_node)) else {
 		return;
 	};
-	let parent_rotation = constraint_parent_world(world, parents, c.target_node).to_scale_rotation_translation().1;
+	let parent_rotation = constraint_parent_world(world, parents, c.target_node)
+		.to_scale_rotation_translation()
+		.1;
 	let target_local = (parent_rotation.normalize().inverse() * target_world_rotation).normalize();
 	let blended = constraint_quat(rotation_at_rest).lerp(target_local, c.weight.clamp(0.0, 1.0));
 	let (_, authored, _) = node_scale_rotation_translation(authored);
@@ -2271,7 +2302,16 @@ fn apply_node_constraints<'a>(
 				let world = current_world.get_or_insert_with(|| scene_world_matrices(nodes, roots));
 				if let Some(source) = weighted_constraint_rotation(c, world) {
 					let turned = source * constraint_quat(rotation_offset);
-					write_unity_rotation(nodes, world, rest_nodes, parents, c, turned, rotation_at_rest, [rotate_x, rotate_y, rotate_z]);
+					write_unity_rotation(
+						nodes,
+						world,
+						rest_nodes,
+						parents,
+						c,
+						turned,
+						rotation_at_rest,
+						[rotate_x, rotate_y, rotate_z],
+					);
 				}
 			}
 			UnaNodeConstraintKind::UnityPosition {
@@ -2460,11 +2500,8 @@ fn apply_humanoid_pose_to_scene_with_rest_in_space_full(
 				node.transform =
 					Mat4::from_scale_rotation_translation(base.scale, base.rotation * sample_rotation, translation).to_cols_array();
 			} else if apply_root_translation {
-				node.transform = Mat4::from_rotation_translation(
-					frame_ctx.transform_rotation(root_t),
-					frame_ctx.root_translation(root_t),
-				)
-				.to_cols_array();
+				node.transform = Mat4::from_rotation_translation(frame_ctx.transform_rotation(root_t), frame_ctx.root_translation(root_t))
+					.to_cols_array();
 			} else {
 				// rest_nodes が無く apply_root_translation OFF のときは、rotation のみ書き戻し translation は既存値を温存。
 				let local = Mat4::from_cols_array(&node.transform);
@@ -5403,7 +5440,11 @@ mod tests {
 		let points = [0.0, 0.1, 0.4, 0.7, 0.8, 0.85].map(|x| Vec3::new(x, 1.0, 0.0));
 		let pose = |file_rest: [Quat; 6], basis: TargetHumanoidBasis| {
 			// VRM 0 は読み込み時に 180 度回るので、ファイルの中の向きもそれに合わせて回す。
-			let flip = if basis == TargetHumanoidBasis::Vrm0 { std::f32::consts::PI } else { 0.0 };
+			let flip = if basis == TargetHumanoidBasis::Vrm0 {
+				std::f32::consts::PI
+			} else {
+				0.0
+			};
 			let world_rest = file_rest.map(|r| Quat::from_rotation_y(flip) * r);
 			let world: Vec<Mat4> = points
 				.iter()
@@ -5482,8 +5523,15 @@ mod tests {
 		// 骨の向きの無い VRM 1.0 が基準。どの形式・どの骨の向きでも同じ姿勢になる。
 		let expected = pose(plain, TargetHumanoidBasis::Vrm1);
 		let elbow = expected[1].transform_point3(points[2]);
-		assert!(elbow.y < points[1].y - 0.2 && elbow.x > points[1].x, "VMC(左手系)の +Z 回りは腕を下ろす: {elbow:?}");
-		for basis in [TargetHumanoidBasis::Vrm0, TargetHumanoidBasis::Vrm1, TargetHumanoidBasis::UnavatarUnity] {
+		assert!(
+			elbow.y < points[1].y - 0.2 && elbow.x > points[1].x,
+			"VMC(左手系)の +Z 回りは腕を下ろす: {elbow:?}"
+		);
+		for basis in [
+			TargetHumanoidBasis::Vrm0,
+			TargetHumanoidBasis::Vrm1,
+			TargetHumanoidBasis::UnavatarUnity,
+		] {
 			for rest in [plain, turned] {
 				for (i, (got, want)) in pose(rest, basis).iter().zip(&expected).enumerate() {
 					assert!(got.abs_diff_eq(*want, 1e-4), "{basis:?} node {i}: {got:?} != {want:?}");
@@ -5821,7 +5869,9 @@ mod tests {
 	/// Unity 2022.3.22f1 に同じ拘束を作り、読み取った値と比べる。左右の軸は、書き出しと同じく裏返す。
 	#[test]
 	fn unity_constraints_land_where_unity_puts_them() {
-		use un_avatar_core::{UnaNodeConstraint, UnaNodeConstraintKind as Kind, UnaNodeConstraintSource, UnaUnityConstraintWorldUpType as Up};
+		use un_avatar_core::{
+			UnaNodeConstraint, UnaNodeConstraintKind as Kind, UnaNodeConstraintSource, UnaUnityConstraintWorldUpType as Up,
+		};
 		let place = |[x, y, z]: [f32; 3]| Vec3::new(-x, y, z);
 		let turn = |[x, y, z]: [f32; 3]| Quat::from_euler(EulerRot::YXZ, -y.to_radians(), x.to_radians(), -z.to_radians());
 		let node = |scale: [f32; 3], rotation: [f32; 3], position: [f32; 3], children: Vec<usize>| UnaSceneNode {
@@ -5832,7 +5882,10 @@ mod tests {
 		let (zero, one) = ([0.0; 3], [1.0; 3]);
 		// 親 1 の下の 2 が動かされる。3 から先が元。
 		let run = |parent: UnaSceneNode, authored: [f32; 3], sources: &[(UnaSceneNode, f32)], weight: f32, kind: Kind| {
-			let mut rest = vec![node(one, zero, zero, std::iter::once(1).chain(3..3 + sources.len()).collect()), parent];
+			let mut rest = vec![
+				node(one, zero, zero, std::iter::once(1).chain(3..3 + sources.len()).collect()),
+				parent,
+			];
 			rest.push(node(one, authored, [0.1, 0.2, 0.3], vec![]));
 			rest.extend(sources.iter().map(|(node, _)| node.clone()));
 			let sources = sources.iter().enumerate().map(|(i, (_, weight))| UnaNodeConstraintSource {
@@ -5841,7 +5894,13 @@ mod tests {
 				translation_offset: zero,
 				rotation_offset: zero,
 			});
-			let constraint = UnaNodeConstraint { target_node: 2, source_node: 3, weight, kind, sources: sources.collect() };
+			let constraint = UnaNodeConstraint {
+				target_node: 2,
+				source_node: 3,
+				weight,
+				kind,
+				sources: sources.collect(),
+			};
 			let mut nodes = rest.clone();
 			for _ in 0..3 {
 				apply_node_constraints_to_scene(&mut nodes, &[0], std::slice::from_ref(&constraint), &rest);
@@ -5870,13 +5929,48 @@ mod tests {
 		};
 		let ahead = [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0]];
 		let aims = [
-			("roll", 1.0, aim(Up::SceneUp, None, 30.0, true, ahead, false), [-0.278_200_6, -0.441_446_36, -0.306_601_23, 0.796_068_6]),
-			("up object", 1.0, aim(Up::ObjectUp, Some(4), 0.0, true, ahead, false), [-0.028_201_55, -0.521_032_75, -0.655_256_6, 0.546_231_1]),
-			("half roll", 0.4, aim(Up::SceneUp, None, 30.0, false, ahead, false), [0.006_198_568, -0.018_817_117, 0.133_261_43, 0.990_882_9]),
-			("no up object", 1.0, aim(Up::ObjectUp, None, 0.0, false, ahead, false), [0.441_549_06, -0.504_710_5, -0.672_472_1, -0.313_182_1]),
-			("no up", 1.0, aim(Up::None, None, 0.0, false, ahead, false), [-0.274_529_8, -0.110_035_42, 0.136_456_77, 0.945_465_56]),
-			("other axes", 1.0, aim(Up::SceneUp, None, 0.0, false, [[1.0, 0.5, 0.0], [0.0, 1.0, 1.0]], false), [-0.411_571_86, -0.826_519_2, -0.009_732_408, 0.383_900_97]),
-			("y only", 1.0, aim(Up::SceneUp, None, 0.0, false, ahead, true), [0.0, -0.161_296_9, 0.0, 0.986_905_93]),
+			(
+				"roll",
+				1.0,
+				aim(Up::SceneUp, None, 30.0, true, ahead, false),
+				[-0.278_200_6, -0.441_446_36, -0.306_601_23, 0.796_068_6],
+			),
+			(
+				"up object",
+				1.0,
+				aim(Up::ObjectUp, Some(4), 0.0, true, ahead, false),
+				[-0.028_201_55, -0.521_032_75, -0.655_256_6, 0.546_231_1],
+			),
+			(
+				"half roll",
+				0.4,
+				aim(Up::SceneUp, None, 30.0, false, ahead, false),
+				[0.006_198_568, -0.018_817_117, 0.133_261_43, 0.990_882_9],
+			),
+			(
+				"no up object",
+				1.0,
+				aim(Up::ObjectUp, None, 0.0, false, ahead, false),
+				[0.441_549_06, -0.504_710_5, -0.672_472_1, -0.313_182_1],
+			),
+			(
+				"no up",
+				1.0,
+				aim(Up::None, None, 0.0, false, ahead, false),
+				[-0.274_529_8, -0.110_035_42, 0.136_456_77, 0.945_465_56],
+			),
+			(
+				"other axes",
+				1.0,
+				aim(Up::SceneUp, None, 0.0, false, [[1.0, 0.5, 0.0], [0.0, 1.0, 1.0]], false),
+				[-0.411_571_86, -0.826_519_2, -0.009_732_408, 0.383_900_97],
+			),
+			(
+				"y only",
+				1.0,
+				aim(Up::SceneUp, None, 0.0, false, ahead, true),
+				[0.0, -0.161_296_9, 0.0, 0.986_905_93],
+			),
 		];
 		for (name, weight, kind, want) in aims {
 			same(name, run(parent(), zero, &[source(), up_object()], weight, kind).1, want);
@@ -5884,7 +5978,11 @@ mod tests {
 
 		let turned = |weights: &[f32]| -> Vec<(UnaSceneNode, f32)> {
 			let angles = [[40.0, -60.0, 80.0], [-20.0, 30.0, 10.0], [70.0, 100.0, -40.0]];
-			angles.iter().zip(weights).map(|(angles, weight)| (node(one, *angles, one, vec![]), *weight)).collect()
+			angles
+				.iter()
+				.zip(weights)
+				.map(|(angles, weight)| (node(one, *angles, one, vec![]), *weight))
+				.collect()
 		};
 		let rotation = |x: bool, y: bool, z: bool| Kind::UnityRotation {
 			rotate_x: x,
@@ -5894,10 +5992,34 @@ mod tests {
 			rotation_offset: turn([15.0, 25.0, 35.0]).to_array(),
 		};
 		let rotations = [
-			("two", 1.0, rotation(true, true, true), &[1.0, 3.0][..], [-0.339_390_6, 0.049_485_907, 0.373_409_06, 0.861_934_36]),
-			("three", 1.0, rotation(true, true, true), &[1.0, 2.0, 3.0], [-0.707_790_9, -0.256_501_05, 0.655_862_7, -0.055_527_97]),
-			("y of rotation", 1.0, rotation(false, true, false), &[1.0], [-0.008_707_914, -0.671_728_85, 0.074_428_245, 0.736_997_3]),
-			("half of x and z", 0.4, rotation(true, false, true), &[1.0], [-0.107_862_77, 0.136_510_5, 0.563_957_6, 0.807_268_44]),
+			(
+				"two",
+				1.0,
+				rotation(true, true, true),
+				&[1.0, 3.0][..],
+				[-0.339_390_6, 0.049_485_907, 0.373_409_06, 0.861_934_36],
+			),
+			(
+				"three",
+				1.0,
+				rotation(true, true, true),
+				&[1.0, 2.0, 3.0],
+				[-0.707_790_9, -0.256_501_05, 0.655_862_7, -0.055_527_97],
+			),
+			(
+				"y of rotation",
+				1.0,
+				rotation(false, true, false),
+				&[1.0],
+				[-0.008_707_914, -0.671_728_85, 0.074_428_245, 0.736_997_3],
+			),
+			(
+				"half of x and z",
+				0.4,
+				rotation(true, false, true),
+				&[1.0],
+				[-0.107_862_77, 0.136_510_5, 0.563_957_6, 0.807_268_44],
+			),
 		];
 		for (name, weight, kind, weights, want) in rotations {
 			same(name, run(parent(), [5.0, 6.0, 7.0], &turned(weights), weight, kind).1, want);
@@ -5926,16 +6048,45 @@ mod tests {
 		};
 		let first = || sized([3.0, 6.0, 9.0], 1.0);
 		let scales = [
-			(1.0, scale(one, [2.0, 3.0, 4.0], true), vec![first()], [3.016_104, 18.193_766, 72.022_835]),
-			(0.4, scale([1.5, 1.0, 2.0], [2.0, 3.0, 4.0], true), vec![first()], [2.106_441_5, 7.877_506, 30.009_134]),
-			(1.0, scale(one, one, true), vec![first(), sized([4.0, 1.0, 2.0], 0.5)], [1.659_532_3, 3.319_77, 10.925_365]),
-			(1.0, scale([1.5, 1.0, 2.0], [2.0, 3.0, 4.0], false), vec![first()], [1.0, 18.193_766, 1.0]),
+			(
+				1.0,
+				scale(one, [2.0, 3.0, 4.0], true),
+				vec![first()],
+				[3.016_104, 18.193_766, 72.022_835],
+			),
+			(
+				0.4,
+				scale([1.5, 1.0, 2.0], [2.0, 3.0, 4.0], true),
+				vec![first()],
+				[2.106_441_5, 7.877_506, 30.009_134],
+			),
+			(
+				1.0,
+				scale(one, one, true),
+				vec![first(), sized([4.0, 1.0, 2.0], 0.5)],
+				[1.659_532_3, 3.319_77, 10.925_365],
+			),
+			(
+				1.0,
+				scale([1.5, 1.0, 2.0], [2.0, 3.0, 4.0], false),
+				vec![first()],
+				[1.0, 18.193_766, 1.0],
+			),
 		];
 		for (weight, kind, sources, want) in scales {
 			let got = run(node([2.0, 1.0, 0.5], zero, zero, vec![2]), zero, &sources, weight, kind).0;
-			assert!(((got - Vec3::from(want)) / Vec3::from(want)).abs().max_element() < 0.015, "scale: {got}");
+			assert!(
+				((got - Vec3::from(want)) / Vec3::from(want)).abs().max_element() < 0.015,
+				"scale: {got}"
+			);
 		}
-		let hidden = run(node(one, zero, zero, vec![2]), zero, &[sized([0.0; 3], 1.0)], 1.0, scale(one, one, true));
+		let hidden = run(
+			node(one, zero, zero, vec![2]),
+			zero,
+			&[sized([0.0; 3], 1.0)],
+			1.0,
+			scale(one, one, true),
+		);
 		assert!(hidden.0.max_element() < 1e-4 && hidden.2.is_finite());
 	}
 
@@ -5965,7 +6116,10 @@ mod tests {
 		let mut scene = UnaSceneSnapshot {
 			nodes: vec![node(vec![1, 2, 3]), node(vec![]), node(vec![]), node(vec![])],
 			roots: vec![0],
-			node_constraints: vec![follows(2, UnaNodeConstraintKind::Vrchat(vrchat)), follows(3, UnaNodeConstraintKind::Rotation)],
+			node_constraints: vec![
+				follows(2, UnaNodeConstraintKind::Vrchat(vrchat)),
+				follows(3, UnaNodeConstraintKind::Rotation),
+			],
 			..Default::default()
 		};
 		let rest = scene.nodes.clone();
@@ -6025,14 +6179,24 @@ mod tests {
 				rotation_at_rest: turn(if full { [10.0, 20.0, 30.0] } else { angles }).to_array(),
 				scale_at_rest: if full { [1.5, 1.0, 2.0] } else { one },
 				position_offset: if kind == "Position" { place(offset).to_array() } else { zero },
-				rotation_offset: if kind == "Parent" { Quat::IDENTITY } else { Quat::from_rotation_z(roll.to_radians()) * offset_turn }.to_array(),
+				rotation_offset: if kind == "Parent" {
+					Quat::IDENTITY
+				} else {
+					Quat::from_rotation_z(roll.to_radians()) * offset_turn
+				}
+				.to_array(),
 				scale_offset: if full || has("A1_") { [2.0, 3.0, 4.0] } else { one },
 				solve_in_local_space: has("_Local"),
 				freeze_to_world: has("_Freeze"),
 				aim: ["Aim", "LookAt"].contains(&kind).then(|| UnaVrchatAim {
 					aim_vector: place(if has("_axis") { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] }).to_array(),
 					up_vector: place(if has("_axis") { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] }).to_array(),
-					world_up_vector: place(if has("_axis") || has("_vec") { [0.3, 1.0, 0.2] } else { [0.0, 1.0, 0.0] }).to_array(),
+					world_up_vector: place(if has("_axis") || has("_vec") {
+						[0.3, 1.0, 0.2]
+					} else {
+						[0.0, 1.0, 0.0]
+					})
+					.to_array(),
 					world_up_type: up,
 					world_up_node: (!has("NoTransform")).then_some(5),
 				}),
@@ -6050,12 +6214,22 @@ mod tests {
 				source_node: 3 + i,
 				weight,
 				translation_offset: if kind == "Parent" { place(offset).to_array() } else { zero },
-				rotation_offset: if kind == "Parent" { <[f32; 3]>::from(offset_turn.to_euler(EulerRot::XYZ)).map(f32::to_degrees) } else { zero },
+				rotation_offset: if kind == "Parent" {
+					<[f32; 3]>::from(offset_turn.to_euler(EulerRot::XYZ)).map(f32::to_degrees)
+				} else {
+					zero
+				},
 			};
 			let constraint = UnaNodeConstraint {
 				target_node: 2,
 				source_node: 3,
-				weight: if has("GlobalWeight0") { 0.0 } else if full { 0.4 } else { 1.0 },
+				weight: if has("GlobalWeight0") {
+					0.0
+				} else if full {
+					0.4
+				} else {
+					1.0
+				},
 				kind: UnaNodeConstraintKind::Vrchat(settings),
 				sources: weights.into_iter().enumerate().filter(|w| w.1 >= 0.0).map(source).collect(),
 			};

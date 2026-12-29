@@ -1656,10 +1656,7 @@ subscriptions = [
 		assert!(opts.unmotion_zenoh.enabled);
 		assert_eq!(opts.unmotion_zenoh.subscriptions.len(), 2);
 		assert_eq!(opts.unmotion_zenoh.subscriptions[0].id, "un-motion/frame");
-		assert_eq!(
-			opts.unmotion_zenoh.subscriptions[0].address().as_deref(),
-			Some("192.0.2.10:47447")
-		);
+		assert_eq!(opts.unmotion_zenoh.subscriptions[0].address().as_deref(), Some("192.0.2.10:47447"));
 		assert_eq!(opts.unmotion_zenoh.subscriptions[1].id, "face/main");
 		assert_eq!(opts.unmotion_zenoh.subscriptions[1].address(), None);
 	}

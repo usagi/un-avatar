@@ -3,9 +3,9 @@
 //! blend. Recompute the shoulder relative to the hips to keep wrists steady
 //! while the chest turns. Never write translations or stretch bones.
 
+use super::input_devices::{ARM, Grip, Reach};
 use super::{Mat4, Quat, UnaDocument, UnaSceneNode, Vec3, humanoid_node_index, scene_parent_indices};
 use std::time::Instant;
-use super::input_devices::{ARM, Grip, Reach};
 use un_avatar_core::{ArmPose, ArmPoseMode};
 use un_motion_frame::{HumanoidBone as Bone, SampleState, TrackingState, UNMotionFrame};
 
@@ -149,10 +149,20 @@ impl Rig {
 			}
 			let mut fingers = Vec::new();
 			use un_motion_frame::Finger::*;
-			for (name, finger) in [("Index", Index), ("Middle", Middle), ("Ring", Ring), ("Little", Little), ("Thumb", Thumb)] {
+			for (name, finger) in [
+				("Index", Index),
+				("Middle", Middle),
+				("Ring", Ring),
+				("Little", Little),
+				("Thumb", Thumb),
+			] {
 				// 親指の付け根から数えた名前は、VRM 1.0 とほかで1つずれる。
 				let palm = finger == Thumb && id(&format!("{side}ThumbMetacarpal")).is_some();
-				let parts = if palm { ["Metacarpal", "Proximal", "Distal"] } else { ["Proximal", "Intermediate", "Distal"] };
+				let parts = if palm {
+					["Metacarpal", "Proximal", "Distal"]
+				} else {
+					["Proximal", "Intermediate", "Distal"]
+				};
 				for (segment, part) in parts.into_iter().enumerate() {
 					if let Some(i) = id(&format!("{side}{name}{part}"))
 						&& let Some(p) = path(i)
@@ -289,7 +299,11 @@ impl Arm {
 			},
 			Grip::Palm => {
 				let knuckles: Vec<_> = [Index, Little].into_iter().filter_map(|f| joints(f).first().copied()).collect();
-				let middle = if knuckles.is_empty() { plain * 0.18 } else { knuckles.iter().sum::<Vec3>() / knuckles.len() as f32 };
+				let middle = if knuckles.is_empty() {
+					plain * 0.18
+				} else {
+					knuckles.iter().sum::<Vec3>() / knuckles.len() as f32
+				};
 				middle * 0.75 + down * arm * 0.035
 			}
 		}
@@ -303,7 +317,11 @@ impl Arm {
 	fn thumb(&self, rest: &[UnaSceneNode], goal: Vec3, turned: Quat) -> Option<Quat> {
 		let mut chain = self.fingers.iter().filter(|c| c.finger == un_motion_frame::Finger::Thumb);
 		let (first, last) = (chain.next()?, chain.next_back()?);
-		let along = |chain: &[usize]| chain.iter().fold(self.rest[2], |m, &i| m * Mat4::from_cols_array(&rest[i].transform));
+		let along = |chain: &[usize]| {
+			chain
+				.iter()
+				.fold(self.rest[2], |m, &i| m * Mat4::from_cols_array(&rest[i].transform))
+		};
 		let (base, end) = (along(&first.chain), along(&last.chain));
 		let tip = (pos(end) - pos(base)) * 1.5;
 		// 手首を原点にした世界の軸で、付け根から先と、付け根から行き先。
@@ -408,7 +426,12 @@ impl Controller {
 		let mut dirty = false;
 		let off = self.config.mode == ArmPoseMode::Off && self.reach.iter().all(Option::is_none);
 		let delta = rot(world(nodes, &rig.hips)) * rig.rest_hips.inverse();
-		let span = rig.arms.iter().map(|arm| pos(arm.rest[0]).distance(pos(arm.rest[1])) + pos(arm.rest[1]).distance(pos(arm.rest[2]))).sum::<f32>() / 2.;
+		let span = rig
+			.arms
+			.iter()
+			.map(|arm| pos(arm.rest[0]).distance(pos(arm.rest[1])) + pos(arm.rest[1]).distance(pos(arm.rest[2])))
+			.sum::<f32>()
+			/ 2.;
 		let hips = world(nodes, &rig.hips);
 		self.place = Some(Mat4::from_scale_rotation_translation(
 			Vec3::splat(span / ARM),
@@ -422,7 +445,10 @@ impl Controller {
 			} else if config.mode == ArmPoseMode::Off && !off {
 				config.mode = ArmPoseMode::Desk;
 			}
-			let how = How { changed: arm.config != config, over_camera: self.over_camera };
+			let how = How {
+				changed: arm.config != config,
+				over_camera: self.over_camera,
+			};
 			arm.config = config;
 			let [a, b, d] = arm.rest.map(|m| rig.basis.inverse() * (pos(m) - rig.origin));
 			let root = rig.basis.inverse() * delta.inverse() * (pos(world(nodes, &arm.paths[0])) - pos(world(nodes, &rig.hips)))
@@ -480,15 +506,7 @@ impl Controller {
 					bind * arm.bend(curl, degrees[curl.segment])
 				};
 				let curl = &mut arm.fingers[i];
-				dirty |= write_joint(
-					&mut nodes[curl.id],
-					&mut curl.joint,
-					bind,
-					local,
-					now,
-					off,
-					how,
-				);
+				dirty |= write_joint(&mut nodes[curl.id], &mut curl.joint, bind, local, now, off, how);
 			}
 		}
 		if off {
@@ -550,7 +568,9 @@ mod tests {
 		let mut add = |name: &str, at: [f32; 3], parent: Option<usize>| {
 			let transform = Mat4::from_translation(at.into()).to_cols_array();
 			let id = nodes.len();
-			nodes.push(serde_json::from_value(serde_json::json!({"name": name, "transform": transform, "children": [], "mesh": null})).unwrap());
+			nodes.push(
+				serde_json::from_value(serde_json::json!({"name": name, "transform": transform, "children": [], "mesh": null})).unwrap(),
+			);
 			if let Some(parent) = parent {
 				nodes[parent].children.push(id);
 			}
@@ -570,7 +590,11 @@ mod tests {
 			add(&format!("{side}ThumbDistal"), [s * 0.03, 0., 0.02], Some(thumb));
 		}
 		UnaDocument {
-			scene: Some(un_avatar_core::UnaSceneSnapshot { nodes, roots: vec![hips], ..Default::default() }),
+			scene: Some(un_avatar_core::UnaSceneSnapshot {
+				nodes,
+				roots: vec![hips],
+				..Default::default()
+			}),
 			humanoid_profile: Some(serde_json::from_value(serde_json::json!({ "bone_node_indices": bones })).unwrap()),
 			..Default::default()
 		}
@@ -581,7 +605,12 @@ mod tests {
 		use un_motion_frame::{Finger, FingerPose, HandMotion, Quatf, TransformSample};
 		let turned = |x: f32| TransformSample {
 			translation: None,
-			rotation: Some(Quatf { x, y: 0., z: 0., w: (1. - x * x).sqrt() }),
+			rotation: Some(Quatf {
+				x,
+				y: 0.,
+				z: 0.,
+				w: (1. - x * x).sqrt(),
+			}),
 			scale: None,
 			linear_velocity: None,
 			angular_velocity: None,
@@ -591,15 +620,28 @@ mod tests {
 				tracking_state,
 				confidence: 1.,
 				wrist: Some(turned(0.1)),
-				fingers: vec![FingerPose { finger: Finger::Index, joints: vec![turned(0.1)], confidence: 1. }],
+				fingers: vec![FingerPose {
+					finger: Finger::Index,
+					joints: vec![turned(0.1)],
+					confidence: 1.,
+				}],
 			})
 		};
 		let doc = body();
 		let rest = doc.scene.as_ref().unwrap().nodes.clone();
-		let mut arms = Controller { config: ArmPose { mode: ArmPoseMode::Gamepad, ..Default::default() }, ..Default::default() };
+		let mut arms = Controller {
+			config: ArmPose {
+				mode: ArmPoseMode::Gamepad,
+				..Default::default()
+			},
+			..Default::default()
+		};
 		let mut seen = |left: Option<SampleState>, right: Option<SampleState>, present: bool| {
 			for arm in arms.rig.iter_mut().flat_map(|r| &mut r.arms) {
-				arm.joints.iter_mut().chain(arm.fingers.iter_mut().map(|f| &mut f.joint)).for_each(|j| j.last = None);
+				arm.joints
+					.iter_mut()
+					.chain(arm.fingers.iter_mut().map(|f| &mut f.joint))
+					.for_each(|j| j.last = None);
 			}
 			let mut frame = UNMotionFrame::new(1);
 			if present {
@@ -650,7 +692,11 @@ mod tests {
 			let goal = place.transform_point3(Vec3::new(s * 0.09, -0.25, 0.42));
 			assert!((b + (b - a) * 0.8).distance(goal) < 1e-3, "{:?} {goal:?}", b + (b - a) * 0.8);
 		}
-		let thumb = |doc: &UnaDocument, arms: &Controller| rot(Mat4::from_cols_array(&doc.scene.as_ref().unwrap().nodes[arms.rig.as_ref().unwrap().arms[0].fingers[3].id].transform));
+		let thumb = |doc: &UnaDocument, arms: &Controller| {
+			rot(Mat4::from_cols_array(
+				&doc.scene.as_ref().unwrap().nodes[arms.rig.as_ref().unwrap().arms[0].fingers[3].id].transform,
+			))
+		};
 		assert!(thumb(&doc, &arms).angle_between(Quat::IDENTITY) < 1e-3);
 		arms.reach = [reach(1., true), reach(-1., true)];
 		arms.reset_rig();
@@ -660,7 +706,17 @@ mod tests {
 		// 使い終えたら、親指も腕も元へ返す。
 		arms.reach = [None; 2];
 		arms.apply(&mut doc, &rest);
-		assert!(thumb(&doc, &Controller { rig: Rig::new(&doc, &rest), ..Default::default() }).angle_between(Quat::IDENTITY) < 1e-3);
+		assert!(
+			thumb(
+				&doc,
+				&Controller {
+					rig: Rig::new(&doc, &rest),
+					..Default::default()
+				}
+			)
+			.angle_between(Quat::IDENTITY)
+				< 1e-3
+		);
 		assert!(!arms.active() && arms.place().is_none());
 	}
 

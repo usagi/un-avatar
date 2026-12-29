@@ -366,7 +366,12 @@ pub fn retain_observed_arms(frame: &mut UNMotionFrame, events: &[VmcEvent]) {
 	let mut fresh = [false; 6];
 	let mut fingers = [[0u8; 6]; 2];
 	let index = |f| match f {
-		Finger::Thumb => 0, Finger::Index => 1, Finger::Middle => 2, Finger::Ring => 3, Finger::Little => 4, Finger::Unknown => 5,
+		Finger::Thumb => 0,
+		Finger::Index => 1,
+		Finger::Middle => 2,
+		Finger::Ring => 3,
+		Finger::Little => 4,
+		Finger::Unknown => 5,
 	};
 	for e in events {
 		if let VmcEvent::BonePos { bone_name, .. } = e {
@@ -380,7 +385,8 @@ pub fn retain_observed_arms(frame: &mut UNMotionFrame, events: &[VmcEvent]) {
 		}
 	}
 	if let Some(pose) = frame.body.as_mut().and_then(|b| b.humanoid.as_mut()) {
-		pose.bones.retain(|b| ARMS.iter().position(|key| *key == b.bone).is_none_or(|i| fresh[i]));
+		pose.bones
+			.retain(|b| ARMS.iter().position(|key| *key == b.bone).is_none_or(|i| fresh[i]));
 	}
 	for (hand, masks) in [&mut frame.left_hand, &mut frame.right_hand].into_iter().zip(fingers) {
 		if let Some(h) = hand {
@@ -768,7 +774,15 @@ mod tests {
 		let mut asm = VmcMotionAssembler::default();
 		let events = ["LeftUpperArm", "LeftIndexIntermediate", "Head", "RightLowerArm"].map(|name| VmcEvent::BonePos {
 			bone_name: name.into(),
-			pose: BonePoseLocal { px: 0., py: 0., pz: 0., qx: 0., qy: 0., qz: 0., qw: 1. },
+			pose: BonePoseLocal {
+				px: 0.,
+				py: 0.,
+				pz: 0.,
+				qx: 0.,
+				qy: 0.,
+				qz: 0.,
+				qw: 1.,
+			},
 		});
 		for event in &events {
 			asm.apply_event(event);
@@ -827,7 +841,14 @@ mod tests {
 		let out = UdpSocket::bind("127.0.0.1:0").unwrap();
 		let mut say = |name: &str, value: f32| {
 			let args = vec![OscType::String(name.into()), OscType::Float(value)];
-			out.send_to(&encode(OscMessage { addr: ADDR_BLEND_VAL.to_string(), args }), to).unwrap();
+			out.send_to(
+				&encode(OscMessage {
+					addr: ADDR_BLEND_VAL.to_string(),
+					args,
+				}),
+				to,
+			)
+			.unwrap();
 			m.recv_and_apply().is_ok()
 		};
 		say("Joy", 1.);

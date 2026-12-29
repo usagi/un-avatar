@@ -1447,7 +1447,9 @@ enum RendererControlCommand {
 	SetApplyVmcRootTranslation {
 		enabled: bool,
 	},
-	ReloadArmPose { pose: un_avatar_core::ArmPose },
+	ReloadArmPose {
+		pose: un_avatar_core::ArmPose,
+	},
 	ReloadLipSync,
 	/// VMC と UNMF/Z 両方を受信できる構成での primary 選択。
 	/// `source` は `"vmc"` か `"unmotion_zenoh"`（`crate::options::PrimaryMotionSource` と同じ）。
@@ -7037,7 +7039,9 @@ fn avatar_setting_field_domain(field: &str) -> Option<AvatarSettingFieldDomain> 
 		"icon_path" => Some(AvatarSettingFieldDomain::IconPath),
 		"dynamics_enabled" | "spring_bones" => Some(AvatarSettingFieldDomain::Physics),
 		_ if field.starts_with("profile.") => Some(AvatarSettingFieldDomain::Profile),
-		_ if field.starts_with("motion.") || field.starts_with("arm_pose.") || field.starts_with("lip_sync.") => Some(AvatarSettingFieldDomain::Motion),
+		_ if field.starts_with("motion.") || field.starts_with("arm_pose.") || field.starts_with("lip_sync.") => {
+			Some(AvatarSettingFieldDomain::Motion)
+		}
 		_ if field.starts_with("audio_link.") => Some(AvatarSettingFieldDomain::AudioLink),
 		_ if field.starts_with("render_quality.") => Some(AvatarSettingFieldDomain::RenderQuality),
 		_ if field.starts_with("runtime.") => Some(AvatarSettingFieldDomain::Runtime),
@@ -7716,7 +7720,11 @@ fn apply_motion_setting_value(
 			set_nested_string(manifest, &["arm_pose", "mode"], mode)
 		}
 		"arm_pose.height" | "arm_pose.depth" | "arm_pose.width" | "arm_pose.elbow" | "arm_pose.roll" | "arm_pose.pitch" => {
-			set_nested_float(manifest, &["arm_pose", &field["arm_pose.".len()..]], json_f32(&value, field)?.clamp(-20., 20.))
+			set_nested_float(
+				manifest,
+				&["arm_pose", &field["arm_pose.".len()..]],
+				json_f32(&value, field)?.clamp(-20., 20.),
+			)
 		}
 		"lip_sync.enabled" => set_nested_json_bool(manifest, &["lip_sync", "enabled"], &value, field),
 		"lip_sync.device" => set_optional_nested_string(manifest, &["lip_sync", "device"], json_string(&value, field)?),

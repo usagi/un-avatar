@@ -30,7 +30,15 @@ impl Layout {
 		let side = area(fw - MARGIN - side_w, HEADER_H + 28., side_w, fh - HEADER_H - 56.);
 		let wing = fh - 84.;
 		let width = if count == 0 { fw - MARGIN * 2. } else { side.x - MARGIN - 40. };
-		Self { floor: wing - 118., top: HEADER_H + 92., left: MARGIN, width, side, wing, count }
+		Self {
+			floor: wing - 118.,
+			top: HEADER_H + 92.,
+			left: MARGIN,
+			width,
+			side,
+			wing,
+			count,
+		}
 	}
 
 	pub fn center(&self, index: usize) -> f32 {
@@ -111,7 +119,16 @@ pub(super) fn draw_lights(ui: &mut Painter<'_>, stage: &Layout, selected: usize)
 	let (cx, wide) = (stage.left + stage.width * 0.5, stage.width * 0.72);
 	let wash = if p.is_dark { 0.30 } else { 0.22 };
 	ui.run_clipped(false, |c| {
-		c.radial_gradient(cx, stage.floor + 30., wide, 330., mix_rgb(p.key_bright, 0xc0407a, 0.45), wash, p.bg, 0.);
+		c.radial_gradient(
+			cx,
+			stage.floor + 30.,
+			wide,
+			330.,
+			mix_rgb(p.key_bright, 0xc0407a, 0.45),
+			wash,
+			p.bg,
+			0.,
+		);
 		c.radial_gradient(cx, 60., wide, 380., mix_rgb(p.lilac, 0x8a4ad0, 0.6), wash * 0.55, p.bg, 0.);
 	});
 	if stage.count > 0 {
@@ -135,12 +152,26 @@ pub(super) fn draw_lights(ui: &mut Painter<'_>, stage: &Layout, selected: usize)
 		// 重ねた細い台形で、縁のやわらかい光の筋にする。
 		for step in 0..9 {
 			let k = 1. - step as f32 * 0.085;
-			let points = [[x - 30. * k, 0.], [x + 30. * k, 0.], [x + half * k, stage.floor + 6.], [x - half * k, stage.floor + 6.]];
+			let points = [
+				[x - 30. * k, 0.],
+				[x + 30. * k, 0.],
+				[x + half * k, stage.floor + 6.],
+				[x - half * k, stage.floor + 6.],
+			];
 			ui.run_clipped(false, |c| c.polygon_alpha(&points, mix_rgb(warm, 0xffffff, 0.45), 0.017 * strength));
 		}
 		ui.run_clipped(false, |c| {
 			c.radial_gradient(x, stage.floor + 8., half * 1.05, 34., warm, 0.42 * strength, warm, 0.);
-			c.radial_gradient(x, stage.floor + 8., half * 0.5, 13., mix_rgb(warm, 0xffffff, 0.6), 0.36 * strength, warm, 0.);
+			c.radial_gradient(
+				x,
+				stage.floor + 8.,
+				half * 0.5,
+				13.,
+				mix_rgb(warm, 0xffffff, 0.6),
+				0.36 * strength,
+				warm,
+				0.,
+			);
 		});
 	}
 	if stage.count > 0 {
@@ -222,7 +253,14 @@ fn draw_actor(ui: &mut Painter<'_>, stage: &Layout, index: usize) {
 	if bad {
 		ui.circle(x - tw * 0.5 - 8., y + 44., 4., p.danger, 1., 1.6);
 	} else {
-		ui.circle(x - tw * 0.5 - 8., y + 44., 4., if condition == Condition::Good { p.live } else { p.text_muted }, 1., 0.);
+		ui.circle(
+			x - tw * 0.5 - 8.,
+			y + 44.,
+			4.,
+			if condition == Condition::Good { p.live } else { p.text_muted },
+			1.,
+			0.,
+		);
 	}
 	ui.text(x - tw * 0.5 + 4., y + 33., tw + 6., 22., 13.5, false, color, &text);
 }
@@ -242,11 +280,20 @@ fn condition_text(s: &AppState, condition: Condition) -> (String, bool) {
 /// まだ姿が届いていない人の影。
 fn draw_shadow(ui: &mut Painter<'_>, x: f32, room: Bounds, condition: Condition) {
 	let p = ui.p;
-	let ink = if p.is_dark { mix_rgb(p.card_elevated, p.key_primary, 0.10) } else { mix_rgb(p.bg, p.text, 0.22) };
+	let ink = if p.is_dark {
+		mix_rgb(p.card_elevated, p.key_primary, 0.10)
+	} else {
+		mix_rgb(p.bg, p.text, 0.22)
+	};
 	let h = room.h.min(360.);
 	let foot = room.bottom();
 	let alpha = if condition == Condition::Failed { 0.30 } else { 0.62 };
-	let body = [[x - h * 0.10, foot - h * 0.56], [x + h * 0.10, foot - h * 0.56], [x + h * 0.19, foot], [x - h * 0.19, foot]];
+	let body = [
+		[x - h * 0.10, foot - h * 0.56],
+		[x + h * 0.10, foot - h * 0.56],
+		[x + h * 0.19, foot],
+		[x - h * 0.19, foot],
+	];
 	ui.run_clipped(false, |c| {
 		c.polygon_alpha(&body, ink, alpha);
 		c.circle(x, foot - h * 0.72, h * 0.17, ink, alpha, 0.);
@@ -258,7 +305,10 @@ fn draw_empty(ui: &mut Painter<'_>, stage: &Layout) {
 	let s = ui.state;
 	let cx = stage.center(0);
 	let (label, action) = match s.current_profile() {
-		Some(p) => (s.i18n.format(Msg::StageCall, &[("name", &p.name())]), Action::Launch(s.selected_profile)),
+		Some(p) => (
+			s.i18n.format(Msg::StageCall, &[("name", &p.name())]),
+			Action::Launch(s.selected_profile),
+		),
 		None => (s.i18n.tr(Msg::StagePick).to_string(), Action::AddAvatar),
 	};
 	let w = ui.text_w(&label, 15., true) + 56.;
@@ -267,7 +317,11 @@ fn draw_empty(ui: &mut Painter<'_>, stage: &Layout) {
 		let room = area(cx - 300., stage.top, 600., stage.floor - stage.top);
 		ui.stand(&look.picture, Extent::of(&look.picture), cx, room, 120);
 	}
-	let y = if waiting.is_some() { stage.floor + 22. } else { stage.top + (stage.floor - stage.top) * 0.52 };
+	let y = if waiting.is_some() {
+		stage.floor + 22.
+	} else {
+		stage.top + (stage.floor - stage.top) * 0.52
+	};
 	ui.key_button(area(cx - w * 0.5, y, w, 48.), &label, action, true);
 	let hint = s.i18n.tr(Msg::StageDropHint).to_string();
 	ui.text_center(area(MARGIN, y + 56., stage.width, 24.), 14., false, ui.p.text_secondary, &hint);
@@ -284,7 +338,11 @@ fn draw_wing(ui: &mut Painter<'_>, stage: &Layout) {
 	let y = stage.wing;
 	ui.text(MARGIN, y, 60., 56., 14., false, p.text_muted, &title);
 	let mut x = MARGIN + ui.text_w(&title, 14., false) + 16.;
-	let limit = if stage.count == 0 { stage.left + stage.width } else { stage.side.x - 40. } - 66.;
+	let limit = if stage.count == 0 {
+		stage.left + stage.width
+	} else {
+		stage.side.x - 40.
+	} - 66.;
 	let call = s.i18n.tr(Msg::StageCallShort).to_string();
 	let mut hidden = 0;
 	for (i, profile) in s.profiles.iter().enumerate() {
@@ -367,12 +425,42 @@ fn outfits(ui: &mut Painter<'_>, b: Bounds, y: f32, profile: &str, outfits: &[(S
 		let cell = area(b.x + (i % columns) as f32 * (w + gap), y + (i / columns) as f32 * step, w, tall);
 		let (action, on) = (Action::PickOutfit(i), *id == now);
 		let hot = ui.is_hot(action);
-		ui.rect(cell, 14., if on { mix_rgb(p.card_selected, p.key_bright, 0.30) } else if hot { p.card_hover } else { p.card_elevated }, 1., 0.);
+		ui.rect(
+			cell,
+			14.,
+			if on {
+				mix_rgb(p.card_selected, p.key_bright, 0.30)
+			} else if hot {
+				p.card_hover
+			} else {
+				p.card_elevated
+			},
+			1.,
+			0.,
+		);
 		if let Some(look) = s.stage.look(profile, id) {
 			bust(ui, &look.picture, area(cell.x + 3., cell.y + 5., cell.w - 6., cell.h - 8.), 0.66);
 		}
-		ui.rect(cell, 14., if on { p.key_primary } else if hot { p.text_secondary } else { p.border }, 1., if on { 2. } else { 1. });
-		ui.text_center(area(cell.x, cell.bottom() + 4., cell.w, 24.), 13., on, if on { p.text } else { p.text_secondary }, &label(i));
+		ui.rect(
+			cell,
+			14.,
+			if on {
+				p.key_primary
+			} else if hot {
+				p.text_secondary
+			} else {
+				p.border
+			},
+			1.,
+			if on { 2. } else { 1. },
+		);
+		ui.text_center(
+			area(cell.x, cell.bottom() + 4., cell.w, 24.),
+			13.,
+			on,
+			if on { p.text } else { p.text_secondary },
+			&label(i),
+		);
 		ui.hit(action, area(cell.x, cell.y, cell.w, cell.h + 28.));
 	}
 	y + outfits.len().div_ceil(columns) as f32 * step + 12.
@@ -398,13 +486,27 @@ fn props(ui: &mut Painter<'_>, b: Bounds, y: f32, actor: Option<&Actor>, list: &
 	let w = (b.w - gap) * 0.5;
 	for folder in folders {
 		if named {
-			ui.text(b.x, y - 4., b.w, 20., 12.5, false, p.text_muted, if folder.is_empty() { &other } else { folder });
+			ui.text(
+				b.x,
+				y - 4.,
+				b.w,
+				20.,
+				12.5,
+				false,
+				p.text_muted,
+				if folder.is_empty() { &other } else { folder },
+			);
 			y += 20.;
 		}
 		let mine: Vec<_> = list.iter().enumerate().filter(|(_, prop)| prop.folder == folder).collect();
 		for (at, (i, prop)) in mine.iter().enumerate() {
 			let cell = area(b.x + (at % 2) as f32 * (w + gap), y + (at / 2) as f32 * 48., w, 40.);
-			ui.tick(cell, &prop.label, Action::ToggleProp(*i), actor.map_or(prop.on, |a| a.wears(prop, now)));
+			ui.tick(
+				cell,
+				&prop.label,
+				Action::ToggleProp(*i),
+				actor.map_or(prop.on, |a| a.wears(prop, now)),
+			);
 		}
 		y += mine.len().div_ceil(2) as f32 * 48. + 4.;
 	}
@@ -419,7 +521,10 @@ fn dials(ui: &mut Painter<'_>, b: Bounds, y: f32, actor: Option<&Actor>, list: &
 	let (mut y, now) = (y + 30., Instant::now());
 	for (i, dial) in list.iter().enumerate() {
 		let value = actor.map_or(dial.value, |a| a.dial(dial, now));
-		let shown = ui.state.i18n.format(Msg::UnitPercent, &[("value", &format!("{:.0}", value * 100.))]);
+		let shown = ui
+			.state
+			.i18n
+			.format(Msg::UnitPercent, &[("value", &format!("{:.0}", value * 100.))]);
 		let shown_w = ui.text_w(&shown, 13., true);
 		ui.text(b.right() - shown_w - 2., y, shown_w + 4., 22., 13., true, p.text, &shown);
 		let mut right = b.right() - shown_w - 14.;
@@ -548,9 +653,22 @@ fn draw_side(ui: &mut Painter<'_>, b: Bounds) -> f32 {
 			y += 62.;
 		}
 		if let (true, Some(hands)) = (ready, r.live.signs) {
-			const SIGNS: [Msg; 8] = [Msg::SignNone, Msg::SignFist, Msg::SignOpen, Msg::SignPoint, Msg::SignPeace, Msg::SignRock, Msg::SignGun, Msg::SignThumb];
+			const SIGNS: [Msg; 8] = [
+				Msg::SignNone,
+				Msg::SignFist,
+				Msg::SignOpen,
+				Msg::SignPoint,
+				Msg::SignPeace,
+				Msg::SignRock,
+				Msg::SignGun,
+				Msg::SignThumb,
+			];
 			let [left, right] = hands.map(|sign| s.i18n.tr(SIGNS.get(usize::from(sign)).copied().unwrap_or(Msg::SignNone)));
-			let shown = if r.live.signs_on { s.i18n.format(Msg::RowSignsBoth, &[("left", left), ("right", right)]) } else { s.i18n.tr(Msg::RowSignsOff).to_string() };
+			let shown = if r.live.signs_on {
+				s.i18n.format(Msg::RowSignsBoth, &[("left", left), ("right", right)])
+			} else {
+				s.i18n.tr(Msg::RowSignsOff).to_string()
+			};
 			y = row(ui, b, y, Msg::RowSigns, &shown, None, None) + 14.;
 		}
 		if ready && !r.live.faces.is_empty() {
@@ -563,14 +681,23 @@ fn draw_side(ui: &mut Painter<'_>, b: Bounds) -> f32 {
 		}
 		if ready {
 			let motions = s.stage_motions(&r.profile_id);
-			let known = motions.iter().enumerate().filter(|(_, (id, _))| !r.live.broken_motions.contains(id));
-			let items: Vec<_> = known.map(|(i, (id, name))| (name.clone(), r.live.playing.as_ref() == Some(id), Action::PlayMotion(i))).collect();
+			let known = motions
+				.iter()
+				.enumerate()
+				.filter(|(_, (id, _))| !r.live.broken_motions.contains(id));
+			let items: Vec<_> = known
+				.map(|(i, (id, name))| (name.clone(), r.live.playing.as_ref() == Some(id), Action::PlayMotion(i)))
+				.collect();
 			y = choices(ui, b, y, Msg::SideMotion, &items, 3);
 		}
 		if ready {
 			let shot = actor.and_then(|a| a.shot());
-			let items = [(Shot::Face, Msg::ShotFace), (Shot::Bust, Msg::ShotBust), (Shot::Full, Msg::ShotFull)]
-				.map(|(kind, msg)| (s.i18n.tr(msg).to_string(), shot == Some(kind), Action::PickShot(kind)));
+			let items = [
+				(Shot::Face, Msg::ShotFace),
+				(Shot::Bust, Msg::ShotBust),
+				(Shot::Full, Msg::ShotFull),
+			]
+			.map(|(kind, msg)| (s.i18n.tr(msg).to_string(), shot == Some(kind), Action::PickShot(kind)));
 			y = choices(ui, b, y, Msg::SideShot, &items, 3);
 		}
 		let motion = match condition {
@@ -599,8 +726,19 @@ fn draw_side(ui: &mut Painter<'_>, b: Bounds) -> f32 {
 			_ => Msg::RowVideoOff,
 		};
 		let switch = if r.spout_enabled { Msg::RowVideoStop } else { Msg::RowVideoStart };
-		y = row(ui, b, y, Msg::RowVideo, s.i18n.tr(video), r.spout_enabled.then_some(!r.spout_failing), Some((switch, Action::RendererToggleSpout(r.id))));
-		let fps = r.fps.map_or_else(|| "—".to_string(), |f| s.i18n.format(Msg::RowFpsValue, &[("count", &format!("{f:.0}"))]));
+		y = row(
+			ui,
+			b,
+			y,
+			Msg::RowVideo,
+			s.i18n.tr(video),
+			r.spout_enabled.then_some(!r.spout_failing),
+			Some((switch, Action::RendererToggleSpout(r.id))),
+		);
+		let fps = r.fps.map_or_else(
+			|| "—".to_string(),
+			|f| s.i18n.format(Msg::RowFpsValue, &[("count", &format!("{f:.0}"))]),
+		);
 		y = row(ui, b, y, Msg::RowFps, &fps, None, None);
 		(y + scroll - inner.bottom() + 8.).max(0.)
 	});
@@ -731,7 +869,14 @@ fn row(ui: &mut Painter<'_>, b: Bounds, y: f32, name: Msg, value: &str, good: Op
 	ui.text(b.x, y, 96., 42., 14., false, p.text_secondary, &name);
 	let mut x = b.x + 96.;
 	if let Some(good) = good {
-		ui.circle(x + 4., y + 21., 4., if good { p.live } else { p.danger }, 1., if good { 0. } else { 1.6 });
+		ui.circle(
+			x + 4.,
+			y + 21.,
+			4.,
+			if good { p.live } else { p.danger },
+			1.,
+			if good { 0. } else { 1.6 },
+		);
 		x += 17.;
 	}
 	let mut right = b.right();
@@ -742,7 +887,16 @@ fn row(ui: &mut Painter<'_>, b: Bounds, y: f32, name: Msg, value: &str, good: Op
 		ui.key_button(area(right, y + 5., w, 32.), &label, action, false);
 		right -= 8.;
 	}
-	ui.text(x, y, right - x, 42., 14., true, if good == Some(false) { p.danger } else { p.text }, value);
+	ui.text(
+		x,
+		y,
+		right - x,
+		42.,
+		14.,
+		true,
+		if good == Some(false) { p.danger } else { p.text },
+		value,
+	);
 	y + 42.
 }
 
@@ -755,7 +909,12 @@ impl Painter<'_> {
 		let left = x - (extent.x0 + extent.x1) * 0.5 * cw * zoom;
 		let top = room.bottom() - extent.y1 * ch * zoom;
 		let at = |v: u32, from: f32| from + v as f32 * zoom;
-		let dst = area(at(picture.origin.0, left), at(picture.origin.1, top), picture.size.0 as f32 * zoom, picture.size.1 as f32 * zoom);
+		let dst = area(
+			at(picture.origin.0, left),
+			at(picture.origin.1, top),
+			picture.size.0 as f32 * zoom,
+			picture.size.1 as f32 * zoom,
+		);
 		self.picture(picture, dst, opacity);
 	}
 
@@ -773,8 +932,32 @@ impl Painter<'_> {
 	fn tick(&mut self, b: Bounds, label: &str, action: Action, on: bool) {
 		let p = self.p;
 		let hot = self.is_hot(action);
-		self.rect(b, 12., if on { mix_rgb(p.card_selected, p.key_bright, 0.18) } else if hot { p.card_hover } else { p.card_elevated }, if on || hot { 1. } else { 0.55 }, 0.);
-		self.rect(b, 12., if on { p.key_primary } else if hot { p.text_secondary } else { p.border }, 0.9, if on { 1.5 } else { 1. });
+		self.rect(
+			b,
+			12.,
+			if on {
+				mix_rgb(p.card_selected, p.key_bright, 0.18)
+			} else if hot {
+				p.card_hover
+			} else {
+				p.card_elevated
+			},
+			if on || hot { 1. } else { 0.55 },
+			0.,
+		);
+		self.rect(
+			b,
+			12.,
+			if on {
+				p.key_primary
+			} else if hot {
+				p.text_secondary
+			} else {
+				p.border
+			},
+			0.9,
+			if on { 1.5 } else { 1. },
+		);
 		let (x, y) = (b.x + 19., b.y + b.h * 0.5);
 		if on {
 			self.line(x - 5., y, x - 1.5, y + 4., 1.8, p.text, 1.);
@@ -782,7 +965,16 @@ impl Painter<'_> {
 		} else {
 			self.circle(x, y, 4., p.text_muted, 1., 1.3);
 		}
-		self.text(b.x + 34., b.y, b.w - 42., b.h, 13.5, on, if on { p.text } else { p.text_secondary }, label);
+		self.text(
+			b.x + 34.,
+			b.y,
+			b.w - 42.,
+			b.h,
+			13.5,
+			on,
+			if on { p.text } else { p.text_secondary },
+			label,
+		);
 		self.hit(action, b);
 	}
 
@@ -793,7 +985,13 @@ impl Painter<'_> {
 			self.rect(b, 12., mix_rgb(p.card_selected, p.key_bright, 0.30), 1., 0.);
 			self.rect(b, 12., p.key_primary, 1., 1.5);
 		} else {
-			self.rect(b, 12., if hot { p.card_hover } else { p.card_elevated }, if hot { 0.9 } else { 0.55 }, 0.);
+			self.rect(
+				b,
+				12.,
+				if hot { p.card_hover } else { p.card_elevated },
+				if hot { 0.9 } else { 0.55 },
+				0.,
+			);
 			self.rect(b, 12., if hot { p.text_secondary } else { p.border }, 0.9, 1.);
 		}
 		self.text_center(area(b.x + 6., b.y, b.w - 12., b.h), 14., on, p.text, label);

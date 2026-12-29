@@ -411,7 +411,14 @@ mod tests {
 	/// 壊れた書類や悪意のある書類でも、止まらず、落ちない。
 	#[test]
 	fn broken_text_never_hangs_or_overflows() {
-		for text in ["a:\n- - - \n -\n", "a: [[[", "- {a: {b", "a:\n  - b\n - c\n", "\t- :\n:\n", "a:   x"] {
+		for text in [
+			"a:\n- - - \n -\n",
+			"a: [[[",
+			"- {a: {b",
+			"a:\n  - b\n - c\n",
+			"\t- :\n:\n",
+			"a:   x",
+		] {
 			for cut in 0..=text.len() {
 				parse(&text[..cut]);
 			}

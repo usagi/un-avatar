@@ -17,13 +17,24 @@ pub(super) struct Pass {
 }
 
 impl Pass {
-	pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, globals: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, samples: u32) {
+	pub fn upload(
+		&mut self,
+		device: &wgpu::Device,
+		queue: &wgpu::Queue,
+		globals: &wgpu::BindGroupLayout,
+		format: wgpu::TextureFormat,
+		samples: u32,
+	) {
 		if self.vertices.is_empty() {
 			return;
 		}
 		let data: &[u8] = bytemuck::cast_slice(&self.vertices);
 		let size = data.len() as u64;
-		if self.made.as_ref().is_none_or(|m| m.target != (format, samples) || m.buffer.size() < size) {
+		if self
+			.made
+			.as_ref()
+			.is_none_or(|m| m.target != (format, samples) || m.buffer.size() < size)
+		{
 			self.made = Some(Made {
 				target: (format, samples),
 				pipelines: pipelines(device, globals, format, samples),
@@ -39,7 +50,9 @@ impl Pass {
 	}
 
 	pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, globals: &'a wgpu::BindGroup) {
-		let Some(made) = self.made.as_ref().filter(|_| !self.vertices.is_empty()) else { return };
+		let Some(made) = self.made.as_ref().filter(|_| !self.vertices.is_empty()) else {
+			return;
+		};
 		pass.set_bind_group(0, globals, &[]);
 		pass.set_vertex_buffer(0, made.buffer.slice(..));
 		for pipeline in &made.pipelines {
@@ -49,7 +62,12 @@ impl Pass {
 	}
 }
 
-fn pipelines(device: &wgpu::Device, globals: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, samples: u32) -> [wgpu::RenderPipeline; 2] {
+fn pipelines(
+	device: &wgpu::Device,
+	globals: &wgpu::BindGroupLayout,
+	format: wgpu::TextureFormat,
+	samples: u32,
+) -> [wgpu::RenderPipeline; 2] {
 	let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
 		label: Some("input devices"),
 		source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("../shaders/input_devices.wgsl"))),
@@ -81,18 +99,29 @@ fn pipelines(device: &wgpu::Device, globals: &wgpu::BindGroupLayout, format: wgp
 				targets: &[Some(wgpu::ColorTargetState {
 					format,
 					blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-					write_mask: if colored { wgpu::ColorWrites::ALL } else { wgpu::ColorWrites::empty() },
+					write_mask: if colored {
+						wgpu::ColorWrites::ALL
+					} else {
+						wgpu::ColorWrites::empty()
+					},
 				})],
 			}),
 			primitive: wgpu::PrimitiveState::default(),
 			depth_stencil: Some(wgpu::DepthStencilState {
 				format: wgpu::TextureFormat::Depth24PlusStencil8,
 				depth_write_enabled: Some(!colored),
-				depth_compare: Some(if colored { wgpu::CompareFunction::Equal } else { wgpu::CompareFunction::Less }),
+				depth_compare: Some(if colored {
+					wgpu::CompareFunction::Equal
+				} else {
+					wgpu::CompareFunction::Less
+				}),
 				stencil: wgpu::StencilState::default(),
 				bias: wgpu::DepthBiasState::default(),
 			}),
-			multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+			multisample: wgpu::MultisampleState {
+				count: samples,
+				..Default::default()
+			},
 			multiview_mask: None,
 		})
 	})

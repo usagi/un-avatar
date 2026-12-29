@@ -161,7 +161,11 @@ impl ResolvedPalette {
 				let bg = if is_rich { atmo.base } else { s.surface };
 				let sidebar = mix_rgb(bg, 0x000000, 0.24);
 				let card = if is_rich { craft.panel } else { mix_rgb(bg, s.boundary, 0.13) };
-				let card_elevated = if is_rich { craft.panel_raised } else { mix_rgb(bg, s.boundary, 0.20) };
+				let card_elevated = if is_rich {
+					craft.panel_raised
+				} else {
+					mix_rgb(bg, s.boundary, 0.20)
+				};
 				let key_primary = mix_rgb(key.primary, 0xffbe63, 0.16);
 				let key_bright = mix_rgb(key.bright, 0xff8566, 0.16);
 				Self {
@@ -180,9 +184,17 @@ impl ResolvedPalette {
 					card,
 					card_elevated,
 					card_hover: mix_rgb(card_elevated, atmo.glow_a, 0.22),
-					card_selected: if is_rich { craft.selection_fill } else { mix_rgb(card_elevated, key_primary, 0.24) },
+					card_selected: if is_rich {
+						craft.selection_fill
+					} else {
+						mix_rgb(card_elevated, key_primary, 0.24)
+					},
 					input_bg: mix_rgb(bg, 0x000000, 0.20),
-					divider: if is_rich { mix_rgb(craft.edge, atmo.header_hairline, 0.22) } else { mix_rgb(bg, s.boundary, 0.25) },
+					divider: if is_rich {
+						mix_rgb(craft.edge, atmo.header_hairline, 0.22)
+					} else {
+						mix_rgb(bg, s.boundary, 0.25)
+					},
 					border: if is_rich { craft.edge } else { mix_rgb(bg, s.boundary, 0.34) },
 					border_focus: gold,
 					text: s.text,
@@ -242,7 +254,11 @@ impl ResolvedPalette {
 					card,
 					card_elevated,
 					card_hover: mix_rgb(bg, atmo.glow_a, 0.22),
-					card_selected: if is_rich { craft.selection_fill } else { mix_rgb(card, key_primary, 0.14) },
+					card_selected: if is_rich {
+						craft.selection_fill
+					} else {
+						mix_rgb(card, key_primary, 0.14)
+					},
 					input_bg: mix_rgb(bg, 0xffffff, 0.72),
 					divider: craft.edge,
 					border: craft.edge,
@@ -256,7 +272,7 @@ impl ResolvedPalette {
 					key_cool: 0x9a4a33,
 					on_key: 0xffffff,
 					gold: accent_warm,
-					lilac: accent_warm, // Warm bronze-amber (zero purple cast in Midnight Sun)
+					lilac: accent_warm,     // Warm bronze-amber (zero purple cast in Midnight Sun)
 					cute_sparkle: 0xc2543a, // Warm coral-apricot sparkle
 					hero_start: mix_rgb(card, atmo.glow_a, 0.34),
 					hero_end: mix_rgb(card, atmo.glow_b, 0.32),
@@ -285,7 +301,11 @@ impl ResolvedPalette {
 				let bg = if is_rich { atmo.base } else { s.surface };
 				let sidebar = mix_rgb(bg, 0x000000, 0.24);
 				let card = if is_rich { craft.panel } else { mix_rgb(bg, s.boundary, 0.14) };
-				let card_elevated = if is_rich { craft.panel_raised } else { mix_rgb(bg, s.boundary, 0.22) };
+				let card_elevated = if is_rich {
+					craft.panel_raised
+				} else {
+					mix_rgb(bg, s.boundary, 0.22)
+				};
 				let key_primary = mix_rgb(key.primary, 0xffc67d, 0.18);
 				let key_bright = mix_rgb(key.bright, 0xff9278, 0.22);
 				Self {
@@ -304,9 +324,17 @@ impl ResolvedPalette {
 					card,
 					card_elevated,
 					card_hover: mix_rgb(card_elevated, atmo.glow_b, 0.20),
-					card_selected: if is_rich { craft.selection_fill } else { mix_rgb(card_elevated, key_primary, 0.20) },
+					card_selected: if is_rich {
+						craft.selection_fill
+					} else {
+						mix_rgb(card_elevated, key_primary, 0.20)
+					},
 					input_bg: mix_rgb(bg, 0x000000, 0.18),
-					divider: if is_rich { mix_rgb(craft.edge, atmo.header_hairline, 0.24) } else { mix_rgb(bg, s.boundary, 0.26) },
+					divider: if is_rich {
+						mix_rgb(craft.edge, atmo.header_hairline, 0.24)
+					} else {
+						mix_rgb(bg, s.boundary, 0.26)
+					},
 					border: if is_rich { craft.edge } else { mix_rgb(bg, s.boundary, 0.36) },
 					border_focus: gold,
 					text: detail.surface,
@@ -337,7 +365,6 @@ impl ResolvedPalette {
 			}
 		}
 	}
-
 }
 
 #[cfg(test)]

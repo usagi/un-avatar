@@ -45,10 +45,7 @@ pub fn make_unpm_package(repo: &Path, args: Vec<OsString>) -> Result<()> {
 			("manual-avatars.png", "docs/images/manual-avatars.png"),
 		],
 		projects: &["apps/un-avatar", "crates/un-avatar-render-wgpu", "crates/un-avatar-cli"],
-		notices: vec![
-			"docs/third-party-licenses.md".into(),
-			"apps/un-avatar/LICENSE.unuit".into(),
-		],
+		notices: vec!["docs/third-party-licenses.md".into(), "apps/un-avatar/LICENSE.unuit".into()],
 	};
 	pack::package(repo, &app, &o)?;
 	Ok(())

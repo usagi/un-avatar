@@ -7,7 +7,11 @@ use un_avatar_io_unity::contents::Item as Prefab;
 pub(super) fn page(ui: &mut Painter<'_>, d: &Dressing, fw: f32, fh: f32) -> f32 {
 	let s = ui.state;
 	let again = d.target.is_some();
-	let (title, sub) = if again { (Msg::DressAgainTitle, Msg::DressAgainSub) } else { (Msg::DressTitle, Msg::DressSub) };
+	let (title, sub) = if again {
+		(Msg::DressAgainTitle, Msg::DressAgainSub)
+	} else {
+		(Msg::DressTitle, Msg::DressSub)
+	};
 	let page = open(ui, fw, fh, s.tr(title), s.tr(sub));
 	left(ui, d, page.list);
 	let saying = match d.busy {
@@ -23,7 +27,11 @@ pub(super) fn page(ui: &mut Painter<'_>, d: &Dressing, fw: f32, fh: f32) -> f32 
 	let make = s.tr(if again { Msg::DressRemakeLabel } else { Msg::DressMakeLabel });
 	let region = match saying {
 		Some(msg) => {
-			let other = if d.failed { Some((s.tr(Msg::HelpSeeLog), Action::SeeRecords)) } else { None };
+			let other = if d.failed {
+				Some((s.tr(Msg::HelpSeeLog), Action::SeeRecords))
+			} else {
+				None
+			};
 			let progress = d.progress().filter(|_| !d.stopping());
 			let note = progress.map_or_else(|| s.tr(msg).to_string(), |at| format!("{}  {:.0}%", s.tr(msg), (at * 100.).floor()));
 			// 待つ間に「作る」を押しても「やめる」にならないよう、「作る」の出る場所を空けておく。
@@ -32,7 +40,13 @@ pub(super) fn page(ui: &mut Painter<'_>, d: &Dressing, fw: f32, fh: f32) -> f32 
 			if let Some(at) = progress {
 				let track = area(page.detail.x + 18., page.detail.bottom() - 9., page.detail.w - 36., 3.);
 				ui.rect(track, 1.5, ui.p.border, 0.9, 0.);
-				ui.rect(area(track.x, track.y, (track.w * at).max(3.), track.h), 1.5, ui.p.key_primary, 1., 0.);
+				ui.rect(
+					area(track.x, track.y, (track.w * at).max(3.), track.h),
+					1.5,
+					ui.p.key_primary,
+					1.,
+					0.,
+				);
 			}
 			region
 		}
@@ -42,7 +56,13 @@ pub(super) fn page(ui: &mut Painter<'_>, d: &Dressing, fw: f32, fh: f32) -> f32 
 				n => s.i18n.format(Msg::DressReady, &[("count", &n.to_string())]),
 			};
 			let hand = (!d.worn.is_empty()).then_some((s.tr(Msg::DressHandLabel), Action::DressHand));
-			save_bar(ui, page.detail, &note, (make, Action::DressMake), std::iter::once(leave).chain(hand))
+			save_bar(
+				ui,
+				page.detail,
+				&note,
+				(make, Action::DressMake),
+				std::iter::once(leave).chain(hand),
+			)
 		}
 		None => quiet_bar(ui, page.detail, "", 0., leave, None),
 	};
@@ -93,7 +113,13 @@ fn left(ui: &mut Painter<'_>, d: &Dressing, b: Bounds) {
 	}
 	for (i, mix) in d.mixes.iter().enumerate() {
 		let note = s.i18n.format(Msg::MixRowNote, &[("count", &mix.worn.len().to_string())]);
-		rows.push(Item::Row { action: Action::DressView(View::Mix(i)), on: d.view == View::Mix(i), dot: Some(Dot::Good), title: mix.name.clone(), note });
+		rows.push(Item::Row {
+			action: Action::DressView(View::Mix(i)),
+			on: d.view == View::Mix(i),
+			dot: Some(Dot::Good),
+			title: mix.name.clone(),
+			note,
+		});
 	}
 	if d.plan.is_some() && !d.worn.is_empty() {
 		rows.push(Item::Button(s.tr(Msg::MixNew), Action::DressMix));
@@ -103,8 +129,18 @@ fn left(ui: &mut Painter<'_>, d: &Dressing, b: Bounds) {
 	for (i, file) in d.files.iter().enumerate() {
 		let name = file.file_name().unwrap_or(file.as_os_str()).to_string_lossy().into_owned();
 		let lost = d.lost().any(|f| f == file);
-		let (dot, note) = if lost { (Some(Dot::Need), Msg::DressFileLost) } else { (None, Msg::DressFileDrop) };
-		rows.push(Item::Row { action: Action::DropPackage(i), on: false, dot, title: name, note: s.tr(note).into() });
+		let (dot, note) = if lost {
+			(Some(Dot::Need), Msg::DressFileLost)
+		} else {
+			(None, Msg::DressFileDrop)
+		};
+		rows.push(Item::Row {
+			action: Action::DropPackage(i),
+			on: false,
+			dot,
+			title: name,
+			note: s.tr(note).into(),
+		});
 	}
 	rows.push(Item::Button(s.tr(Msg::DressAddFile), Action::AddPackages));
 	list(ui, b, &rows);
@@ -135,7 +171,11 @@ fn choose(pen: &mut Pen<'_, '_>, d: &Dressing) {
 	}
 	pen.title(s.tr(Msg::DressAvatarHead));
 	let names: Vec<_> = d.contents.avatars.iter().map(|a| told_apart(a, &d.contents.avatars)).collect();
-	let items: Vec<_> = names.iter().enumerate().map(|(i, name)| (name.as_str(), Action::DressAvatar(i), i == d.avatar)).collect();
+	let items: Vec<_> = names
+		.iter()
+		.enumerate()
+		.map(|(i, name)| (name.as_str(), Action::DressAvatar(i), i == d.avatar))
+		.collect();
 	pen.choices(&items);
 	pen.gap(10.);
 	pen.title(s.tr(Msg::DressOutfitHead));
@@ -146,13 +186,22 @@ fn choose(pen: &mut Pen<'_, '_>, d: &Dressing) {
 	}
 	pen.para(s.tr(Msg::DressOutfitNote));
 	if !d.worn.is_empty() {
-		pen.switch(s.tr(Msg::DressMaterialsLabel), s.tr(Msg::DressMaterialsNote), d.fbx_materials, Action::DressMaterials);
+		pen.switch(
+			s.tr(Msg::DressMaterialsLabel),
+			s.tr(Msg::DressMaterialsNote),
+			d.fbx_materials,
+			Action::DressMaterials,
+		);
 	}
 	groups(pen, d, &own);
 	if !others.is_empty() {
 		pen.gap(10.);
 		let count: usize = others.iter().map(|(_, list)| list.len()).sum();
-		let label = if d.others { s.tr(Msg::DressOthersHide).to_string() } else { s.i18n.format(Msg::DressOthersShow, &[("count", &count.to_string())]) };
+		let label = if d.others {
+			s.tr(Msg::DressOthersHide).to_string()
+		} else {
+			s.i18n.format(Msg::DressOthersShow, &[("count", &count.to_string())])
+		};
 		pen.buttons(&[(&label, Action::DressOthers, false)]);
 		if d.others {
 			groups(pen, d, &others);
@@ -162,16 +211,27 @@ fn choose(pen: &mut Pen<'_, '_>, d: &Dressing) {
 
 /// 同じ名前のアバターが並ぶ時は、フォルダーの違うところから先も添える。
 fn told_apart(item: &Prefab, all: &[Prefab]) -> String {
-	let same: Vec<&str> = all.iter().filter(|a| a.name == item.name && a.guid != item.guid).map(|a| a.folder.as_str()).collect();
+	let same: Vec<&str> = all
+		.iter()
+		.filter(|a| a.name == item.name && a.guid != item.guid)
+		.map(|a| a.folder.as_str())
+		.collect();
 	let parts: Vec<_> = item.folder.split('/').collect();
 	let shared = |other: &&str| other.split('/').zip(&parts).take_while(|(a, b)| a == *b).count();
-	let Some(from) = same.iter().map(shared).min() else { return item.name.clone() };
+	let Some(from) = same.iter().map(shared).min() else {
+		return item.name.clone();
+	};
 	format!("{} ({})", item.name, parts[from.min(parts.len() - 1)..].join(" / "))
 }
 
 #[test]
 fn avatars_of_the_same_name_show_where_they_differ() {
-	let item = |folder: &str| Prefab { guid: folder.into(), name: "Rin".into(), folder: folder.into(), file: Default::default() };
+	let item = |folder: &str| Prefab {
+		guid: folder.into(),
+		name: "Rin".into(),
+		folder: folder.into(),
+		file: Default::default(),
+	};
 	let all = [item("Shop/Rin/lil/Face"), item("Shop/Rin/poi/Face"), item("Shop/Rin/lil")];
 	assert_eq!(told_apart(&all[0], &all), "Rin (lil / Face)");
 	assert_eq!(told_apart(&all[1], &all), "Rin (poi / Face)");
@@ -183,7 +243,10 @@ fn groups(pen: &mut Pen<'_, '_>, d: &Dressing, all: &[(String, Vec<usize>)]) {
 	for (head, list) in all {
 		pen.small_head(head);
 		let outfits = &d.contents.outfits;
-		let items: Vec<_> = list.iter().map(|i| (outfits[*i].name.as_str(), Action::DressWear(*i), d.worn.contains(&outfits[*i].guid))).collect();
+		let items: Vec<_> = list
+			.iter()
+			.map(|i| (outfits[*i].name.as_str(), Action::DressWear(*i), d.worn.contains(&outfits[*i].guid)))
+			.collect();
 		pen.choices(&items);
 	}
 }
@@ -194,7 +257,12 @@ fn how(pen: &mut Pen<'_, '_>, d: &Dressing, item: &Prefab) {
 	pen.title(&item.title());
 	pen.buttons(&[(s.tr(Msg::DressBack), Action::DressView(View::Choose), false)]);
 	let Some(pick) = d.pick() else { return };
-	pen.switch(s.tr(Msg::DressAlwaysLabel), s.tr(Msg::DressAlwaysNote), pick.always, Action::DressAlways);
+	pen.switch(
+		s.tr(Msg::DressAlwaysLabel),
+		s.tr(Msg::DressAlwaysNote),
+		pick.always,
+		Action::DressAlways,
+	);
 	body(pen, d, pick);
 }
 
@@ -202,18 +270,29 @@ fn how(pen: &mut Pen<'_, '_>, d: &Dressing, item: &Prefab) {
 fn mix(pen: &mut Pen<'_, '_>, d: &Dressing, index: usize, mix: &Mix) {
 	let s = pen.ui.state;
 	pen.title(&mix.name);
-	pen.buttons(&[(s.tr(Msg::DressBack), Action::DressView(View::Choose), false), (s.tr(Msg::MixDrop), Action::DressMixDrop, false)]);
+	pen.buttons(&[
+		(s.tr(Msg::DressBack), Action::DressView(View::Choose), false),
+		(s.tr(Msg::MixDrop), Action::DressMixDrop, false),
+	]);
 	pen.fields(&[(s.tr(Msg::FieldName), FieldId::MixName)]);
 	pen.hint(s.tr(Msg::MixSub));
 	let titles: Vec<_> = d.worn.iter().map(|g| d.outfit(g).map(Prefab::title).unwrap_or_default()).collect();
 	pen.head(s.tr(Msg::MixOutfits));
-	let items: Vec<_> = titles.iter().enumerate().map(|(i, title)| (title.as_str(), Action::DressMixWear(i), mix.worn.contains(&d.worn[i]))).collect();
+	let items: Vec<_> = titles
+		.iter()
+		.enumerate()
+		.map(|(i, title)| (title.as_str(), Action::DressMixWear(i), mix.worn.contains(&d.worn[i])))
+		.collect();
 	pen.choices(&items);
 	pen.head(s.tr(Msg::MixPlaces));
 	pen.para(s.tr(Msg::MixPlacesNote));
 	let names = [Msg::PlaceHead, Msg::PlaceTop, Msg::PlaceBottom, Msg::PlaceHands, Msg::PlaceFeet];
 	for (at, (place, name)) in PLACES.into_iter().zip(names).enumerate() {
-		let items: Vec<_> = d.at_place(mix, place).into_iter().map(|(i, on)| (titles[i].as_str(), Action::DressMixPlace(at, i), on)).collect();
+		let items: Vec<_> = d
+			.at_place(mix, place)
+			.into_iter()
+			.map(|(i, on)| (titles[i].as_str(), Action::DressMixPlace(at, i), on))
+			.collect();
 		if !items.is_empty() {
 			pen.small_head(s.tr(name));
 			pen.choices(&items);
@@ -224,7 +303,11 @@ fn mix(pen: &mut Pen<'_, '_>, d: &Dressing, index: usize, mix: &Mix) {
 	for (i, guid) in d.worn.iter().enumerate().filter(|(_, g)| mix.worn.contains(*g)) {
 		let pieces = d.pieces(i);
 		let on = |path: &String| !mix.off.contains(&(guid.clone(), path.clone()));
-		let items: Vec<_> = pieces.iter().enumerate().map(|(at, p)| (p.name.as_str(), Action::DressMixPiece(i, at), on(&p.path))).collect();
+		let items: Vec<_> = pieces
+			.iter()
+			.enumerate()
+			.map(|(at, p)| (p.name.as_str(), Action::DressMixPiece(i, at), on(&p.path)))
+			.collect();
 		if !items.is_empty() {
 			pen.small_head(&titles[i]);
 			pen.choices(&items);
@@ -241,14 +324,22 @@ fn body(pen: &mut Pen<'_, '_>, d: &Dressing, pick: &Pick) {
 	pen.head(s.tr(Msg::DressHideHead));
 	pen.para(s.tr(Msg::DressHideNote));
 	let parts = d.parts();
-	let items: Vec<_> = parts.iter().enumerate().map(|(i, p)| (p.name.as_str(), Action::DressHide(i), pick.hide.contains(&p.path))).collect();
+	let items: Vec<_> = parts
+		.iter()
+		.enumerate()
+		.map(|(i, p)| (p.name.as_str(), Action::DressHide(i), pick.hide.contains(&p.path)))
+		.collect();
 	pen.choices(&items);
 	let shrinks = d.shrinks();
 	if !shrinks.is_empty() {
 		pen.head(s.tr(Msg::DressResetHead));
 		pen.para(s.tr(Msg::DressResetNote));
 		let on = |path: &str, name: &str| pick.reset.iter().any(|(p, n)| p == path && n == name);
-		let items: Vec<_> = shrinks.iter().enumerate().map(|(i, s)| (s.name.as_str(), Action::DressReset(i), on(&s.path, &s.name))).collect();
+		let items: Vec<_> = shrinks
+			.iter()
+			.enumerate()
+			.map(|(i, s)| (s.name.as_str(), Action::DressReset(i), on(&s.path, &s.name)))
+			.collect();
 		pen.choices(&items);
 	}
 }

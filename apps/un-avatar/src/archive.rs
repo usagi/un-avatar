@@ -35,10 +35,14 @@ fn publish_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
 	let dir = path.parent().ok_or_else(|| io::Error::other("no folder"))?;
 	fs::create_dir_all(dir)?;
 	let part = dir.join(format!(".profile-stage-{}.tmp", unique()));
-	let written = fs::OpenOptions::new().write(true).create_new(true).open(&part).and_then(|mut file| {
-		file.write_all(bytes)?;
-		file.sync_all()
-	});
+	let written = fs::OpenOptions::new()
+		.write(true)
+		.create_new(true)
+		.open(&part)
+		.and_then(|mut file| {
+			file.write_all(bytes)?;
+			file.sync_all()
+		});
 	let done = written.and_then(|()| fs::hard_link(&part, path));
 	let _ = fs::remove_file(&part);
 	done
@@ -56,7 +60,15 @@ pub fn put_away(root: &Path, id: &str, name: &str, path: &Path, expected: &[u8])
 		return Err("the file was changed elsewhere".into());
 	}
 	let original_filename = path.file_name().and_then(|n| n.to_str()).ok_or("file name")?.to_string();
-	let record = Record { version: 1, profile_id: id.into(), name: name.into(), original_filename, origin: Origin::User, seed_was_hidden: false, manifest };
+	let record = Record {
+		version: 1,
+		profile_id: id.into(),
+		name: name.into(),
+		original_filename,
+		origin: Origin::User,
+		seed_was_hidden: false,
+		manifest,
+	};
 	let bytes = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
 	publish_new(&root.join(format!("{}.json", unique())), &bytes).map_err(|e| e.to_string())?;
 	fs::remove_file(path).map_err(|e| e.to_string())
@@ -84,7 +96,11 @@ pub fn list(root: &Path) -> Vec<Archived> {
 		if let Some(record) = read(&file)
 			&& out.iter().all(|a| a.id != record.profile_id)
 		{
-			out.push(Archived { file, id: record.profile_id, name: record.name });
+			out.push(Archived {
+				file,
+				id: record.profile_id,
+				name: record.name,
+			});
 		}
 	}
 	out

@@ -99,7 +99,11 @@ pub fn read_all(source: &Source, home: Option<&Path>) -> Result<Vec<Look>, Strin
 			.filter_map(|(id, path)| {
 				let kept = home.and_then(|home| load(&home.join(file_name(&stamp(path), id))));
 				let worn = kept.is_some();
-				Some(Look { id: id.clone(), picture: kept.or_else(|| thumbnail(path))?, worn })
+				Some(Look {
+					id: id.clone(),
+					picture: kept.or_else(|| thumbnail(path))?,
+					worn,
+				})
 			})
 			.collect()),
 	}
@@ -117,7 +121,10 @@ pub struct About {
 pub fn read_about(model: &Path) -> Result<About, String> {
 	let (_, json, _) = open(model)?;
 	let json: serde_json::Value = serde_json::from_slice(&json).map_err(|e| format!("{}: {e}", model.display()))?;
-	Ok(About { terms: crate::terms::read(&json), fidelity: fidelity::read(&json) })
+	Ok(About {
+		terms: crate::terms::read(&json),
+		fidelity: fidelity::read(&json),
+	})
 }
 
 /// VRM が自分で持っている、見本の絵。まだ着ていない衣装を、棚で見分けるために使う。
@@ -128,7 +135,10 @@ fn thumbnail(vrm: &Path) -> Option<Picture> {
 		let texture = json.pointer("/extensions/VRM/meta/texture")?.as_u64()?;
 		json.get("textures")?.get(usize::try_from(texture).ok()?)?.get("source")?.as_u64()
 	};
-	let image = json.pointer("/extensions/VRMC_vrm/meta/thumbnailImage").and_then(serde_json::Value::as_u64).or_else(vrm0)?;
+	let image = json
+		.pointer("/extensions/VRMC_vrm/meta/thumbnailImage")
+		.and_then(serde_json::Value::as_u64)
+		.or_else(vrm0)?;
 	let view = json.get("images")?.get(usize::try_from(image).ok()?)?.get("bufferView")?.as_u64()?;
 	let view = View::deserialize(json.get("bufferViews")?.get(usize::try_from(view).ok()?)?).ok()?;
 	cut(&mut file, data, &view).map(|picture| shrink(&picture))
@@ -140,7 +150,9 @@ fn cut(file: &mut File, data: u64, view: &View) -> Option<Picture> {
 		return None;
 	}
 	let mut png = vec![0; usize::try_from(view.len).ok()?];
-	file.seek(SeekFrom::Start(data + view.offset)).and_then(|_| file.read_exact(&mut png)).ok()?;
+	file.seek(SeekFrom::Start(data + view.offset))
+		.and_then(|_| file.read_exact(&mut png))
+		.ok()?;
 	decode(&png)
 }
 
@@ -163,18 +175,35 @@ fn open(model: &Path) -> Result<(File, Vec<u8>, u64), String> {
 pub fn read(model: &Path, home: Option<&Path>) -> Result<Vec<Look>, String> {
 	let (mut file, json, data) = open(model)?;
 	let gltf: Gltf = serde_json::from_slice(&json).map_err(|e| format!("{}: {e}", model.display()))?;
-	let sets = gltf.extensions.and_then(|e| e.avatar).and_then(|a| a.wardrobe).map(|w| w.sets).unwrap_or_default();
+	let sets = gltf
+		.extensions
+		.and_then(|e| e.avatar)
+		.and_then(|a| a.wardrobe)
+		.map(|w| w.sets)
+		.unwrap_or_default();
 	let stamp = stamp(model);
 	let mut looks = Vec::new();
 	for set in sets {
 		if let Some(picture) = home.and_then(|home| load(&home.join(file_name(&stamp, &set.id)))) {
-			looks.push(Look { id: set.id, picture, worn: true });
+			looks.push(Look {
+				id: set.id,
+				picture,
+				worn: true,
+			});
 			continue;
 		}
-		let Some(image) = set.images.iter().find(|i| i.view == "front").or(set.images.first()) else { continue };
-		let Some(view) = image.buffer_view.and_then(|i| gltf.buffer_views.get(i)) else { continue };
+		let Some(image) = set.images.iter().find(|i| i.view == "front").or(set.images.first()) else {
+			continue;
+		};
+		let Some(view) = image.buffer_view.and_then(|i| gltf.buffer_views.get(i)) else {
+			continue;
+		};
 		if let Some(picture) = cut(&mut file, data, view) {
-			looks.push(Look { id: set.id, picture: shrink(&picture), worn: false });
+			looks.push(Look {
+				id: set.id,
+				picture: shrink(&picture),
+				worn: false,
+			});
 		}
 	}
 	Ok(looks)
@@ -206,7 +235,11 @@ pub fn home() -> Option<PathBuf> {
 
 /// 書き出し直したアバターに、前の姿を見せないための目印。
 fn stamp(model: &Path) -> String {
-	let at = model.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+	let at = model
+		.metadata()
+		.and_then(|m| m.modified())
+		.ok()
+		.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
 	format!("{}\0{}", model.display(), at.map_or(0, |t| t.as_secs()))
 }
 
@@ -230,7 +263,12 @@ fn decode(bytes: &[u8]) -> Option<Picture> {
 	}
 	let mut rgba = vec![0; reader.output_buffer_size()?];
 	let frame = reader.next_frame(&mut rgba).ok()?;
-	(frame.color_type == png::ColorType::Rgba).then_some(Picture { canvas: (w, h), origin: (0, 0), size: (w, h), rgba })
+	(frame.color_type == png::ColorType::Rgba).then_some(Picture {
+		canvas: (w, h),
+		origin: (0, 0),
+		size: (w, h),
+		rgba,
+	})
 }
 
 /// 覚えておく大きさまで小さくする。
@@ -240,7 +278,12 @@ pub fn shrink(from: &Picture) -> Picture {
 	let to_w = (w * to_h / h).max(1);
 	let size = |w: u32, h: u32| [w as usize, h as usize];
 	let rgba = unuit_ui::software::shrink_rgba(&from.rgba, size(w, h), size(to_w, to_h)).expect("no larger than the picture");
-	Picture { canvas: (to_w, to_h), origin: (0, 0), size: (to_w, to_h), rgba }
+	Picture {
+		canvas: (to_w, to_h),
+		origin: (0, 0),
+		size: (to_w, to_h),
+		rgba,
+	}
 }
 
 #[cfg(test)]
@@ -248,13 +291,22 @@ mod tests {
 	use super::*;
 
 	fn picture(w: u32, h: u32, px: [u8; 4]) -> Picture {
-		Picture { canvas: (w, h), origin: (0, 0), size: (w, h), rgba: px.repeat((w * h) as usize) }
+		Picture {
+			canvas: (w, h),
+			origin: (0, 0),
+			size: (w, h),
+			rgba: px.repeat((w * h) as usize),
+		}
 	}
 
 	#[test]
 	fn a_vrm_outfit_shows_its_own_picture_until_it_is_worn() {
 		let dir = std::env::temp_dir().join(format!("una-vrm-looks-{}", std::process::id()));
-		let look = |id: &str, px| Look { id: id.into(), picture: picture(4, 8, px), worn: true };
+		let look = |id: &str, px| Look {
+			id: id.into(),
+			picture: picture(4, 8, px),
+			worn: true,
+		};
 		keep(Path::new("none"), &dir, &look("x", [200, 10, 20, 255])).unwrap();
 		let png = std::fs::read(dir.join(file_name(&stamp(Path::new("none")), "x"))).unwrap();
 		let vrm0 = serde_json::json!({"VRM": {"meta": {"texture": 0}}});
@@ -278,7 +330,13 @@ mod tests {
 			let path = dir.join("a.vrm");
 			std::fs::write(&path, file).unwrap();
 			let source = Source::Each(vec![(id.into(), path.clone()), ("gone".into(), dir.join("gone.vrm"))]);
-			let seen = |home| read_all(&source, home).unwrap().into_iter().map(|l| (l.id, l.worn)).collect::<Vec<_>>();
+			let seen = |home| {
+				read_all(&source, home)
+					.unwrap()
+					.into_iter()
+					.map(|l| (l.id, l.worn))
+					.collect::<Vec<_>>()
+			};
 			assert_eq!(seen(Some(dir.as_path())), [(id.to_string(), false)]);
 			keep(source.file(id).unwrap(), &dir, &look(id, [0, 0, 0, 255])).unwrap();
 			assert_eq!(seen(Some(dir.as_path())), [(id.to_string(), true)]);
@@ -288,7 +346,11 @@ mod tests {
 
 	/// 見本入りの、小さな `.unavatar`。
 	fn avatar(dir: &Path) -> PathBuf {
-		let sample = Look { id: "x".into(), picture: picture(4, 8, [200, 10, 20, 255]), worn: false };
+		let sample = Look {
+			id: "x".into(),
+			picture: picture(4, 8, [200, 10, 20, 255]),
+			worn: false,
+		};
 		keep(Path::new("none"), dir, &sample).unwrap();
 		let png = std::fs::read(dir.join(file_name(&stamp(Path::new("none")), "x"))).unwrap();
 		let mut json = serde_json::json!({
@@ -322,7 +384,11 @@ mod tests {
 		let looks = read(&model, Some(&home)).unwrap();
 		assert_eq!(looks.iter().map(|l| (l.id.as_str(), l.worn)).collect::<Vec<_>>(), [("base", false)]);
 		assert_eq!(looks[0].picture.rgba[..4], [200, 10, 20, 255]);
-		let worn = Look { id: "base".into(), picture: picture(2, 3, [1, 2, 3, 255]), worn: true };
+		let worn = Look {
+			id: "base".into(),
+			picture: picture(2, 3, [1, 2, 3, 255]),
+			worn: true,
+		};
 		keep(&model, &home, &worn).unwrap();
 		assert_eq!(read(&model, Some(&home)).unwrap(), [worn]);
 	}

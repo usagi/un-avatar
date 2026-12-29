@@ -226,7 +226,11 @@ impl Actor {
 			return None;
 		}
 		self.remembered.push(id.clone());
-		Some(Look { id: id.clone(), picture: shrink(picture), worn: true })
+		Some(Look {
+			id: id.clone(),
+			picture: shrink(picture),
+			worn: true,
+		})
 	}
 
 	/// 着替えられなかったと知らされたら `true`。待つのをやめて、いまの衣装に戻す。
@@ -250,8 +254,10 @@ impl Actor {
 			self.wearing = Some((id.clone(), now));
 		}
 		// 択一の小物は、選んだ物とは別の物も外れる。返事が合ったら、知らせの方を見せる。
-		self.asked.retain(|id, (on, _)| live.props.iter().any(|p| p.id == *id && p.on != *on));
-		self.turned.retain(|id, (value, _)| live.dials.iter().any(|d| d.id == *id && (d.value - *value).abs() > 0.004));
+		self.asked
+			.retain(|id, (on, _)| live.props.iter().any(|p| p.id == *id && p.on != *on));
+		self.turned
+			.retain(|id, (value, _)| live.dials.iter().any(|d| d.id == *id && (d.value - *value).abs() > 0.004));
 		// キーや MIDI で変えた表情も、舞台の印に映す。
 		if self.face == live.face || self.face_asked.is_none_or(|at| now.saturating_duration_since(at) > PROP_LIMIT) {
 			(self.face, self.face_asked) = (live.face.clone(), None);
@@ -349,7 +355,22 @@ impl Stage {
 }
 
 /// 顔の部品の形に付く言葉。それだけでは表情にならない。
-const PARTS: &[&str] = &["eyelid", "eyelash", "eyebrow", "pupil", "iris", "teeth", "tooth", "瞼", "まぶた", "睫", "まつげ", "眉", "瞳", "歯"];
+const PARTS: &[&str] = &[
+	"eyelid",
+	"eyelash",
+	"eyebrow",
+	"pupil",
+	"iris",
+	"teeth",
+	"tooth",
+	"瞼",
+	"まぶた",
+	"睫",
+	"まつげ",
+	"眉",
+	"瞳",
+	"歯",
+];
 
 /// 表情として選ばせる物だけを、よく使う順に並べる。口の形・まばたき・視線は、動きの側が使う。
 pub fn choosable_faces(presets: &[String]) -> Vec<String> {
@@ -358,11 +379,17 @@ pub fn choosable_faces(presets: &[String]) -> Vec<String> {
 		.filter_map(|name| {
 			let key = name.to_ascii_lowercase();
 			let plain = key.strip_prefix("vrc.").or_else(|| key.strip_prefix("vrc_")).unwrap_or(&key);
-			let automatic = matches!(plain, "a" | "i" | "u" | "e" | "o" | "aa" | "ih" | "ou" | "ee" | "oh" | "neutral" | "unknown")
-				|| PARTS.iter().any(|p| plain.contains(p))
+			let automatic = matches!(
+				plain,
+				"a" | "i" | "u" | "e" | "o" | "aa" | "ih" | "ou" | "ee" | "oh" | "neutral" | "unknown"
+			) || PARTS.iter().any(|p| plain.contains(p))
 				|| !plain.chars().any(char::is_alphanumeric)
 				|| ["--", "==", "__", "■", "▼"].iter().any(|p| plain.starts_with(p))
-				|| ["blink", "look", "v_", "viseme", "eyeblink", "jaw", "mouth", "tongue", "cheek", "brow", "nose", "eye"].iter().any(|p| plain.starts_with(p));
+				|| [
+					"blink", "look", "v_", "viseme", "eyeblink", "jaw", "mouth", "tongue", "cheek", "brow", "nose", "eye",
+				]
+				.iter()
+				.any(|p| plain.starts_with(p));
 			(!automatic).then(|| (FACES.iter().position(|(id, _, _)| *id == plain).unwrap_or(FACES.len()), name))
 		})
 		.collect();
@@ -440,21 +467,33 @@ const ROMAJI: &[(&str, &str, &str)] = &[
 /// `extra_tere1` を「照れ 1」、`kirakiraLoop` を「動くキラキラ」のように読む。分からない名前は、そのまま見せる。
 fn readable(key: &str, japanese: bool) -> Option<String> {
 	let still = key.strip_suffix("loop").unwrap_or(key);
-	let (before, after) = if still.len() == key.len() { ("", "") } else if japanese { ("動く", "") } else { ("", " (loop)") };
+	let (before, after) = if still.len() == key.len() {
+		("", "")
+	} else if japanese {
+		("動く", "")
+	} else {
+		("", " (loop)")
+	};
 	let key = still.trim_end_matches(['_', '-', '~', '～']);
 	let word = key.trim_end_matches(|c: char| c.is_ascii_digit());
 	let number = &key[word.len()..];
 	let last = word.trim_end_matches('_').rsplit('_').next()?;
 	let (_, ja, en) = ROMAJI.iter().find(|(id, _, _)| *id == last)?;
 	let name = if japanese { ja } else { en };
-	Some(if number.is_empty() { format!("{before}{name}{after}") } else { format!("{before}{name} {number}{after}") })
+	Some(if number.is_empty() {
+		format!("{before}{name}{after}")
+	} else {
+		format!("{before}{name} {number}{after}")
+	})
 }
 
 /// 選んだアバターの受け入れられるファイルか。
 pub fn is_avatar_file(path: &std::path::Path) -> bool {
-	path.extension()
-		.and_then(|e| e.to_str())
-		.is_some_and(|e| ["vrm", "unavatar", "unaa", "glb", "gltf"].iter().any(|known| e.eq_ignore_ascii_case(known)))
+	path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+		["vrm", "unavatar", "unaa", "glb", "gltf"]
+			.iter()
+			.any(|known| e.eq_ignore_ascii_case(known))
+	})
 }
 
 #[cfg(test)]
@@ -462,18 +501,29 @@ mod tests {
 	use super::*;
 
 	fn live(frames: u64) -> Live {
-		Live { motion_frames: frames, ..Live::default() }
+		Live {
+			motion_frames: frames,
+			..Live::default()
+		}
 	}
 
 	fn seen() -> Picture {
-		Picture { canvas: (8, 8), origin: (2, 1), size: (2, 4), rgba: vec![255; 32] }
+		Picture {
+			canvas: (8, 8),
+			origin: (2, 1),
+			size: (2, 4),
+			rgba: vec![255; 32],
+		}
 	}
 
 	#[test]
 	fn an_outfit_that_cannot_be_loaded_is_given_up_once() {
 		let (mut actor, now) = (Actor::default(), Instant::now());
 		actor.dress("vrm:b".into(), now);
-		let live = Live { outfit_failures: 1, ..Default::default() };
+		let live = Live {
+			outfit_failures: 1,
+			..Default::default()
+		};
 		assert!(actor.outfit_failed(&live) && actor.dressing(now).is_none());
 		actor.dress("vrm:c".into(), now);
 		assert!(!actor.outfit_failed(&live) && actor.dressing(now).is_some());
@@ -483,7 +533,10 @@ mod tests {
 	fn the_last_outfit_chosen_during_a_change_comes_next() {
 		let start = Instant::now();
 		let at = |s: u64| start + Duration::from_secs(s);
-		let wearing = |id: &str| Live { outfit: Some(id.into()), ..Live::default() };
+		let wearing = |id: &str| Live {
+			outfit: Some(id.into()),
+			..Live::default()
+		};
 		let mut actor = Actor::default();
 		actor.observe(READY, &wearing("base"), at(0));
 		assert_eq!(actor.dress("coat".into(), at(1)).as_deref(), Some("coat"));
@@ -535,7 +588,10 @@ mod tests {
 	fn a_shot_is_forgotten_when_the_camera_is_moved_by_hand() {
 		let start = Instant::now();
 		let at = |ms: u64| start + Duration::from_millis(ms);
-		let seen = |radius: f32| Live { camera: Some([0.0, 1.0, 0.0, 180.0, 3.0, radius, 63.0]), ..Live::default() };
+		let seen = |radius: f32| Live {
+			camera: Some([0.0, 1.0, 0.0, 180.0, 3.0, radius, 63.0]),
+			..Live::default()
+		};
 		let mut actor = Actor::default();
 		actor.choose_shot(Shot::Bust, at(0));
 		actor.observe(READY, &seen(3.0), at(200));
@@ -548,13 +604,34 @@ mod tests {
 
 	#[test]
 	fn only_real_faces_are_offered() {
-		let presets = ["aa", "Blink", "Angry", "lookUp", "happy", "ニコ", "neutral", "JawOpen", "mouthSmileLeft", "vrc_v_CH", "vrc_blink", "-----Eye-----", "=====", "LowerEyelid_Up", "下睫毛_丸", "extra_tere1"].map(String::from);
+		let presets = [
+			"aa",
+			"Blink",
+			"Angry",
+			"lookUp",
+			"happy",
+			"ニコ",
+			"neutral",
+			"JawOpen",
+			"mouthSmileLeft",
+			"vrc_v_CH",
+			"vrc_blink",
+			"-----Eye-----",
+			"=====",
+			"LowerEyelid_Up",
+			"下睫毛_丸",
+			"extra_tere1",
+		]
+		.map(String::from);
 		assert_eq!(choosable_faces(&presets), ["happy", "Angry", "ニコ", "extra_tere1"]);
 		assert_eq!(face_name("Joy", true), "にっこり");
 		assert_eq!(face_name("ニコ", false), "ニコ");
 		assert_eq!(face_name("Fcl_ALL_Surprised", true), "びっくり");
 		assert_eq!(face_name("smile_1", true), "笑顔 1");
-		assert_eq!((face_name("zito~", true), face_name("zito-Loop", true)), ("ジト目".into(), "動くジト目".into()));
+		assert_eq!(
+			(face_name("zito~", true), face_name("zito-Loop", true)),
+			("ジト目".into(), "動くジト目".into())
+		);
 		assert_eq!(face_name("loop", true), "loop");
 	}
 
@@ -562,8 +639,15 @@ mod tests {
 	fn a_pressed_accessory_shows_at_once_and_then_follows_the_stage() {
 		let start = Instant::now();
 		let at = |s: u64| start + Duration::from_secs(s);
-		let hat = |on| Prop { id: "Head=1".into(), on, ..Prop::default() };
-		let live = |on| Live { props: vec![hat(on)], ..Live::default() };
+		let hat = |on| Prop {
+			id: "Head=1".into(),
+			on,
+			..Prop::default()
+		};
+		let live = |on| Live {
+			props: vec![hat(on)],
+			..Live::default()
+		};
 		let mut actor = Actor::default();
 		actor.ask_prop("Head=1", true, start);
 		assert!(actor.wears(&hat(false), at(1)));

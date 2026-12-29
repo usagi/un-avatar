@@ -43,7 +43,11 @@ fn body(lowered: f32, turned: Quat, facing: f32) -> (UnaDocument, Vec<UnaSceneNo
 		add(&format!("{side}Hand"), Some(lower), from + along * 0.6);
 	}
 	doc.humanoid_profile = Some(profile);
-	doc.scene = Some(UnaSceneSnapshot { nodes: nodes.clone(), roots: vec![0], ..Default::default() });
+	doc.scene = Some(UnaSceneSnapshot {
+		nodes: nodes.clone(),
+		roots: vec![0],
+		..Default::default()
+	});
 	(doc, nodes)
 }
 
@@ -52,7 +56,9 @@ fn at(doc: &UnaDocument, name: &str) -> Vec3 {
 	let parents = scene_parent_indices(scene);
 	let node = doc.humanoid_profile.as_ref().unwrap().bone_node_indices[name];
 	let path = std::iter::successors(Some(node), |i| parents[*i]);
-	path.fold(Mat4::IDENTITY, |m, i| Mat4::from_cols_array(&scene.nodes[i].transform) * m).w_axis.truncate()
+	path.fold(Mat4::IDENTITY, |m, i| Mat4::from_cols_array(&scene.nodes[i].transform) * m)
+		.w_axis
+		.truncate()
 }
 
 /// 1コマ進める。
@@ -64,13 +70,22 @@ fn draw(clips: &mut Clips, doc: &mut UnaDocument, rest: &[UnaSceneNode], now: In
 }
 
 fn run(clips: &mut Clips, doc: &mut UnaDocument, rest: &[UnaSceneNode], from: Instant, seconds: f32) -> Instant {
-	(1..=(seconds * 60.) as u32).map(|i| from + Duration::from_secs_f32(i as f32 / 60.)).inspect(|now| draw(clips, doc, rest, *now)).last().unwrap()
+	(1..=(seconds * 60.) as u32)
+		.map(|i| from + Duration::from_secs_f32(i as f32 / 60.))
+		.inspect(|now| draw(clips, doc, rest, *now))
+		.last()
+		.unwrap()
 }
 
 #[test]
 fn a_wave_looks_the_same_whatever_way_the_avatar_was_made() {
 	let twist = Quat::from_euler(glam::EulerRot::XYZ, 0.7, -1.1, 0.4);
-	for (lowered, turned, facing) in [(0., Quat::IDENTITY, 0.), (40., twist, 0.), (0., twist, 180.), (30., Quat::IDENTITY, 90.)] {
+	for (lowered, turned, facing) in [
+		(0., Quat::IDENTITY, 0.),
+		(40., twist, 0.),
+		(0., twist, 180.),
+		(30., Quat::IDENTITY, 90.),
+	] {
 		let (mut doc, rest) = body(lowered, turned, facing);
 		let mut clips = Clips::default();
 		clips.play(Some("wave")).unwrap();
@@ -81,7 +96,10 @@ fn a_wave_looks_the_same_whatever_way_the_avatar_was_made() {
 		let (elbow, hand) = (back * at(&doc, "rightLowerArm"), back * at(&doc, "rightHand"));
 		// 右のひじは外側の下、手は、ひじの上。
 		assert!(elbow.x < -0.25 && elbow.y < 1.3 && elbow.z > 0.03, "{lowered} {facing} {elbow}");
-		assert!(hand.y > elbow.y + 0.25 && (hand.x - elbow.x).abs() < 0.15, "{lowered} {facing} {elbow} {hand}");
+		assert!(
+			hand.y > elbow.y + 0.25 && (hand.x - elbow.x).abs() < 0.15,
+			"{lowered} {facing} {elbow} {hand}"
+		);
 		let left = back * at(&doc, "leftHand");
 		let still = Vec3::new(0.1, 1.4, 0.) + Quat::from_rotation_z(-lowered.to_radians()) * Vec3::X * 0.6;
 		assert!((left - still).length() < 1e-3);
@@ -134,8 +152,15 @@ fn choosing_another_goes_over_without_dropping_the_arms() {
 }
 
 fn put(clips: &mut Clips, id: &str, clip: Clip, repeat: bool) {
-	let file = ClipFile { id: id.into(), path: "a.vrma".into(), repeat };
-	clips.files.push(Entry { file, stored: Stored::Ready(Arc::new(clip)) });
+	let file = ClipFile {
+		id: id.into(),
+		path: "a.vrma".into(),
+		repeat,
+	};
+	clips.files.push(Entry {
+		file,
+		stored: Stored::Ready(Arc::new(clip)),
+	});
 }
 
 #[test]
@@ -144,7 +169,16 @@ fn poses_stay_and_loops_close_their_seam() {
 	let turn = |z: f32| Quat::from_rotation_z(z.to_radians());
 	let arm = |times: Vec<f32>, values: Vec<Quat>| Clip {
 		seconds: *times.last().unwrap(),
-		bones: vec![BoneTrack { bone: 16, before: Quat::IDENTITY, track: Track { ease: Ease::Linear, times, values }, after: Quat::IDENTITY }],
+		bones: vec![BoneTrack {
+			bone: 16,
+			before: Quat::IDENTITY,
+			track: Track {
+				ease: Ease::Linear,
+				times,
+				values,
+			},
+			after: Quat::IDENTITY,
+		}],
 		..Default::default()
 	};
 	assert_eq!(HUMAN_BONES[16].0, "leftUpperArm");
@@ -176,10 +210,21 @@ fn poses_stay_and_loops_close_their_seam() {
 #[test]
 fn faces_rise_with_it_and_return() {
 	let (mut doc, rest) = body(0., Quat::IDENTITY, 0.);
-	doc.expression_weights.get_or_insert_default().preset_weights.insert("smile".into(), 0.2);
+	doc.expression_weights
+		.get_or_insert_default()
+		.preset_weights
+		.insert("smile".into(), 0.2);
 	let mut clips = Clips::default();
-	let track = |v: f32| Track { ease: Ease::Linear, times: vec![0., 1.], values: vec![v, v] };
-	let clip = Clip { seconds: 1., faces: vec![("smile".into(), track(1.)), ("wink".into(), track(0.5))], ..Default::default() };
+	let track = |v: f32| Track {
+		ease: Ease::Linear,
+		times: vec![0., 1.],
+		values: vec![v, v],
+	};
+	let clip = Clip {
+		seconds: 1.,
+		faces: vec![("smile".into(), track(1.)), ("wink".into(), track(0.5))],
+		..Default::default()
+	};
 	put(&mut clips, "face", clip, false);
 	clips.play(Some("face")).unwrap();
 	let start = Instant::now();
@@ -205,7 +250,11 @@ fn faces_rise_with_it_and_return() {
 #[test]
 fn a_missing_file_is_told_and_not_played() {
 	let mut clips = Clips::default();
-	clips.set_files(vec![ClipFile { id: "vrma:a".into(), path: "Z:/no such file.vrma".into(), repeat: false }]);
+	clips.set_files(vec![ClipFile {
+		id: "vrma:a".into(),
+		path: "Z:/no such file.vrma".into(),
+		repeat: false,
+	}]);
 	clips.play(Some("vrma:a")).unwrap();
 	while clips.failed().is_empty() {
 		clips.step(Instant::now());

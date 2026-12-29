@@ -18,7 +18,6 @@ mod options;
 mod pipeline_cache;
 mod post_process;
 mod preview;
-mod stage;
 mod received_shadow;
 #[cfg(windows)]
 mod renderer_tray;
@@ -28,6 +27,7 @@ mod shader_validation;
 mod skin_tone;
 #[cfg(windows)]
 mod spout;
+mod stage;
 mod texture_pipeline;
 #[cfg(windows)]
 mod windows_identity;
@@ -673,7 +673,11 @@ enum RendererControlEvent {
 		path: std::path::PathBuf,
 		result: CommandResultSlot,
 	},
-	RefreshFit { set_id: String, model: String, result: CommandResultSlot },
+	RefreshFit {
+		set_id: String,
+		model: String,
+		result: CommandResultSlot,
+	},
 	SetWardrobe {
 		set_id: String,
 		result: CommandResultSlot,
@@ -794,20 +798,33 @@ enum RendererControlEvent {
 	SetApplyVmcRootTranslation {
 		enabled: bool,
 	},
-	ReloadArmPose { pose: Option<un_avatar_core::ArmPose> },
+	ReloadArmPose {
+		pose: Option<un_avatar_core::ArmPose>,
+	},
 	/// 本物の入力に合わせて、手元に出す仮の機器。
-	SetInputDevices { devices: un_avatar_core::InputDevices },
+	SetInputDevices {
+		devices: un_avatar_core::InputDevices,
+	},
 	/// 本物の入力には触らず、使っている様子をしばらく見せる。
 	TryInputDevices,
 	ReloadLipSync,
 	/// 手の合図で、アバターの表情を変えるか。
-	SetHandSigns { enabled: bool },
+	SetHandSigns {
+		enabled: bool,
+	},
 	/// 動きが届かない間の待ち姿。
-	SetIdle { enabled: bool },
+	SetIdle {
+		enabled: bool,
+	},
 	/// ポーズやダンスのファイルの一覧。
-	SetMotionClips { clips: Vec<ClipFile> },
+	SetMotionClips {
+		clips: Vec<ClipFile>,
+	},
 	/// ポーズや短い動きを始める。いまの物をもう一度か、`None` なら止める。
-	PlayMotion { id: Option<String>, result: CommandResultSlot },
+	PlayMotion {
+		id: Option<String>,
+		result: CommandResultSlot,
+	},
 	/// 旧 IPC 互換の primary motion source 更新。現在の姿勢適用は key 単位の後着優先。
 	SetPrimaryMotionSource {
 		source: crate::options::PrimaryMotionSource,
@@ -953,7 +970,10 @@ enum RendererControlCommand {
 	SetCameraShot {
 		shot: preview::CameraShot,
 	},
-	RefreshFit { set_id: String, model: String },
+	RefreshFit {
+		set_id: String,
+		model: String,
+	},
 	SetWardrobe {
 		set_id: String,
 	},
@@ -1075,18 +1095,28 @@ enum RendererControlCommand {
 	SetApplyVmcRootTranslation {
 		enabled: bool,
 	},
-	ReloadArmPose { pose: Option<un_avatar_core::ArmPose> },
+	ReloadArmPose {
+		pose: Option<un_avatar_core::ArmPose>,
+	},
 	/// 本物の入力に合わせて、手元に出す仮の機器。
-	SetInputDevices { devices: un_avatar_core::InputDevices },
+	SetInputDevices {
+		devices: un_avatar_core::InputDevices,
+	},
 	/// 本物の入力には触らず、使っている様子をしばらく見せる。
 	TryInputDevices,
 	ReloadLipSync,
 	/// 手の合図で、アバターの表情を変えるか。
-	SetHandSigns { enabled: bool },
+	SetHandSigns {
+		enabled: bool,
+	},
 	/// 動きが届かない間の待ち姿。
-	SetIdle { enabled: bool },
+	SetIdle {
+		enabled: bool,
+	},
 	/// ポーズやダンスのファイルの一覧。
-	SetMotionClips { clips: Vec<ClipFile> },
+	SetMotionClips {
+		clips: Vec<ClipFile>,
+	},
 	/// ポーズや短い動きを始める。いまの物をもう一度か、`None` なら止める。
 	PlayMotion {
 		#[serde(default)]
@@ -1272,7 +1302,11 @@ impl RendererControlCommand {
 				width,
 				height,
 			},
-			Self::SetPreview { max_width, max_height, interval_ms } => RendererControlEvent::SetPreview {
+			Self::SetPreview {
+				max_width,
+				max_height,
+				interval_ms,
+			} => RendererControlEvent::SetPreview {
 				request: preview::PreviewRequest::new(max_width, max_height, interval_ms),
 			},
 			Self::SetCameraShot { .. } => unreachable!("SetCameraShot は runtime_control_response で個別に処理する"),
@@ -2941,7 +2975,11 @@ impl AvatarApp {
 			}
 		}
 		if let Some(rev) = self.stage.pending.take() {
-			if let Some(image) = image && !dressing && shows_avatar && request == Some(rev) {
+			if let Some(image) = image
+				&& !dressing
+				&& shows_avatar
+				&& request == Some(rev)
+			{
 				self.stage.finish(rev, image);
 			}
 			if self.preview_lease.is_none() {
@@ -2949,7 +2987,9 @@ impl AvatarApp {
 			}
 			return;
 		}
-		if let Some(image) = image && self.preview_lease.is_some() {
+		if let Some(image) = image
+			&& self.preview_lease.is_some()
+		{
 			if self.preview_publisher.is_none()
 				&& let Some(base) = &self.opts.runtime_bus_key
 			{
@@ -2972,7 +3012,9 @@ impl AvatarApp {
 			if gpu.preview_pending() {
 				self.stage.pending = Some(rev);
 			}
-		} else if let Some(lease) = &mut self.preview_lease && lease.take_turn(now) {
+		} else if let Some(lease) = &mut self.preview_lease
+			&& lease.take_turn(now)
+		{
 			gpu.begin_preview((lease.request.max_width, lease.request.max_height));
 		} else if self.preview_lease.is_none() && need_portrait && image_missing && shows_avatar {
 			gpu.begin_preview((256, 256));
@@ -3311,15 +3353,28 @@ impl AvatarApp {
 		let (made, held) = (gpu.take_motion_signs(), gpu.held_motion_signs());
 		let bound = |name: &str| {
 			let by = |kind: &WardrobeBindingKind, binding: &str| *kind == WardrobeBindingKind::Sign && binding == name;
-			self.opts.wardrobe_bindings.iter().any(|b| by(&b.kind, &b.binding)) || self.opts.animator_bindings.iter().any(|b| by(&b.kind, &b.binding))
+			self.opts.wardrobe_bindings.iter().any(|b| by(&b.kind, &b.binding))
+				|| self.opts.animator_bindings.iter().any(|b| by(&b.kind, &b.binding))
 		};
 		let resting = held.iter().any(|name| bound(name));
 		if let Some(gpu) = self.gpu.as_mut() {
 			gpu.rest_hand_signs(resting);
 		}
 		for name in made {
-			let outfits: Vec<_> = self.opts.wardrobe_bindings.iter().filter(|b| b.kind == WardrobeBindingKind::Sign && b.binding == name).map(|b| b.set_id.clone()).collect();
-			let actions: Vec<_> = self.opts.animator_bindings.iter().filter(|b| b.kind == WardrobeBindingKind::Sign && b.binding == name).map(|b| b.action_id.clone()).collect();
+			let outfits: Vec<_> = self
+				.opts
+				.wardrobe_bindings
+				.iter()
+				.filter(|b| b.kind == WardrobeBindingKind::Sign && b.binding == name)
+				.map(|b| b.set_id.clone())
+				.collect();
+			let actions: Vec<_> = self
+				.opts
+				.animator_bindings
+				.iter()
+				.filter(|b| b.kind == WardrobeBindingKind::Sign && b.binding == name)
+				.map(|b| b.action_id.clone())
+				.collect();
 			for set_id in outfits {
 				self.start_wardrobe_transition(set_id, Arc::new(Mutex::new(None)));
 			}
@@ -3333,7 +3388,10 @@ impl AvatarApp {
 				}
 			}
 		}
-		let ended = self.sign_face.as_ref().is_some_and(|s| !held.contains(&s.sign) && s.since.elapsed() >= SIGN_FACE_LEAST);
+		let ended = self
+			.sign_face
+			.as_ref()
+			.is_some_and(|s| !held.contains(&s.sign) && s.since.elapsed() >= SIGN_FACE_LEAST);
 		if ended && let Some(shown) = self.sign_face.take() {
 			// 途中で人が選び直した顔は、そのまま残す。
 			if self.chosen_face == shown.face
@@ -3351,7 +3409,12 @@ impl AvatarApp {
 			_ => self.chosen_face.clone(),
 		};
 		self.choose_face(Some(face.to_string()))?;
-		self.sign_face = Some(SignFace { sign, face: self.chosen_face.clone(), before, since: Instant::now() });
+		self.sign_face = Some(SignFace {
+			sign,
+			face: self.chosen_face.clone(),
+			before,
+			since: Instant::now(),
+		});
 		Ok(())
 	}
 
@@ -3371,14 +3434,20 @@ impl AvatarApp {
 			return Ok(());
 		}
 		if let Some(name) = action_id.strip_prefix("burst:") {
-			let (_, kind) = gpu::bursts::BURSTS.into_iter().find(|(n, _)| *n == name).ok_or_else(|| format!("unknown burst `{name}`"))?;
+			let (_, kind) = gpu::bursts::BURSTS
+				.into_iter()
+				.find(|(n, _)| *n == name)
+				.ok_or_else(|| format!("unknown burst `{name}`"))?;
 			self.gpu.as_mut().ok_or("renderer is not initialized")?.burst(kind);
 			self.request_redraw();
 			return Ok(());
 		}
 		// The same key again lets the face follow the motion.
 		if let Some(name) = action_id.strip_prefix("face:") {
-			let name = self.gpu.as_ref().map_or(name.to_string(), |gpu| gpu.own_face_name(name.to_string()));
+			let name = self
+				.gpu
+				.as_ref()
+				.map_or(name.to_string(), |gpu| gpu.own_face_name(name.to_string()));
 			let next = (!name.is_empty() && self.chosen_face.as_deref() != Some(name.as_str())).then_some(name);
 			return self.choose_face(next);
 		}
@@ -3474,19 +3543,27 @@ impl AvatarApp {
 		if set_id == OUTFIT_BASE {
 			return self.opts.gltf_path.clone();
 		}
-		self.opts.outfit_models.iter().find(|model| model.id == set_id).map(|model| model.path.clone())
+		self.opts
+			.outfit_models
+			.iter()
+			.find(|model| model.id == set_id)
+			.map(|model| model.path.clone())
 	}
 
 	/// 起動時に着る衣装。覚えた衣装が一覧から消えていれば、最初のモデル。
 	fn first_outfit_model(&self) -> String {
 		let kept = model_loader::normalize_wardrobe_set_id(self.opts.wardrobe_set.as_deref());
-		kept.filter(|id| self.outfit_model_path(id).is_some()).unwrap_or(OUTFIT_BASE).to_string()
+		kept.filter(|id| self.outfit_model_path(id).is_some())
+			.unwrap_or(OUTFIT_BASE)
+			.to_string()
 	}
 
 	/// 次の衣装を裏で読み込む。頼みは受けた時点で返し、着替えは読み込みが済んでから始める。
 	fn load_outfit_model(&mut self, set_id: &str) -> Result<(), String> {
 		let set_id = model_loader::normalize_wardrobe_set_id(Some(set_id)).unwrap_or(OUTFIT_BASE);
-		let path = self.outfit_model_path(set_id).ok_or_else(|| format!("outfit `{set_id}` not found"))?;
+		let path = self
+			.outfit_model_path(set_id)
+			.ok_or_else(|| format!("outfit `{set_id}` not found"))?;
 		let gpu = self.gpu.as_ref().ok_or("renderer is not initialized")?;
 		if self.startup_pending_document {
 			return Err("the avatar is still loading".to_string());
@@ -3518,7 +3595,10 @@ impl AvatarApp {
 				let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load))
 					.unwrap_or_else(|_| Err("outfit load panicked".to_string()))
 					.map_err(|e| format!("{}: {e}", path.display()));
-				eprintln!("un-avatar-renderer: outfit loaded in {:.0} ms", started.elapsed().as_secs_f64() * 1000.0);
+				eprintln!(
+					"un-avatar-renderer: outfit loaded in {:.0} ms",
+					started.elapsed().as_secs_f64() * 1000.0
+				);
 				let _ = proxy.send_event(RendererControlEvent::OutfitLoaded { turn, result });
 			})
 			.map_err(|e| format!("spawn outfit loader failed: {e}"))?;
@@ -3538,7 +3618,9 @@ impl AvatarApp {
 		};
 		if let Some(next) = self.next_outfit.take() {
 			// もう要らない1着。手放すのに時間がかかるので、裏で済ませる。
-			let _ = thread::Builder::new().name("un-avatar-outfit-drop".to_string()).spawn(move || drop(result));
+			let _ = thread::Builder::new()
+				.name("un-avatar-outfit-drop".to_string())
+				.spawn(move || drop(result));
 			return self.start_wardrobe_transition(next, Arc::new(Mutex::new(None)));
 		}
 		match result {
@@ -5806,7 +5888,9 @@ impl ApplicationHandler<RendererControlEvent> for AvatarApp {
 	}
 
 	fn device_event(&mut self, _: &ActiveEventLoop, _: winit::event::DeviceId, event: DeviceEvent) {
-		let Some(devices) = self.gpu.as_mut().map(|gpu| &mut gpu.devices).filter(|d| d.listens()) else { return };
+		let Some(devices) = self.gpu.as_mut().map(|gpu| &mut gpu.devices).filter(|d| d.listens()) else {
+			return;
+		};
 		match event {
 			DeviceEvent::Key(key) => {
 				if let PhysicalKey::Code(code) = key.physical_key {
@@ -5815,7 +5899,9 @@ impl ApplicationHandler<RendererControlEvent> for AvatarApp {
 			}
 			DeviceEvent::MouseMotion { delta } => devices.mouse_moved(delta),
 			DeviceEvent::Button { button, state } => devices.mouse_button(button, state == ElementState::Pressed),
-			DeviceEvent::MouseWheel { delta: MouseScrollDelta::LineDelta(_, turns) } => devices.wheel(turns),
+			DeviceEvent::MouseWheel {
+				delta: MouseScrollDelta::LineDelta(_, turns),
+			} => devices.wheel(turns),
 			_ => {}
 		}
 	}
@@ -6078,9 +6164,17 @@ impl ApplicationHandler<RendererControlEvent> for AvatarApp {
 			}
 			RendererControlEvent::RefreshFit { set_id, model, result } => {
 				let outcome = match self.gpu.as_mut() {
-					Some(gpu) if self.wardrobe_transition.is_none() && !set_id.trim().is_empty()
-						&& wardrobe_set_request_matches_active(gpu.active_wardrobe_set().as_deref(), gpu.base_wardrobe_set().as_deref(), &set_id) =>
-						gpu.refresh_fit(&set_id, &model),
+					Some(gpu)
+						if self.wardrobe_transition.is_none()
+							&& !set_id.trim().is_empty()
+							&& wardrobe_set_request_matches_active(
+								gpu.active_wardrobe_set().as_deref(),
+								gpu.base_wardrobe_set().as_deref(),
+								&set_id,
+							) =>
+					{
+						gpu.refresh_fit(&set_id, &model)
+					}
 					_ => Err("fitting target no longer active".into()),
 				};
 				if let Ok(mut guard) = result.lock() {
@@ -7339,7 +7433,10 @@ fn wardrobe_hotkey_thread(
 					active.push(registration);
 				}
 				Err(error) => {
-					eprintln!("un-avatar-renderer: register global hotkey `{}` failed: {error}", registration.shortcut);
+					eprintln!(
+						"un-avatar-renderer: register global hotkey `{}` failed: {error}",
+						registration.shortcut
+					);
 					taken.push(registration.shortcut);
 				}
 			}
@@ -8716,7 +8813,11 @@ fn runtime_control_response(command: &str, proxy: &EventLoopProxy<RendererContro
 		Ok(RendererControlCommand::DumpRuntimeState { path, morphs_only }) => dispatch_dump_runtime_state_command(proxy, path, morphs_only),
 		Ok(RendererControlCommand::RefreshFit { set_id, model }) => {
 			let result: CommandResultSlot = Arc::new(Mutex::new(None));
-			let event = RendererControlEvent::RefreshFit { set_id, model, result: Arc::clone(&result) };
+			let event = RendererControlEvent::RefreshFit {
+				set_id,
+				model,
+				result: Arc::clone(&result),
+			};
 			if proxy.send_event(event).is_err() {
 				return "err event-loop-closed".into();
 			}
@@ -8838,7 +8939,13 @@ fn dispatch_set_parameter_command(proxy: &EventLoopProxy<RendererControlEvent>, 
 
 fn dispatch_play_motion_command(proxy: &EventLoopProxy<RendererControlEvent>, id: Option<String>) -> String {
 	let result: CommandResultSlot = Arc::new(Mutex::new(None));
-	if proxy.send_event(RendererControlEvent::PlayMotion { id, result: Arc::clone(&result) }).is_err() {
+	if proxy
+		.send_event(RendererControlEvent::PlayMotion {
+			id,
+			result: Arc::clone(&result),
+		})
+		.is_err()
+	{
 		return "err event-loop-closed".to_string();
 	}
 	wait_command_result(result, Duration::from_secs(2), "play_motion")
@@ -8846,7 +8953,10 @@ fn dispatch_play_motion_command(proxy: &EventLoopProxy<RendererControlEvent>, id
 
 fn dispatch_set_camera_shot_command(proxy: &EventLoopProxy<RendererControlEvent>, shot: preview::CameraShot) -> String {
 	let result: CommandResultSlot = Arc::new(Mutex::new(None));
-	let event = RendererControlEvent::SetCameraShot { shot, result: Arc::clone(&result) };
+	let event = RendererControlEvent::SetCameraShot {
+		shot,
+		result: Arc::clone(&result),
+	};
 	if proxy.send_event(event).is_err() {
 		return "err event-loop-closed".to_string();
 	}
@@ -9288,7 +9398,8 @@ fn fitting_proof(path: PathBuf, outfit: String, model: String) -> Result<(), Str
 			return Ok(());
 		}
 		input.read_exact(&mut request[1..]).map_err(io)?;
-		let [yaw, x, y, level, reload, track, px, py, pz] = std::array::from_fn(|i| f32::from_le_bytes(request[i * 4..i * 4 + 4].try_into().unwrap()));
+		let [yaw, x, y, level, reload, track, px, py, pz] =
+			std::array::from_fn(|i| f32::from_le_bytes(request[i * 4..i * 4 + 4].try_into().unwrap()));
 		if !matches!(level, 1. | 2. | 4. | 6.) || !(-360. ..=360.).contains(&yaw) || !(-4. ..=4.).contains(&x) || !(0. ..=1.).contains(&y) {
 			return Err("invalid lens".into());
 		}
@@ -9345,8 +9456,14 @@ pub fn run_cli() -> Result<(), RunError> {
 	let mut args = std::env::args_os().skip(1);
 	if args.next().as_deref() == Some(std::ffi::OsStr::new("--fitting-proof")) {
 		let path = args.next().ok_or_else(|| RunError::EventLoop("missing model".into()))?;
-		let id = args.next().and_then(|s|s.into_string().ok()).ok_or_else(|| RunError::EventLoop("missing outfit".into()))?;
-		let model = args.next().and_then(|s|s.into_string().ok()).ok_or_else(|| RunError::EventLoop("missing model key".into()))?;
+		let id = args
+			.next()
+			.and_then(|s| s.into_string().ok())
+			.ok_or_else(|| RunError::EventLoop("missing outfit".into()))?;
+		let model = args
+			.next()
+			.and_then(|s| s.into_string().ok())
+			.ok_or_else(|| RunError::EventLoop("missing model key".into()))?;
 		return fitting_proof(path.into(), id, model).map_err(RunError::EventLoop);
 	}
 	#[derive(Parser, Debug)]
@@ -12079,7 +12196,7 @@ mod tests {
 
 	#[test]
 	fn portrait_is_square_and_uses_top_of_cropped_avatar() {
-		use super::{portrait_pixels,preview};
+		use super::{portrait_pixels, preview};
 		let mut img = preview::PreviewImage::crop((0, 0), &[], 0, false);
 		assert!(portrait_pixels(&img).is_none());
 		img.size = (2, 4);

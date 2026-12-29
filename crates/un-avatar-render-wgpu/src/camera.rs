@@ -71,7 +71,8 @@ impl OrbitCamera {
 	}
 
 	pub(crate) fn zoom(&mut self, wheel_positive_units: f32) {
-		self.radius = (self.radius * (-wheel_positive_units * unuit::controls::ZOOM_PER_NOTCH).exp()).clamp(Self::MIN_RADIUS, Self::MAX_RADIUS);
+		self.radius =
+			(self.radius * (-wheel_positive_units * unuit::controls::ZOOM_PER_NOTCH).exp()).clamp(Self::MIN_RADIUS, Self::MAX_RADIUS);
 	}
 
 	/// カメラから見た right/up 方向に target を平行移動（パン）する。
@@ -160,7 +161,11 @@ impl OrbitCamera {
 
 	/// 高さ `bottom..top` が画面の縦に収まる距離まで寄る。向きの左右はそのまま、上下は正面へ戻す。
 	pub(crate) fn frame_heights(&mut self, x: f32, z: f32, (bottom, top): (f32, f32), aspect_wh: f32) {
-		let aspect = if aspect_wh.is_finite() { aspect_wh.clamp(0.25, 4.0) } else { 16.0 / 9.0 };
+		let aspect = if aspect_wh.is_finite() {
+			aspect_wh.clamp(0.25, 4.0)
+		} else {
+			16.0 / 9.0
+		};
 		let half_diagonal = (self.diagonal_fov_deg.to_radians() * 0.5).tan();
 		let half_vertical = (half_diagonal / (1.0 + aspect * aspect).sqrt()).max(1e-3);
 		self.target = Vec3::new(x, (bottom + top) * 0.5, z);
@@ -204,18 +209,18 @@ mod tests {
 		let aspect = 16.0 / 9.0;
 		let fov = DEFAULT_DIAGONAL_FOV_DEG;
 
-		let pika = OrbitCamera::framed_for_bounds(Vec3::new(-0.08, 0.0, -0.05), Vec3::new(0.08, 0.18, 0.05), aspect, fov)
-			.expect("pika bounds");
+		let pika =
+			OrbitCamera::framed_for_bounds(Vec3::new(-0.08, 0.0, -0.05), Vec3::new(0.08, 0.18, 0.05), aspect, fov).expect("pika bounds");
 		assert!((pika.target.y - 0.18 * 0.54).abs() < 1e-4);
 		assert!(pika.radius > 0.25 && pika.radius < 0.55, "pika r={}", pika.radius);
 
-		let rabbit = OrbitCamera::framed_for_bounds(Vec3::new(-0.35, 0.0, -0.15), Vec3::new(0.35, 0.70, 0.15), aspect, fov)
-			.expect("rabbit bounds");
+		let rabbit =
+			OrbitCamera::framed_for_bounds(Vec3::new(-0.35, 0.0, -0.15), Vec3::new(0.35, 0.70, 0.15), aspect, fov).expect("rabbit bounds");
 		assert!((rabbit.target.y - 0.70 * 0.54).abs() < 1e-4);
 		assert!(rabbit.radius > 1.1 && rabbit.radius < 1.8, "rabbit r={}", rabbit.radius);
 
-		let human = OrbitCamera::framed_for_bounds(Vec3::new(-0.80, 0.0, -0.20), Vec3::new(0.80, 1.60, 0.20), aspect, fov)
-			.expect("human bounds");
+		let human =
+			OrbitCamera::framed_for_bounds(Vec3::new(-0.80, 0.0, -0.20), Vec3::new(0.80, 1.60, 0.20), aspect, fov).expect("human bounds");
 		assert!((human.target.y - 1.60 * 0.54).abs() < 1e-4);
 		assert!(human.radius > 2.6 && human.radius < 3.8, "human r={}", human.radius);
 

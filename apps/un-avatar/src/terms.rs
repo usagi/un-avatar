@@ -53,7 +53,10 @@ pub struct Terms {
 /// glTF の JSON から読む。VRM でなければ `None`。
 pub fn read(json: &Value) -> Option<Terms> {
 	let extensions = json.get("extensions")?;
-	extensions.pointer("/VRMC_vrm/meta").map(vrm1).or_else(|| extensions.pointer("/VRM/meta").map(vrm0))
+	extensions
+		.pointer("/VRMC_vrm/meta")
+		.map(vrm1)
+		.or_else(|| extensions.pointer("/VRM/meta").map(vrm0))
 }
 
 fn text(meta: &Value, key: &str) -> String {
@@ -93,13 +96,21 @@ fn vrm0(meta: &Value) -> Terms {
 		business: allowed("commercialUssageName").map(|yes| if yes { Business::Yes } else { Business::No }),
 		credit: open.then_some(license != "CC0"),
 		change,
-		redistribute: if license == "Redistribution_Prohibited" { Some(false) } else { open.then_some(true) },
+		redistribute: if license == "Redistribution_Prohibited" {
+			Some(false)
+		} else {
+			open.then_some(true)
+		},
 		refused: [("violentUssageName", Content::Violent), ("sexualUssageName", Content::Sexual)]
 			.into_iter()
 			.filter(|(key, _)| allowed(key) == Some(false))
 			.map(|(_, content)| content)
 			.collect(),
-		license: if open { license.replace("CC_BY", "CC BY").replace('_', "-") } else { String::new() },
+		license: if open {
+			license.replace("CC_BY", "CC BY").replace('_', "-")
+		} else {
+			String::new()
+		},
 		links: links(meta, &["otherPermissionUrl", "otherLicenseUrl"]),
 	}
 }
@@ -109,7 +120,13 @@ fn vrm1(meta: &Value) -> Terms {
 	let allowed = |key: &str| meta.get(key).and_then(Value::as_bool).unwrap_or(false);
 	let authors = meta.get("authors").and_then(Value::as_array).into_iter().flatten();
 	Terms {
-		author: authors.filter_map(Value::as_str).collect::<Vec<_>>().join(", ").chars().take(300).collect(),
+		author: authors
+			.filter_map(Value::as_str)
+			.collect::<Vec<_>>()
+			.join(", ")
+			.chars()
+			.take(300)
+			.collect(),
 		contact: text(meta, "contactInformation"),
 		who: Some(match text(meta, "avatarPermission").as_str() {
 			"everyone" => Who::Everyone,
@@ -155,9 +172,18 @@ mod tests {
 			"commercialUssageName": "Allow", "licenseName": "CC_BY_NC_ND", "otherLicenseUrl": "https://example.com/a",
 		}}}}))
 		.unwrap();
-		assert_eq!((old.author.as_str(), old.who, old.business), ("A B", Some(Who::Permitted), Some(Business::Yes)));
-		assert_eq!((old.license.as_str(), old.credit, old.change), ("CC BY-NC-ND", Some(true), Some(Change::Keep)));
-		assert_eq!((old.refused, old.links), (vec![Content::Violent], vec!["https://example.com/a".to_string()]));
+		assert_eq!(
+			(old.author.as_str(), old.who, old.business),
+			("A B", Some(Who::Permitted), Some(Business::Yes))
+		);
+		assert_eq!(
+			(old.license.as_str(), old.credit, old.change),
+			("CC BY-NC-ND", Some(true), Some(Change::Keep))
+		);
+		assert_eq!(
+			(old.refused, old.links),
+			(vec![Content::Violent], vec!["https://example.com/a".to_string()])
+		);
 		let kept = read(&json!({"extensions": {"VRM": {"meta": {"licenseName": "Redistribution_Prohibited"}}}})).unwrap();
 		assert_eq!((kept.redistribute, kept.credit, kept.who), (Some(false), None, None));
 
@@ -165,8 +191,14 @@ mod tests {
 			"authors": ["A", "B"], "commercialUsage": "personalProfit", "modification": "allowModification", "allowPoliticalOrReligiousUsage": true,
 		}}}}))
 		.unwrap();
-		assert_eq!((new.author.as_str(), new.who, new.business), ("A, B", Some(Who::Author), Some(Business::Personal)));
-		assert_eq!((new.credit, new.change, new.redistribute), (Some(true), Some(Change::Keep), Some(false)));
+		assert_eq!(
+			(new.author.as_str(), new.who, new.business),
+			("A, B", Some(Who::Author), Some(Business::Personal))
+		);
+		assert_eq!(
+			(new.credit, new.change, new.redistribute),
+			(Some(true), Some(Change::Keep), Some(false))
+		);
 		assert_eq!(new.refused, [Content::Violent, Content::Sexual, Content::Hateful]);
 		assert_eq!(read(&json!({"asset": {"version": "2.0"}})), None);
 	}

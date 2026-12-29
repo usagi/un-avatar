@@ -89,7 +89,13 @@ impl Bursts {
 				// 胸の両わきから、ふわりと上がる。
 				Burst::Hearts => {
 					let x = x.signum() * (0.25 + 0.75 * x.abs());
-					(place(x, y * 0.9 - 1.1, z), Vec3::Y * self.random(0.45, 0.85), (0.1, 0.21), (1.8, 2.8), 0.9)
+					(
+						place(x, y * 0.9 - 1.1, z),
+						Vec3::Y * self.random(0.45, 0.85),
+						(0.1, 0.21),
+						(1.8, 2.8),
+						0.9,
+					)
 				}
 				// 頭の後ろから四方へ弾け、落ちる。
 				Burst::Stars => {
@@ -99,11 +105,24 @@ impl Bursts {
 				// 体のまわりで瞬く。
 				Burst::Sparkles => (place(x * 1.1, y * 2. - 1.4, z), Vec3::Y * 0.06, (0.14, 0.36), (0.6, 1.1), 1.2),
 				// 頭より上から降る。
-				Burst::Confetti => (place(x * 1.6, 0.9 + y * 0.9, z), Vec3::Y * -self.random(0.6, 1.1), (0.05, 0.085), (2.6, 3.6), 0.5),
+				Burst::Confetti => (
+					place(x * 1.6, 0.9 + y * 0.9, z),
+					Vec3::Y * -self.random(0.6, 1.1),
+					(0.05, 0.085),
+					(2.6, 3.6),
+					0.5,
+				),
 			};
 			let color = match kind {
 				Burst::Confetti => {
-					const PAPER: [[f32; 3]; 6] = [[1., 0.1, 0.2], [1., 0.5, 0.02], [1., 0.85, 0.05], [0.1, 0.75, 0.25], [0.05, 0.45, 1.], [0.75, 0.2, 0.9]];
+					const PAPER: [[f32; 3]; 6] = [
+						[1., 0.1, 0.2],
+						[1., 0.5, 0.02],
+						[1., 0.85, 0.05],
+						[0.1, 0.75, 0.25],
+						[0.05, 0.45, 1.],
+						[0.75, 0.2, 0.9],
+					];
 					PAPER[(self.random(0., 6.) as usize).min(5)]
 				}
 				_ => [self.random(0.82, 1.); 3],
@@ -115,7 +134,11 @@ impl Bursts {
 				size: self.random(size.0, size.1) * u,
 				color,
 				turn: if kind == Burst::Hearts { self.random(-0.35, 0.35) } else { angle },
-				spin: if kind == Burst::Stars { self.random(-3., 3.) } else { self.random(-7., 7.) },
+				spin: if kind == Burst::Stars {
+					self.random(-3., 3.)
+				} else {
+					self.random(-7., 7.)
+				},
 				phase: self.random(0., TAU),
 				age: -self.random(0., wait),
 				life: self.random(life.0, life.1),
@@ -159,7 +182,12 @@ impl Bursts {
 					(half * shine, half * shine, 0., 1.)
 				}
 				// 紙がひるがえると、細く見える。
-				Burst::Confetti => (half, half * 1.5 * (s.age * s.spin + s.phase).cos(), s.turn + s.age * s.spin * 0.2, fade),
+				Burst::Confetti => (
+					half,
+					half * 1.5 * (s.age * s.spin + s.phase).cos(),
+					s.turn + s.age * s.spin * 0.2,
+					fade,
+				),
 				Burst::Hearts => (half * pop, half * pop, s.turn + (s.age * 3. + s.phase).sin() * 0.15, fade),
 				Burst::Stars => (half * pop, half * pop, s.turn, fade),
 			};

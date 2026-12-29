@@ -53,16 +53,18 @@ impl TrayController {
 			return;
 		}
 		let menu = Menu::new();
-		let show_label = if i18n.is_japanese() { "U.N. Avatar を表示" } else { "Show U.N. Avatar" };
+		let show_label = if i18n.is_japanese() {
+			"U.N. Avatar を表示"
+		} else {
+			"Show U.N. Avatar"
+		};
 		let quit_label = if i18n.is_japanese() { "終了" } else { "Quit" };
 		let _ = menu.append(&MenuItem::with_id("una.show", show_label, true, None));
 		let _ = menu.append(&MenuItem::with_id("una.stop_all", i18n.tr(Msg::AppStopAll), true, None));
 		let _ = menu.append(&PredefinedMenuItem::separator());
 		let _ = menu.append(&MenuItem::with_id("una.quit", quit_label, true, None));
 
-		let mut builder = TrayIconBuilder::new()
-			.with_menu(Box::new(menu))
-			.with_tooltip("U.N. Avatar");
+		let mut builder = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("U.N. Avatar");
 		if let Some(art) = brand {
 			if let Ok(img) = TrayIconImage::from_rgba(art.rgba.clone(), art.width as u32, art.height as u32) {
 				builder = builder.with_icon(img);

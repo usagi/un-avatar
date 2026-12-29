@@ -98,12 +98,21 @@ impl Clips {
 	pub fn set_files(&mut self, files: Vec<ClipFile>) {
 		let mut old = std::mem::take(&mut self.files);
 		for file in files {
-			let entry = match old.iter().position(|e| e.file.id == file.id && e.file.path == file.path && !matches!(e.stored, Stored::Failed)) {
-				Some(at) => Entry { stored: old.swap_remove(at).stored, file },
+			let entry = match old
+				.iter()
+				.position(|e| e.file.id == file.id && e.file.path == file.path && !matches!(e.stored, Stored::Failed))
+			{
+				Some(at) => Entry {
+					stored: old.swap_remove(at).stored,
+					file,
+				},
 				None => {
 					let path = file.path.clone();
 					let read = std::thread::spawn(move || load(&path).map_err(|e| e.to_string()));
-					Entry { file, stored: Stored::Loading(read) }
+					Entry {
+						file,
+						stored: Stored::Loading(read),
+					}
 				}
 			};
 			if let Some(layer) = self.layers.iter_mut().find(|l| l.id == entry.file.id) {
@@ -120,11 +129,17 @@ impl Clips {
 
 	/// 読めなかった動きの ID。
 	pub fn failed(&self) -> Vec<String> {
-		self.files.iter().filter(|e| matches!(e.stored, Stored::Failed)).map(|e| e.file.id.clone()).collect()
+		self.files
+			.iter()
+			.filter(|e| matches!(e.stored, Stored::Failed))
+			.map(|e| e.file.id.clone())
+			.collect()
 	}
 
 	pub fn playing(&self) -> Option<&str> {
-		self.wanted.as_deref().or_else(|| self.layers.iter().rev().find(|l| l.leave.is_none()).map(|l| l.id.as_str()))
+		self.wanted
+			.as_deref()
+			.or_else(|| self.layers.iter().rev().find(|l| l.leave.is_none()).map(|l| l.id.as_str()))
 	}
 
 	fn stop(&mut self, id: &str) {
@@ -147,7 +162,11 @@ impl Clips {
 			self.start(id, clip, false);
 			return Ok(());
 		}
-		let entry = self.files.iter().find(|e| e.file.id == id).ok_or_else(|| format!("unknown motion `{id}`"))?;
+		let entry = self
+			.files
+			.iter()
+			.find(|e| e.file.id == id)
+			.ok_or_else(|| format!("unknown motion `{id}`"))?;
 		match &entry.stored {
 			Stored::Ready(clip) => {
 				let (clip, repeat) = (clip.clone(), entry.file.repeat);
@@ -187,7 +206,10 @@ impl Clips {
 	}
 
 	pub fn active(&self) -> bool {
-		!self.layers.is_empty() || !self.kept.nodes.is_empty() || !self.kept.faces.is_empty() || self.files.iter().any(|e| matches!(e.stored, Stored::Loading(_)))
+		!self.layers.is_empty()
+			|| !self.kept.nodes.is_empty()
+			|| !self.kept.faces.is_empty()
+			|| self.files.iter().any(|e| matches!(e.stored, Stored::Loading(_)))
 	}
 
 	/// 届いた動きを当てる前に、重ねる前の姿へ戻す。
@@ -211,7 +233,10 @@ impl Clips {
 	/// 時を進める。重ねる物があれば `true`。
 	pub fn step(&mut self, now: Instant) -> bool {
 		self.receive();
-		let seconds = self.last.replace(now).map_or(0., |last| now.saturating_duration_since(last).as_secs_f32().min(0.25));
+		let seconds = self
+			.last
+			.replace(now)
+			.map_or(0., |last| now.saturating_duration_since(last).as_secs_f32().min(0.25));
 		if self.layers.is_empty() {
 			self.last = None;
 			return false;
@@ -244,7 +269,9 @@ impl Clips {
 			if !matches!(&entry.stored, Stored::Loading(read) if read.is_finished()) {
 				continue;
 			}
-			let Stored::Loading(read) = std::mem::replace(&mut entry.stored, Stored::Failed) else { continue };
+			let Stored::Loading(read) = std::mem::replace(&mut entry.stored, Stored::Failed) else {
+				continue;
+			};
 			match read.join().unwrap_or_else(|_| Err("the reader stopped".into())) {
 				Ok(clip) => entry.stored = Stored::Ready(Arc::new(clip)),
 				Err(error) => eprintln!("un-avatar-renderer: motion `{}`: {error}", entry.file.id),
@@ -276,7 +303,14 @@ impl Clips {
 		let mut seen = HashSet::new();
 		for layer in &self.layers {
 			let look = eyes.into_iter().flatten().filter(|_| layer.clip.look.is_some());
-			for node in layer.joints.iter().flatten().map(|j| j.node).chain(layer.hips.iter().map(|h| h.node)).chain(look) {
+			for node in layer
+				.joints
+				.iter()
+				.flatten()
+				.map(|j| j.node)
+				.chain(layer.hips.iter().map(|h| h.node))
+				.chain(look)
+			{
 				if seen.insert(node) {
 					self.kept.nodes.push((node, scene.nodes[node].transform));
 				}
@@ -286,7 +320,10 @@ impl Clips {
 		for layer in &self.layers {
 			let k = ease(layer.strength.clamp(0., 1.));
 			for joint in layer.joints.iter().flatten() {
-				let turn = joint.turns.iter().fold(Quat::IDENTITY, |q, i| q * layer.bone(&layer.clip.bones[*i]));
+				let turn = joint
+					.turns
+					.iter()
+					.fold(Quat::IDENTITY, |q, i| q * layer.bone(&layer.clip.bones[*i]));
 				let node = &mut scene.nodes[joint.node].transform;
 				let (scale, now, at) = Mat4::from_cols_array(node).to_scale_rotation_translation();
 				let turn = now.slerp((joint.before * turn * joint.after).normalize(), k);
@@ -309,7 +346,12 @@ impl Clips {
 	/// 表情と目を、`put` で当ててから、いまの強さで混ぜる。
 	pub fn face(&mut self, doc: &mut UnaDocument, face: Face, eyes: [Option<usize>; 2], put: impl FnOnce(&mut UnaDocument, UNMotionFrame)) {
 		let turn = |doc: &UnaDocument, node: usize| doc.scene.as_ref().map(|s| Mat4::from_cols_array(&s.nodes[node].transform));
-		let weights = |doc: &UnaDocument| doc.expression_weights.as_ref().map(|w| w.preset_weights.clone()).unwrap_or_default();
+		let weights = |doc: &UnaDocument| {
+			doc.expression_weights
+				.as_ref()
+				.map(|w| w.preset_weights.clone())
+				.unwrap_or_default()
+		};
 		let (before, looked) = (weights(doc), eyes.map(|e| Some((e?, turn(doc, e?)?))));
 		put(doc, face.frame);
 		for (node, old) in looked.into_iter().flatten() {
@@ -380,7 +422,11 @@ impl Layer {
 				combined_gaze: Some(GazeSample {
 					origin: None,
 					// UNMF は +X が本人の右。
-					direction: Vec3f { x: -front.x, y: front.y, z: front.z },
+					direction: Vec3f {
+						x: -front.x,
+						y: front.y,
+						z: front.z,
+					},
 					target: None,
 					confidence: 1.,
 					source_index: None,
@@ -399,7 +445,8 @@ fn ease(t: f32) -> f32 {
 
 /// 始まりと終わりの姿が離れているか。
 fn jumps(clip: &Clip) -> bool {
-	clip.bones.iter().any(|b| b.at(0.).angle_between(b.at(clip.seconds)) > 0.05) || clip.hips.as_ref().is_some_and(|h| h.at(0.).distance(h.at(clip.seconds)) > 0.02)
+	clip.bones.iter().any(|b| b.at(0.).angle_between(b.at(clip.seconds)) > 0.05)
+		|| clip.hips.as_ref().is_some_and(|h| h.at(0.).distance(h.at(clip.seconds)) > 0.02)
 }
 
 /// 名前の候補。親指の呼び方は、VRM 0.x と Unity では1つずつずれる。
@@ -407,14 +454,18 @@ fn names(bone: &str, old_thumb: bool) -> String {
 	if !old_thumb {
 		return bone.to_string();
 	}
-	bone.replace("ThumbProximal", "ThumbIntermediate").replace("ThumbMetacarpal", "ThumbProximal")
+	bone.replace("ThumbProximal", "ThumbIntermediate")
+		.replace("ThumbMetacarpal", "ThumbProximal")
 }
 
 fn bind(clip: &Clip, doc: &UnaDocument, rest: &[UnaSceneNode]) -> Option<(Vec<Joint>, Option<Hips>)> {
 	let profile = doc.humanoid_profile.as_ref()?;
 	let parents = scene_parent_indices(doc.scene.as_ref()?);
 	let old_thumb = humanoid_node_index(profile, &["leftThumbIntermediate", "rightThumbIntermediate"]).is_some();
-	let nodes: Vec<Option<usize>> = HUMAN_BONES.iter().map(|(name, _)| humanoid_node_index(profile, &[&names(name, old_thumb)]).filter(|n| *n < rest.len())).collect();
+	let nodes: Vec<Option<usize>> = HUMAN_BONES
+		.iter()
+		.map(|(name, _)| humanoid_node_index(profile, &[&names(name, old_thumb)]).filter(|n| *n < rest.len()))
+		.collect();
 	let place = |node: usize| {
 		let path = std::iter::successors(Some(node), |i| parents.get(*i).copied().flatten()).take(rest.len());
 		path.fold(Mat4::IDENTITY, |m, i| Mat4::from_cols_array(&rest[i].transform) * m)
@@ -458,7 +509,11 @@ fn bind(clip: &Clip, doc: &UnaDocument, rest: &[UnaSceneNode]) -> Option<(Vec<Jo
 			chain.push(p);
 			parent = HUMAN_BONES[p].1.and_then(of);
 		}
-		let turns: Vec<usize> = chain.iter().rev().filter_map(|bone| clip.bones.iter().position(|b| b.bone == *bone)).collect();
+		let turns: Vec<usize> = chain
+			.iter()
+			.rev()
+			.filter_map(|bone| clip.bones.iter().position(|b| b.bone == *bone))
+			.collect();
 		if turns.is_empty() || joints.iter().any(|j: &Joint| j.node == node) {
 			continue;
 		}
@@ -485,39 +540,80 @@ pub(crate) const BUILT_IN: [&str; 4] = ["wave", "bow", "nod", "cheer"];
 
 fn built_in(id: &str) -> Option<Arc<Clip>> {
 	static MADE: OnceLock<BTreeMap<&'static str, Arc<Clip>>> = OnceLock::new();
-	MADE.get_or_init(|| BUILT_IN.map(|id| (id, Arc::new(make(id)))).into()).get(id).cloned()
+	MADE.get_or_init(|| BUILT_IN.map(|id| (id, Arc::new(make(id)))).into())
+		.get(id)
+		.cloned()
 }
 
 /// `(骨, [(秒, x, y, z の度数)])`。腕は、T ポーズから見た向き。
 type Keys<'a> = (&'a str, &'a [(f32, [f32; 3])]);
 
 fn make(id: &str) -> Clip {
-	let turn = |[x, y, z]: [f32; 3]| Quat::from_rotation_z(z.to_radians()) * Quat::from_rotation_y(y.to_radians()) * Quat::from_rotation_x(x.to_radians());
+	let turn = |[x, y, z]: [f32; 3]| {
+		Quat::from_rotation_z(z.to_radians()) * Quat::from_rotation_y(y.to_radians()) * Quat::from_rotation_x(x.to_radians())
+	};
 	let clip = |keys: &[Keys<'_>], hips: &[(f32, f32)]| {
 		let bones: Vec<_> = keys
 			.iter()
 			.map(|(name, keys)| BoneTrack {
 				bone: HUMAN_BONES.iter().position(|(n, _)| n == name).expect("a VRM bone"),
 				before: Quat::IDENTITY,
-				track: Track { ease: Ease::Smooth, times: keys.iter().map(|k| k.0).collect(), values: keys.iter().map(|k| turn(k.1)).collect() },
+				track: Track {
+					ease: Ease::Smooth,
+					times: keys.iter().map(|k| k.0).collect(),
+					values: keys.iter().map(|k| turn(k.1)).collect(),
+				},
 				after: Quat::IDENTITY,
 			})
 			.collect();
 		let hips = (!hips.is_empty()).then(|| HipsTrack {
 			within: Default::default(),
-			track: Track { ease: Ease::Smooth, times: hips.iter().map(|k| k.0).collect(), values: hips.iter().map(|k| Vec3::new(0., 1. + k.1, 0.)).collect() },
+			track: Track {
+				ease: Ease::Smooth,
+				times: hips.iter().map(|k| k.0).collect(),
+				values: hips.iter().map(|k| Vec3::new(0., 1. + k.1, 0.)).collect(),
+			},
 			height: 1.,
 		});
 		let seconds = keys.iter().filter_map(|(_, k)| k.last()).map(|k| k.0).fold(0., f32::max);
-		Clip { seconds, bones, hips, ..Default::default() }
+		Clip {
+			seconds,
+			bones,
+			hips,
+			..Default::default()
+		}
 	};
 	const OPEN: &[(f32, [f32; 3])] = &[(0., [0.; 3])];
 	match id {
 		"wave" => clip(
 			&[
 				("rightUpperArm", &[(0., [0., 22., 42.]), (2.6, [0., 22., 42.])]),
-				("rightLowerArm", &[(0., [-80., 0., -128.]), (0.45, [-80., 0., -146.]), (0.8, [-80., 0., -108.]), (1.15, [-80., 0., -146.]), (1.5, [-80., 0., -108.]), (1.85, [-80., 0., -146.]), (2.2, [-80., 0., -112.]), (2.6, [-80., 0., -128.])]),
-				("rightHand", &[(0., [0.; 3]), (0.45, [0., 0., -8.]), (0.8, [0., 0., 10.]), (1.15, [0., 0., -8.]), (1.5, [0., 0., 10.]), (1.85, [0., 0., -8.]), (2.2, [0., 0., 8.]), (2.6, [0.; 3])]),
+				(
+					"rightLowerArm",
+					&[
+						(0., [-80., 0., -128.]),
+						(0.45, [-80., 0., -146.]),
+						(0.8, [-80., 0., -108.]),
+						(1.15, [-80., 0., -146.]),
+						(1.5, [-80., 0., -108.]),
+						(1.85, [-80., 0., -146.]),
+						(2.2, [-80., 0., -112.]),
+						(2.6, [-80., 0., -128.]),
+					],
+				),
+				(
+					"rightHand",
+					&[
+						(0., [0.; 3]),
+						(0.45, [0., 0., -8.]),
+						(0.8, [0., 0., 10.]),
+						(1.15, [0., 0., -8.]),
+						(1.5, [0., 0., 10.]),
+						(1.85, [0., 0., -8.]),
+						(2.2, [0., 0., 8.]),
+						(2.6, [0.; 3]),
+					],
+				),
 				("rightIndexProximal", OPEN),
 				("rightIndexIntermediate", OPEN),
 				("rightIndexDistal", OPEN),
@@ -535,8 +631,14 @@ fn make(id: &str) -> Clip {
 		),
 		"bow" => clip(
 			&[
-				("spine", &[(0., [0.; 3]), (0.7, [20., 0., 0.]), (1.4, [20., 0., 0.]), (2.2, [0.; 3])]),
-				("chest", &[(0., [0.; 3]), (0.7, [16., 0., 0.]), (1.4, [16., 0., 0.]), (2.2, [0.; 3])]),
+				(
+					"spine",
+					&[(0., [0.; 3]), (0.7, [20., 0., 0.]), (1.4, [20., 0., 0.]), (2.2, [0.; 3])],
+				),
+				(
+					"chest",
+					&[(0., [0.; 3]), (0.7, [16., 0., 0.]), (1.4, [16., 0., 0.]), (2.2, [0.; 3])],
+				),
 				("neck", &[(0., [0.; 3]), (0.7, [8., 0., 0.]), (1.4, [8., 0., 0.]), (2.2, [0.; 3])]),
 				("head", &[(0., [0.; 3]), (0.7, [9., 0., 0.]), (1.4, [9., 0., 0.]), (2.2, [0.; 3])]),
 			],
@@ -544,17 +646,71 @@ fn make(id: &str) -> Clip {
 		),
 		"nod" => clip(
 			&[
-				("neck", &[(0., [0.; 3]), (0.22, [7., 0., 0.]), (0.48, [0.; 3]), (0.72, [6., 0., 0.]), (1.05, [0.; 3])]),
-				("head", &[(0., [0.; 3]), (0.22, [13., 0., 0.]), (0.48, [-1., 0., 0.]), (0.72, [11., 0., 0.]), (1.05, [0.; 3])]),
+				(
+					"neck",
+					&[
+						(0., [0.; 3]),
+						(0.22, [7., 0., 0.]),
+						(0.48, [0.; 3]),
+						(0.72, [6., 0., 0.]),
+						(1.05, [0.; 3]),
+					],
+				),
+				(
+					"head",
+					&[
+						(0., [0.; 3]),
+						(0.22, [13., 0., 0.]),
+						(0.48, [-1., 0., 0.]),
+						(0.72, [11., 0., 0.]),
+						(1.05, [0.; 3]),
+					],
+				),
 			],
 			&[],
 		),
 		_ => clip(
 			&[
-				("leftUpperArm", &[(0., [0., -10., 40.]), (0.35, [0., -10., 58.]), (0.7, [0., -10., 44.]), (1.05, [0., -10., 58.]), (2., [0., -10., 54.])]),
-				("rightUpperArm", &[(0., [0., 10., -40.]), (0.35, [0., 10., -58.]), (0.7, [0., 10., -44.]), (1.05, [0., 10., -58.]), (2., [0., 10., -54.])]),
-				("leftLowerArm", &[(0., [0., 0., 40.]), (0.35, [0., 0., 14.]), (0.7, [0., 0., 34.]), (1.05, [0., 0., 14.]), (2., [0., 0., 18.])]),
-				("rightLowerArm", &[(0., [0., 0., -40.]), (0.35, [0., 0., -14.]), (0.7, [0., 0., -34.]), (1.05, [0., 0., -14.]), (2., [0., 0., -18.])]),
+				(
+					"leftUpperArm",
+					&[
+						(0., [0., -10., 40.]),
+						(0.35, [0., -10., 58.]),
+						(0.7, [0., -10., 44.]),
+						(1.05, [0., -10., 58.]),
+						(2., [0., -10., 54.]),
+					],
+				),
+				(
+					"rightUpperArm",
+					&[
+						(0., [0., 10., -40.]),
+						(0.35, [0., 10., -58.]),
+						(0.7, [0., 10., -44.]),
+						(1.05, [0., 10., -58.]),
+						(2., [0., 10., -54.]),
+					],
+				),
+				(
+					"leftLowerArm",
+					&[
+						(0., [0., 0., 40.]),
+						(0.35, [0., 0., 14.]),
+						(0.7, [0., 0., 34.]),
+						(1.05, [0., 0., 14.]),
+						(2., [0., 0., 18.]),
+					],
+				),
+				(
+					"rightLowerArm",
+					&[
+						(0., [0., 0., -40.]),
+						(0.35, [0., 0., -14.]),
+						(0.7, [0., 0., -34.]),
+						(1.05, [0., 0., -14.]),
+						(2., [0., 0., -18.]),
+					],
+				),
 				("chest", &[(0., [0.; 3]), (0.35, [-5., 0., 0.]), (2., [-4., 0., 0.])]),
 				("head", &[(0., [0.; 3]), (0.35, [-5., 0., 0.]), (2., [-3., 0., 0.])]),
 			],

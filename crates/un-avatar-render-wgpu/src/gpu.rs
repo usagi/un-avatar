@@ -15,10 +15,9 @@ use std::{
 use glam::{EulerRot, Mat4, Quat, Vec3, Vec4};
 use serde_json::Value;
 use un_avatar_core::{
-	UnaDocument, UnaEvaluationTargetKind, UnaExpressionCatalog, UnaRuntimeActionEffect, UnaRuntimeActionQuery,
-	UnaRuntimeActionTrigger, UnaRuntimeDynamics, UnaRuntimeDynamicsCounts, UnaRuntimeNodeTarget, UnaSceneLighting, UnaSceneNode,
-	UnaSceneSnapshot, UnaSceneSphericalHarmonics, una_dynamics_translation_writeback_candidate_count,
-	una_dynamics_translation_writeback_target_count,
+	UnaDocument, UnaEvaluationTargetKind, UnaExpressionCatalog, UnaRuntimeActionEffect, UnaRuntimeActionQuery, UnaRuntimeActionTrigger,
+	UnaRuntimeDynamics, UnaRuntimeDynamicsCounts, UnaRuntimeNodeTarget, UnaSceneLighting, UnaSceneNode, UnaSceneSnapshot,
+	UnaSceneSphericalHarmonics, una_dynamics_translation_writeback_candidate_count, una_dynamics_translation_writeback_target_count,
 };
 use un_avatar_skeleton::{
 	BoneColliderConfig, BoneColliderPrimitive, BoneColliderSource, BoneColliderStats, DynamicsPhysicsConfig, DynamicsSimulator,
@@ -1024,18 +1023,18 @@ fn sample_60hz(samples: &[f32], elapsed: f32) -> Option<f32> {
 	Some(left + (right - left) * frame.fract())
 }
 
-#[path = "particles.rs"]
-mod particles;
 #[path = "bursts.rs"]
 pub(crate) mod bursts;
-#[path = "motion_signs.rs"]
-pub(crate) mod motion_signs;
-#[path = "sparks.rs"]
-mod sparks;
 #[path = "distance_emitters.rs"]
 mod distance_emitters;
 #[path = "expression_transition.rs"]
 mod expression_transition;
+#[path = "motion_signs.rs"]
+pub(crate) mod motion_signs;
+#[path = "particles.rs"]
+mod particles;
+#[path = "sparks.rs"]
+mod sparks;
 
 struct VisibilityPlayback {
 	trails: Vec<distance_emitters::Trail>,
@@ -6528,20 +6527,20 @@ fn primary_motion_source_from_u8(value: u8) -> crate::options::PrimaryMotionSour
 	}
 }
 
-#[path = "lean.rs"]
-mod lean;
-#[path = "motion_playback.rs"]
-mod motion_playback;
+#[path = "clips.rs"]
+pub(crate) mod clips;
 #[path = "gaze.rs"]
 mod gaze;
 #[path = "idle.rs"]
 mod idle;
-#[path = "clips.rs"]
-pub(crate) mod clips;
-#[path = "senders.rs"]
-mod senders;
+#[path = "lean.rs"]
+mod lean;
+#[path = "motion_playback.rs"]
+mod motion_playback;
 #[path = "motion_sources.rs"]
 pub(crate) mod motion_sources;
+#[path = "senders.rs"]
+mod senders;
 
 struct MotionControlBuffer {
 	started_at: Instant,
@@ -6569,7 +6568,12 @@ impl MotionControlBuffer {
 		self.push_frame_with_queue_time(frame, None, None);
 	}
 
-	fn push_frame_with_queue_time(&self, mut frame: un_motion_frame::UNMotionFrame, decoded_at: Option<Instant>, dedicated_key: Option<&str>) {
+	fn push_frame_with_queue_time(
+		&self,
+		mut frame: un_motion_frame::UNMotionFrame,
+		decoded_at: Option<Instant>,
+		dedicated_key: Option<&str>,
+	) {
 		if !un_avatar_zenoh::accepts_subject(&frame, dedicated_key) {
 			return;
 		}
@@ -6639,18 +6643,21 @@ impl MotionControlBuffer {
 		state.buffers[read_idx].take_frames_into(out);
 		out.retain_mut(motion_playback::retain_immediate);
 		state.playback.sample(now, out);
-		if let Some(input)=state.local.as_mut(){
-			let begin=out.len();
-			match input.drain(out){
-				Ok(count)=>{
-					self.arrived.fetch_add(count as u64,Ordering::Relaxed);
-					for f in &out[begin..]{
-						state.heard.hear(f,now);
-						state.sources.note(f,now);
-						state.signs.observe(f,now);
+		if let Some(input) = state.local.as_mut() {
+			let begin = out.len();
+			match input.drain(out) {
+				Ok(count) => {
+					self.arrived.fetch_add(count as u64, Ordering::Relaxed);
+					for f in &out[begin..] {
+						state.heard.hear(f, now);
+						state.sources.note(f, now);
+						state.signs.observe(f, now);
 					}
 				}
-				Err(e)=>{state.local=None;eprintln!("UNLink receiver closed: {e}")}
+				Err(e) => {
+					state.local = None;
+					eprintln!("UNLink receiver closed: {e}")
+				}
 			}
 		}
 		if let Some(trace) = &self.trace {
@@ -8804,7 +8811,10 @@ impl GpuState {
 		if self.hand_signs.faces().any(|made| made == name) || own(&name).is_some() {
 			return name;
 		}
-		un_avatar_skeleton::vrm_expression_twin(&name).and_then(own).cloned().unwrap_or(name)
+		un_avatar_skeleton::vrm_expression_twin(&name)
+			.and_then(own)
+			.cloned()
+			.unwrap_or(name)
 	}
 
 	pub fn set_expression_override(&mut self, name: &str, weight: f32) {
@@ -8976,7 +8986,10 @@ impl GpuState {
 		self.idle.restore(doc);
 		self.clips.play(None)?;
 		if let (Some(rest), Some(profile), Some(scene)) = (&self.rest_nodes, &doc.humanoid_profile, &mut doc.scene) {
-			let root = self.motion_retarget_runtime.as_ref().and_then(|runtime| runtime.context.root_node());
+			let root = self
+				.motion_retarget_runtime
+				.as_ref()
+				.and_then(|runtime| runtime.context.root_node());
 			for node in profile.bone_node_indices.values().copied().chain(root) {
 				if let (Some(node), Some(rest)) = (scene.nodes.get_mut(node), rest.get(node)) {
 					node.transform = rest.transform;
@@ -9014,7 +9027,13 @@ impl GpuState {
 		let spot = self.document.as_ref().and_then(|doc| {
 			let doc = doc.read().ok()?;
 			let profile = doc.humanoid_profile.as_ref()?;
-			let at = |keys: &[&str]| Some(self.world_scratch.get(humanoid_node_index(profile, keys)?)?.transform_point3(Vec3::ZERO));
+			let at = |keys: &[&str]| {
+				Some(
+					self.world_scratch
+						.get(humanoid_node_index(profile, keys)?)?
+						.transform_point3(Vec3::ZERO),
+				)
+			};
 			let (head, hips) = (at(&["head", "neck", "upperchest", "chest"])?, at(&["hips", "spine"])?);
 			Some((head, head.distance(hips))).filter(|(head, unit)| head.is_finite() && (1e-3..1e3).contains(unit))
 		});
@@ -9101,7 +9120,9 @@ impl GpuState {
 				cache.rebuild_viseme_overrides(&doc);
 			}
 			let base = cache.selected_overrides(runtime_parameter_values, expr_weights, expression_overrides);
-			let (base, signing) = self.hand_signs.apply(now, runtime_parameter_values, expression_overrides, base, &mut self.sparks.signs);
+			let (base, signing) = self
+				.hand_signs
+				.apply(now, runtime_parameter_values, expression_overrides, base, &mut self.sparks.signs);
 			match &mut self.blink_playback {
 				// 自動のまばたきは、手を下ろしている間だけの物。
 				Some(blink) if !signing => blink.apply(
@@ -9809,7 +9830,11 @@ impl GpuState {
 	fn ensure_contact_shadow_pipeline(&mut self, last: bool) {
 		self.ensure_contact_shadow_resources();
 		let sample_count = if last { 1 } else { aa_sample_count(self.aa) };
-		if self.contact_shadow_pipeline.as_ref().is_none_or(|(count, _)| *count != sample_count) {
+		if self
+			.contact_shadow_pipeline
+			.as_ref()
+			.is_none_or(|(count, _)| *count != sample_count)
+		{
 			let resources = self
 				.contact_shadow_resources
 				.as_ref()
@@ -10113,16 +10138,26 @@ impl GpuState {
 		let fov = vertical_fov_from_diagonal(self.camera.diagonal_fov_deg.to_radians(), aspect);
 		let view = sparks::View::new(self.camera.position(), self.camera.target, fov, aspect);
 		self.sparks.update(draw_scene, &self.world_scratch, &view);
-		self.sparks
-			.upload(&self.device, &self.queue, &self.bind_group_layout, self.config.format, aa_sample_count(self.aa));
+		self.sparks.upload(
+			&self.device,
+			&self.queue,
+			&self.bind_group_layout,
+			self.config.format,
+			aa_sample_count(self.aa),
+		);
 		self.devices_pass.vertices.clear();
 		if draw_scene
 			&& self.devices.active()
 			&& let Some(place) = self.arm_pose.place()
 		{
 			self.devices.draw(place, &mut self.devices_pass.vertices);
-			self.devices_pass
-				.upload(&self.device, &self.queue, &self.bind_group_layout, self.config.format, aa_sample_count(self.aa));
+			self.devices_pass.upload(
+				&self.device,
+				&self.queue,
+				&self.bind_group_layout,
+				self.config.format,
+				aa_sample_count(self.aa),
+			);
 		}
 		self.particles.clear();
 		if draw_scene {
@@ -10245,7 +10280,7 @@ impl GpuState {
 		Err("proof readback failed".into())
 	}
 
-	fn draw_preview_at(&mut self, size: (u32,u32)) {
+	fn draw_preview_at(&mut self, size: (u32, u32)) {
 		let (format, samples) = (self.config.format, aa_sample_count(self.aa));
 		if self
 			.preview
@@ -10271,7 +10306,9 @@ impl GpuState {
 		};
 		// The fitting camera can have a different projection and size from the live output.
 		let grab = meshes.needs_screen_refraction().then(|| {
-			target.grab.get_or_insert_with(|| ScreenGrabTarget::new(&self.device, size.0, size.1, format))
+			target
+				.grab
+				.get_or_insert_with(|| ScreenGrabTarget::new(&self.device, size.0, size.1, format))
 		});
 		if finish && target.post.is_none() {
 			target.post = Some(PostProcess::new(&self.device, size.0, size.1, format));
@@ -10301,7 +10338,11 @@ impl GpuState {
 						depth_slice: None,
 						resolve_target,
 						ops: wgpu::Operations {
-							load: if load { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) },
+							load: if load {
+								wgpu::LoadOp::Load
+							} else {
+								wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+							},
 							store: wgpu::StoreOp::Store,
 						},
 					})],
@@ -10719,7 +10760,15 @@ impl GpuState {
 			if use_avatar_outline {
 				let width_px = self.avatar_outline_width_px_for(w, h);
 				let post = post.as_mut().expect("post target is initialized");
-				post.encode_avatar_outline(&self.device, &self.queue, &mut encoder, &target_view, self.avatar_outline, width_px, clear_color.a);
+				post.encode_avatar_outline(
+					&self.device,
+					&self.queue,
+					&mut encoder,
+					&target_view,
+					self.avatar_outline,
+					width_px,
+					clear_color.a,
+				);
 			}
 		}
 
@@ -10757,7 +10806,9 @@ impl GpuState {
 		self.queue.submit(std::iter::once(encoder.finish()));
 
 		let (send, mapped) = std::sync::mpsc::channel();
-		staging.slice(..).map_async(wgpu::MapMode::Read, move |result| drop(send.send(result)));
+		staging
+			.slice(..)
+			.map_async(wgpu::MapMode::Read, move |result| drop(send.send(result)));
 		self.device
 			.poll(wgpu::PollType::wait_indefinitely())
 			.map_err(|e| format!("screenshot: {e}"))?;
@@ -11802,7 +11853,12 @@ impl GpuState {
 	}
 
 	pub(crate) fn refresh_fit(&mut self, set_id: &str, model: &str) -> Result<(), String> {
-		let mut doc = self.document.as_ref().ok_or("no model")?.write().map_err(|_| "document unavailable")?;
+		let mut doc = self
+			.document
+			.as_ref()
+			.ok_or("no model")?
+			.write()
+			.map_err(|_| "document unavailable")?;
 		let dir = doc.runtime_state.fitting.directory.as_deref().ok_or("not a fitting model")?;
 		if dir.file_name().and_then(|s| s.to_str()) != Some(model) {
 			return Err("fitting model changed".into());
@@ -12262,7 +12318,8 @@ impl GpuState {
 			..
 		} = options;
 		let options_elapsed = attach_start.elapsed();
-		self.sparks.set_texture_limit(options.texture_max_dimension, self.device.limits().max_texture_dimension_2d);
+		self.sparks
+			.set_texture_limit(options.texture_max_dimension, self.device.limits().max_texture_dimension_2d);
 		let prepared_timings = prepared.timings;
 		prepared_timings.log_slow();
 		self.runtime_dynamics_enabled = dynamics_enabled;
@@ -12517,7 +12574,12 @@ impl GpuState {
 	}
 
 	/// 同じ体のまま、動きの受け取り方を変える。
-	pub fn change_motion_receivers(&mut self, vmc_address: Option<SocketAddr>, unmotion_zenoh: crate::options::UnmotionZenohOptions, debug_vmc: bool) -> Result<(), String> {
+	pub fn change_motion_receivers(
+		&mut self,
+		vmc_address: Option<SocketAddr>,
+		unmotion_zenoh: crate::options::UnmotionZenohOptions,
+		debug_vmc: bool,
+	) -> Result<(), String> {
 		// 骨組みを作り直すと控えが消える。重ねた姿が元の姿になる前に戻す。
 		if let Some(Ok(mut document)) = self.document.as_ref().map(|document| document.write()) {
 			self.clips.restore(&mut document);
@@ -12714,7 +12776,9 @@ impl GpuState {
 				}
 			}
 		}
-		{ self.motion_buffer.state.lock().map_err(|_|"motion lock")?.local=None; }
+		{
+			self.motion_buffer.state.lock().map_err(|_| "motion lock")?.local = None;
+		}
 		if unmotion_zenoh.enabled {
 			if humanoid_ok {
 				let subscriptions = unmotion_zenoh.effective_subscriptions();
@@ -12722,18 +12786,22 @@ impl GpuState {
 				let mut addresses = BTreeSet::new();
 				for subscription in &subscriptions {
 					let key = subscription.normalized_id();
-                    let route = un_motion_frame_link::host::Local::configured(&key).map_err(|e|e.to_string())?;
-                    if route.and_then(|r|r.subject) != subscription.subject_id {
-                        return Err("UNLink: subscription subject does not match the active route group".into());
-                    }
-                    ids.insert(key);
+					let route = un_motion_frame_link::host::Local::configured(&key).map_err(|e| e.to_string())?;
+					if route.and_then(|r| r.subject) != subscription.subject_id {
+						return Err("UNLink: subscription subject does not match the active route group".into());
+					}
+					ids.insert(key);
 					addresses.extend(subscription.address());
 				}
-				if let Some(input)=una_link::input::Input::open(&ids.iter().cloned().collect::<Vec<_>>(),
-					!addresses.is_empty()||subscriptions.iter().any(|s|s.lan_enabled)).map_err(|e|e.to_string())?{
-					self.motion_buffer.state.lock().map_err(|_|"motion lock")?.local=Some(input);
-					self.unmotion_zenoh_live=true;
-					return Ok(())
+				if let Some(input) = una_link::input::Input::open(
+					&ids.iter().cloned().collect::<Vec<_>>(),
+					!addresses.is_empty() || subscriptions.iter().any(|s| s.lan_enabled),
+				)
+				.map_err(|e| e.to_string())?
+				{
+					self.motion_buffer.state.lock().map_err(|_| "motion lock")?.local = Some(input);
+					self.unmotion_zenoh_live = true;
+					return Ok(());
 				}
 				let strategies = ids
 					.into_iter()
@@ -12753,12 +12821,13 @@ impl GpuState {
 					.spawn(move || -> Result<(), String> {
 						while receiver_generation.load(Ordering::Acquire) == generation {
 							// 合言葉は窓が直すので、開くたびに読む。
-							let declared = un_avatar_zenoh::peers::Peers::load(&un_avatar_core::config_dir().join(un_avatar_zenoh::peers::FILE))
-								.and_then(|peers| peers.lan(addresses.clone()).map_err(|e| e.to_string()))
-								.and_then(|lan| {
-									un_avatar_zenoh::UnAvatarZenohReceiver::declare_zenoh_many(&lan, strategies.clone())
-										.map_err(|e| e.to_string())
-								});
+							let declared =
+								un_avatar_zenoh::peers::Peers::load(&un_avatar_core::config_dir().join(un_avatar_zenoh::peers::FILE))
+									.and_then(|peers| peers.lan(addresses.clone()).map_err(|e| e.to_string()))
+									.and_then(|lan| {
+										un_avatar_zenoh::UnAvatarZenohReceiver::declare_zenoh_many(&lan, strategies.clone())
+											.map_err(|e| e.to_string())
+									});
 							match declared {
 								Ok(receivers) => {
 									if receiver_generation.load(Ordering::Acquire) != generation {
@@ -12792,10 +12861,11 @@ impl GpuState {
 													let mut last_seq = None;
 													for item in frames {
 														last_seq = Some(item.frame.header.sequence);
-														motion_buffer_for_zenoh
-															.push_frame_with_queue_time(
-																item.frame, Some(item.decoded_at), single_subscription.then_some(key_expr_for_log.as_str()),
-															);
+														motion_buffer_for_zenoh.push_frame_with_queue_time(
+															item.frame,
+															Some(item.decoded_at),
+															single_subscription.then_some(key_expr_for_log.as_str()),
+														);
 													}
 													received = received.wrapping_add(1);
 													if log_for_recv.is_enabled() && (received == 1 || received.is_multiple_of(120)) {
@@ -13025,14 +13095,20 @@ impl GpuState {
 		if opts.apply_expressions
 			&& let Some(speech) = &mut self.speech
 		{
-			if self.motion_buffer.state.lock().is_ok_and(|s| s.local.as_ref().is_some_and(|i| !i.has(un_motion_frame::live::Channel::Voice))) {
+			if self
+				.motion_buffer
+				.state
+				.lock()
+				.is_ok_and(|s| s.local.as_ref().is_some_and(|i| !i.has(un_motion_frame::live::Channel::Voice)))
+			{
 				speech.release_remote_mic();
 			}
 			self.scene_pose_dirty |= speech.update(&mut document, &self.pending_motion_frames, mic);
 		}
 		if self.clips.active() {
 			if self.clips.step(now) {
-				let eyes = [un_motion_frame::HumanoidBone::LeftEye, un_motion_frame::HumanoidBone::RightEye].map(|bone| retarget_runtime.context.bone_node(bone));
+				let eyes = [un_motion_frame::HumanoidBone::LeftEye, un_motion_frame::HumanoidBone::RightEye]
+					.map(|bone| retarget_runtime.context.bone_node(bone));
 				let gaze = &mut self.gaze;
 				for face in self.clips.lay(&mut document, &retarget_runtime.rest_nodes, eyes) {
 					self.clips.face(&mut document, face, eyes, |document, mut frame| {
@@ -13425,7 +13501,10 @@ impl GpuState {
 				let s = window.inner_size();
 				// 借りた絵を返してからでないと、大きさを変えられない。
 				drop(stale);
-				self.resize(if s.width == 0 { width } else { s.width }, if s.height == 0 { height } else { s.height });
+				self.resize(
+					if s.width == 0 { width } else { s.width },
+					if s.height == 0 { height } else { s.height },
+				);
 				if !use_spout {
 					return None;
 				}
@@ -13663,10 +13742,7 @@ impl GpuState {
 				unreachable!()
 			}
 		} else {
-			(
-				final_target_view,
-				&self.depth_view,
-			)
+			(final_target_view, &self.depth_view)
 		};
 
 		let t_encode0 = Instant::now();
@@ -17474,8 +17550,7 @@ mod speech;
 #[ignore = "synthetic UNLink host, requires private endpoint"]
 fn unlink_process() {
 	let buffer = MotionControlBuffer::default();
-	let spec: crate::options::UnmotionZenohSubscriptionOptions =
-		serde_json::from_str(&std::env::var("UNLINK_INPUT").unwrap()).unwrap();
+	let spec: crate::options::UnmotionZenohSubscriptionOptions = serde_json::from_str(&std::env::var("UNLINK_INPUT").unwrap()).unwrap();
 	let saved = toml::to_string(&spec).unwrap();
 	let read: crate::options::UnmotionZenohSubscriptionOptions = toml::from_str(&saved).unwrap();
 	assert_eq!(read, spec);

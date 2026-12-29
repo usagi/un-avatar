@@ -1,6 +1,5 @@
 //! Vector icon renderer, embedded brand artwork cache, and warm USAGI.NETWORK cosmic horizon motif.
 
-
 const BRAND_PNG: &[u8] = include_bytes!("../../../assets/brand/un-avatar-artwork-supervisor.png");
 
 /// Cached downsampled brand artwork ready for crisp, fast `Canvas::blit_rgba`.

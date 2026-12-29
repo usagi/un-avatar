@@ -9,7 +9,9 @@ mod accessory_loop;
 mod animator_toggle;
 mod props;
 
-pub use props::{DialHand, UnavatarDial, UnavatarProp, UnavatarProps, apply_unavatar_props, set_unavatar_dial, set_unavatar_prop, unavatar_props};
+pub use props::{
+	DialHand, UnavatarDial, UnavatarProp, UnavatarProps, apply_unavatar_props, set_unavatar_dial, set_unavatar_prop, unavatar_props,
+};
 
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
@@ -216,7 +218,11 @@ fn import_gltf_slice_parallel_images(slice: &[u8], decode_image_indices: Option<
 }
 
 /// 読んだファイルをそのまま中身として使う。何 GB にもなるアバターで、同じ物を2つ抱えないため。
-fn import_glb_parallel_images(mut bytes: Vec<u8>, bin: Range<usize>, decode_image_indices: Option<&BTreeSet<usize>>) -> Result<GltfSliceImport, ImportError> {
+fn import_glb_parallel_images(
+	mut bytes: Vec<u8>,
+	bin: Range<usize>,
+	decode_image_indices: Option<&BTreeSet<usize>>,
+) -> Result<GltfSliceImport, ImportError> {
 	let parse_started = Instant::now();
 	let json = glb_json_range(&bytes)?;
 	let mut gltf = gltf::Gltf::from_slice(&bytes[json]).map_err(|e| ImportError::Message(e.to_string()))?;
@@ -227,7 +233,11 @@ fn import_glb_parallel_images(mut bytes: Vec<u8>, bin: Range<usize>, decode_imag
 	import_gltf_parallel_images(gltf, parse_ms, decode_image_indices)
 }
 
-fn import_gltf_parallel_images(gltf: gltf::Gltf, parse_ms: u128, decode_image_indices: Option<&BTreeSet<usize>>) -> Result<GltfSliceImport, ImportError> {
+fn import_gltf_parallel_images(
+	gltf: gltf::Gltf,
+	parse_ms: u128,
+	decode_image_indices: Option<&BTreeSet<usize>>,
+) -> Result<GltfSliceImport, ImportError> {
 	let document = gltf.document;
 	let buffers_started = Instant::now();
 	let buffers = gltf::import_buffers(&document, None, gltf.blob).map_err(|e| ImportError::Message(e.to_string()))?;
@@ -1791,7 +1801,9 @@ fn unavatar_extension_from_root(root: &Value) -> Option<UnaUnavatarExtension> {
 
 /// 3.0 より前の書き出しでは、FX と同じ制御器が Animator にも付いていると、FX の印が消えていた。
 fn name_fx_controller(source: &mut Value) {
-	let Some(list) = source["animator"]["controllers"].as_array_mut() else { return };
+	let Some(list) = source["animator"]["controllers"].as_array_mut() else {
+		return;
+	};
 	let described = list.iter().any(|c| c["source"] == "vrcDescriptor");
 	if !described || list.iter().any(|c| c["vrcLayerType"] == "FX") {
 		return;
@@ -2792,7 +2804,10 @@ fn unavatar_node_constraints(
 			.or_else(|| constraint.get("type"))
 			.and_then(Value::as_str)
 			.unwrap_or("");
-		if !matches!(kind_text, "parent" | "unity_aim" | "unity_look_at" | "unity_rotation" | "unity_position" | "unity_scale" | "vrchat") {
+		if !matches!(
+			kind_text,
+			"parent" | "unity_aim" | "unity_look_at" | "unity_rotation" | "unity_position" | "unity_scale" | "vrchat"
+		) {
 			unsupported += 1;
 			*unsupported_kinds.entry(kind_text.to_string()).or_default() += 1;
 			continue;
@@ -3162,11 +3177,7 @@ fn collect_scene_child_chains(scene: &UnaSceneSnapshot, root_idx: usize, ignored
 
 /// 鎖を枝分かれの所で切り、付け根からの深さと一緒に返す。Multi-Child Type が Ignore なら枝分かれの骨は回らず、
 /// 切った鎖では両端の骨が回らないので、どの骨もちょうど一度だけ回る。
-fn split_chains_at_forks(
-	scene: &UnaSceneSnapshot,
-	chains: &[Vec<usize>],
-	ignored_nodes: &BTreeSet<usize>,
-) -> Vec<(usize, Vec<usize>)> {
+fn split_chains_at_forks(scene: &UnaSceneSnapshot, chains: &[Vec<usize>], ignored_nodes: &BTreeSet<usize>) -> Vec<(usize, Vec<usize>)> {
 	let forks = |node: usize| {
 		scene.nodes[node]
 			.children
@@ -3901,8 +3912,12 @@ fn bind_profile_face_curves(catalog: &mut UnaExpressionCatalog, scene: &UnaScene
 	let legacy_face = if inferred {
 		let mut candidates = scene.meshes.iter().enumerate().filter(|(_, primitives)| {
 			["jawopen", "eyeblinkleft", "eyeblinkright"].iter().all(|key| {
-				primitives.iter().any(|p| p.morph_target_names.iter().take(p.morph_targets.len())
-					.any(|name| normalize_expression_match_key(name) == *key))
+				primitives.iter().any(|p| {
+					p.morph_target_names
+						.iter()
+						.take(p.morph_targets.len())
+						.any(|name| normalize_expression_match_key(name) == *key)
+				})
 			})
 		});
 		let Some((index, _)) = candidates.next() else { return };
@@ -9168,7 +9183,9 @@ fn modular_avatar_approximation_detail(short_type: &str, count: usize) -> String
 		"ModularAvatarMeshCutter" => "enabled static vertex-filter deletion only; ReactiveObject dynamic gating is not evaluated",
 		"ModularAvatarMeshSettings" => "renderer metadata subset",
 		"ModularAvatarScaleAdjuster" => "resolver-side transform/scale subset",
-		"ModularAvatarShapeChanger" => "enabled static set/delete payloads, gated by wardrobe visibility only; other ReactiveObject gating is not evaluated",
+		"ModularAvatarShapeChanger" => {
+			"enabled static set/delete payloads, gated by wardrobe visibility only; other ReactiveObject gating is not evaluated"
+		}
 		_ => "preserved/applied subset only",
 	};
 	format!("{count} active approximate component(s); {scope}")
@@ -9640,7 +9657,9 @@ fn refresh_garment_cuts(document: &mut UnaDocument) {
 		}
 	}
 	let Some(u) = document.unavatar.as_ref() else { return };
-	let Some(components) = u.source.pointer("/modularAvatar/components").and_then(Value::as_array) else { return };
+	let Some(components) = u.source.pointer("/modularAvatar/components").and_then(Value::as_array) else {
+		return;
+	};
 	let mut active = components
 		.iter()
 		.filter(|c| c.get(dress_visibility::GARMENTS).is_some() && !dress_visibility::removed(scene, c))
@@ -9655,7 +9674,10 @@ fn refresh_garment_cuts(document: &mut UnaDocument) {
 	let resolve = |r: &Value| modular_avatar_reference_index(r, &ids, &registry, &paths, &normalized);
 	let mut cuts = BTreeMap::<usize, Vec<(String, f32)>>::new();
 	for c in active {
-		if !modular_avatar_component_target_ref(c).and_then(resolve).is_some_and(|i| scene.effective_node_visible(i)) {
+		if !modular_avatar_component_target_ref(c)
+			.and_then(resolve)
+			.is_some_and(|i| scene.effective_node_visible(i))
+		{
 			continue;
 		}
 		let threshold = modular_avatar_component_f32(c, &["Threshold", "threshold", "m_threshold"]).unwrap_or(0.01);
@@ -9663,13 +9685,17 @@ fn refresh_garment_cuts(document: &mut UnaDocument) {
 			if shape["ChangeType"] != "Delete" {
 				continue;
 			}
-			let Some(node) = modular_avatar_shape_object_ref(shape).and_then(resolve) else { continue };
+			let Some(node) = modular_avatar_shape_object_ref(shape).and_then(resolve) else {
+				continue;
+			};
 			let Some(name) = modular_avatar_shape_name(shape) else { continue };
 			cuts.entry(node).or_default().push((name, threshold));
 		}
 	}
 	for (node, shapes) in cuts {
-		let Some(mesh) = ensure_unique_mesh_for_node(scene, node) else { continue };
+		let Some(mesh) = ensure_unique_mesh_for_node(scene, node) else {
+			continue;
+		};
 		for (part, p) in scene.meshes[mesh].iter_mut().enumerate() {
 			let mut mask = vec![false; p.positions.len()];
 			for (name, threshold) in &shapes {
@@ -12628,7 +12654,10 @@ fn drop_unused_vertices(buffers: &mut UnaMeshBuffers) -> bool {
 	if let Some(normals) = &mut buffers.normals {
 		keep(normals, &kept);
 	}
-	for values in [&mut buffers.tangents, &mut buffers.colors_0, &mut buffers.weights].into_iter().flatten() {
+	for values in [&mut buffers.tangents, &mut buffers.colors_0, &mut buffers.weights]
+		.into_iter()
+		.flatten()
+	{
 		keep(values, &kept);
 	}
 	let uvs = [
@@ -13316,7 +13345,9 @@ impl AvatarImporter for GltfImporter {
 					let import_slice_started = Instant::now();
 					let imported = match (rebuilt, original_glb_bin_range.clone()) {
 						(None, Some(bin)) => import_glb_parallel_images(bytes, bin, decode_image_indices.as_ref())?,
-						(rebuilt, _) => import_gltf_slice_parallel_images(rebuilt.as_ref().unwrap_or(&bytes), decode_image_indices.as_ref())?,
+						(rebuilt, _) => {
+							import_gltf_slice_parallel_images(rebuilt.as_ref().unwrap_or(&bytes), decode_image_indices.as_ref())?
+						}
 					};
 					import_profile_messages.push(format!(
 						"glTF import profile: gltf_import_slice_ms={}",
@@ -13484,8 +13515,7 @@ impl AvatarImporter for GltfImporter {
 			(root_json.as_ref(), original_glb_file_path.as_ref(), original_glb_bin_range.as_ref())
 		{
 			let step_started = Instant::now();
-			texture_asset_map =
-				append_unavatar_texture_assets_from_file(&mut scene, root, source_file_path, bin_range, &mut report);
+			texture_asset_map = append_unavatar_texture_assets_from_file(&mut scene, root, source_file_path, bin_range, &mut report);
 			record_gltf_import_profile_step(&mut report, "append_texture_assets", step_started);
 			let step_started = Instant::now();
 			apply_unavatar_material_texture_asset_refs(&mut scene, root, &texture_asset_map);
@@ -13716,7 +13746,10 @@ mod tests {
 
 	#[test]
 	fn vertices_that_no_face_uses_are_dropped() {
-		let mut buf = test_skin_primitive(vec![[0, 0, 0, 0], [1, 0, 0, 0], [2, 0, 0, 0], [3, 0, 0, 0]], vec![[1.0, 0.0, 0.0, 0.0]; 4]);
+		let mut buf = test_skin_primitive(
+			vec![[0, 0, 0, 0], [1, 0, 0, 0], [2, 0, 0, 0], [3, 0, 0, 0]],
+			vec![[1.0, 0.0, 0.0, 0.0]; 4],
+		);
 		buf.positions = (0..4).map(|i| [i as f32, 0.0, 0.0]).collect();
 		buf.indices = Some(vec![3, 1, 3]);
 		buf.morph_targets = vec![UnaMorphTargetDeltas {
@@ -13802,7 +13835,11 @@ mod tests {
 		let read = |list: Value| {
 			let root = serde_json::json!({"extensions": {UN_AVATAR_EXTENSION_NAME: {"animator": {"controllers": list}}}});
 			let list = unavatar_extension_from_root(&root).unwrap().source["animator"]["controllers"].take();
-			let kinds = list.as_array().unwrap().iter().map(|c| c["vrcLayerType"].as_str().unwrap().to_string());
+			let kinds = list
+				.as_array()
+				.unwrap()
+				.iter()
+				.map(|c| c["vrcLayerType"].as_str().unwrap().to_string());
 			kinds.collect::<Vec<_>>()
 		};
 		let one = |source: &str, kind: &str| serde_json::json!({"source": source, "vrcLayerType": kind});
@@ -14517,7 +14554,12 @@ mod tests {
 			}
 		));
 		let look = |i: usize| match constraints[i].kind {
-			UnaNodeConstraintKind::UnityAim { world_up_type, world_up_node, rotation_offset, .. } => (world_up_type, world_up_node, rotation_offset),
+			UnaNodeConstraintKind::UnityAim {
+				world_up_type,
+				world_up_node,
+				rotation_offset,
+				..
+			} => (world_up_type, world_up_node, rotation_offset),
 			_ => panic!("{:?}", constraints[i].kind),
 		};
 		let (up, node, [_, _, z, _]) = look(4);
@@ -15004,7 +15046,10 @@ mod tests {
 		type Case = (&'static [&'static [usize]], &'static [(usize, &'static [f32])]);
 		let cases: &[Case] = &[
 			(&[&[1], &[2], &[3], &[]], &[(3, &[0.0, 40.0])]),
-			(&[&[1], &[2], &[3], &[4], &[5], &[6], &[7], &[]], &[(7, &[0.0, 8.0, 16.0, 24.0, 32.0, 40.0])]),
+			(
+				&[&[1], &[2], &[3], &[4], &[5], &[6], &[7], &[]],
+				&[(7, &[0.0, 8.0, 16.0, 24.0, 32.0, 40.0])],
+			),
 			// 付け根が枝分かれする。短い枝も、一番長い枝の長さで読む。
 			(&[&[1], &[2, 4], &[3], &[], &[5], &[]], &[(3, &[40.0]), (5, &[40.0])]),
 			(
@@ -15012,7 +15057,10 @@ mod tests {
 				&[(3, &[10.0]), (8, &[10.0, 20.0, 30.0, 40.0])],
 			),
 			// 2本目で枝分かれする。
-			(&[&[1], &[2], &[3, 5], &[4], &[], &[6], &[]], &[(2, &[0.0]), (4, &[40.0]), (6, &[40.0])]),
+			(
+				&[&[1], &[2], &[3, 5], &[4], &[], &[6], &[]],
+				&[(2, &[0.0]), (4, &[40.0]), (6, &[40.0])],
+			),
 		];
 		for (children, expected) in cases {
 			let mut scene = UnaSceneSnapshot {
@@ -15047,7 +15095,10 @@ mod tests {
 				// 最後の値は、回らない先端の分。
 				let turning = &group.max_angle_x_samples[..group.bone_node_indices.len() - 2];
 				assert_eq!(turning.len(), angles.len(), "{children:?} {tip}");
-				assert!(turning.iter().zip(*angles).all(|(a, b)| (a - b).abs() < 0.01), "{children:?} {tip}: {turning:?}");
+				assert!(
+					turning.iter().zip(*angles).all(|(a, b)| (a - b).abs() < 0.01),
+					"{children:?} {tip}: {turning:?}"
+				);
 			}
 		}
 	}
@@ -15126,7 +15177,10 @@ mod tests {
 			let turned = Quat::from_euler(glam::EulerRot::XYZ, x.to_radians(), y.to_radians(), z.to_radians()) * glam::Vec3::Y;
 			turned.angle_between(glam::Vec3::Y).to_degrees()
 		};
-		assert!((tilt(samples[0]) - 20.0).abs() < 0.1 && (tilt(samples[1]) - 10.0).abs() < 0.1, "{samples:?}");
+		assert!(
+			(tilt(samples[0]) - 20.0).abs() < 0.1 && (tilt(samples[1]) - 10.0).abs() < 0.1,
+			"{samples:?}"
+		);
 	}
 
 	#[test]
@@ -18441,7 +18495,9 @@ mod tests {
 			"floatParams": { "_ZWrite": 1.0, "_ZTest": 2.0, "_PreZWrite": 0.0 },
 		});
 
-		let blend = unavatar_liltoon_like_from_extras(&extras).expect("liltoon_like material").blend_state;
+		let blend = unavatar_liltoon_like_from_extras(&extras)
+			.expect("liltoon_like material")
+			.blend_state;
 
 		assert!(blend.back_pass);
 		assert_eq!((blend.zwrite_factor, blend.ztest), (1.0, 2));
@@ -19750,9 +19806,16 @@ mod tests {
 	#[test]
 	fn bilateral_blink_is_scoped_to_the_viseme_mesh_without_an_explicit_blink() {
 		let mut scene = UnaSceneSnapshot {
-			nodes: vec![test_scene_node("Root", vec![1, 2]), test_scene_node("Face", vec![]), test_scene_node("Coat", vec![])],
+			nodes: vec![
+				test_scene_node("Root", vec![1, 2]),
+				test_scene_node("Face", vec![]),
+				test_scene_node("Coat", vec![]),
+			],
 			roots: vec![0],
-			meshes: vec![vec![test_morph_primitive("vrc.Blink", 0.0)], vec![test_morph_primitive("vrc.Blink", 0.0)]],
+			meshes: vec![
+				vec![test_morph_primitive("vrc.Blink", 0.0)],
+				vec![test_morph_primitive("vrc.Blink", 0.0)],
+			],
 			..Default::default()
 		};
 		scene.nodes[1].mesh = Some(0);
@@ -19812,11 +19875,16 @@ mod tests {
 	#[test]
 	fn legacy_fx_only_infers_a_unique_tracked_face_and_positive_channels() {
 		let mut scene = UnaSceneSnapshot {
-			nodes: vec![test_scene_node("Root", vec![1, 2]), test_scene_node("Face", vec![]), test_scene_node("Coat", vec![])],
+			nodes: vec![
+				test_scene_node("Root", vec![1, 2]),
+				test_scene_node("Face", vec![]),
+				test_scene_node("Coat", vec![]),
+			],
 			roots: vec![0],
 			meshes: vec![
 				["Smile", "Jaw_Open", "EyeBlinkLeft", "eyeBlinkRight", "Setup"]
-					.map(|name| test_morph_primitive(name, 0.0)).to_vec(),
+					.map(|name| test_morph_primitive(name, 0.0))
+					.to_vec(),
 				vec![test_morph_primitive("Smile", 0.0)],
 			],
 			..Default::default()
@@ -23606,10 +23674,16 @@ mod tests {
 		explicit["generator"] = "external".into();
 		let mut adjustment = explicit["wardrobe"]["sets"][0]["operations"][1].clone();
 		adjustment["value"] = 25.into();
-		explicit["wardrobe"]["sets"][1]["operations"].as_array_mut().unwrap().push(adjustment);
+		explicit["wardrobe"]["sets"][1]["operations"]
+			.as_array_mut()
+			.unwrap()
+			.push(adjustment);
 		dress_visibility::prepare(scene, &mut explicit);
 		assert!(explicit["modularAvatar"]["components"][0][dress_visibility::GARMENTS].is_array());
-		assert_eq!(explicit["wardrobe"]["sets"][1]["operations"].as_array().unwrap().last().unwrap()["value"], 25);
+		assert_eq!(
+			explicit["wardrobe"]["sets"][1]["operations"].as_array().unwrap().last().unwrap()["value"],
+			25
+		);
 		dress_visibility::prepare(scene, s);
 		let mut report = ImportReport::default();
 		apply_unavatar_base_wardrobe(scene, u, &mut report);

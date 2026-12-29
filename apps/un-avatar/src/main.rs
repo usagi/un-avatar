@@ -2,8 +2,6 @@
 
 mod archive;
 mod backend;
-mod i18n;
-mod icons;
 mod dresser;
 mod dressing;
 mod fidelity;
@@ -11,6 +9,8 @@ mod fitting;
 #[cfg(test)]
 mod fitting_test;
 mod history;
+mod i18n;
+mod icons;
 mod keys;
 mod knobs;
 mod link;
@@ -28,13 +28,13 @@ mod ui;
 mod unpm_guard;
 mod wardrobe;
 
+use crate::theme::ThemePreference;
 use backend::{AppEvent, BackendCmd, BackendEvent, spawn_backend};
 use state::{Action, AppState, FieldId, Tab};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
-use crate::theme::ThemePreference;
 use tray::TrayController;
 use ui::FontSet;
 use unuit::Bounds;
@@ -62,12 +62,8 @@ fn load_font_set() -> Result<FontSet, String> {
 			FontArc::try_from_vec(bytes).ok()
 		};
 		let windir = PathBuf::from(std::env::var_os("WINDIR").ok_or("missing WINDIR")?).join("Fonts");
-		let reg_latin = ["segoeui.ttf", "arial.ttf"]
-			.into_iter()
-			.find_map(|f| load_path(&windir.join(f)));
-		let bold_latin = ["segoeuib.ttf", "arialbd.ttf"]
-			.into_iter()
-			.find_map(|f| load_path(&windir.join(f)));
+		let reg_latin = ["segoeui.ttf", "arial.ttf"].into_iter().find_map(|f| load_path(&windir.join(f)));
+		let bold_latin = ["segoeuib.ttf", "arialbd.ttf"].into_iter().find_map(|f| load_path(&windir.join(f)));
 		let reg_ja = ["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"]
 			.into_iter()
 			.find_map(|f| load_path(&windir.join(f)));
@@ -148,25 +144,39 @@ fn save_rgb_png(path: &Path, pixels: &[u32], width: usize, height: usize) -> Res
 /// Replay two transparent Renderer captures through the actual stage without loading a profile.
 #[test]
 fn release_stage_replay() {
-	let Some(dir) = std::env::var_os("UNA_RELEASE_STAGE").map(PathBuf::from) else { return };
-	let looks: Vec<_> = ["base", "dress"].into_iter().map(|id| {
-		let rgba = image::open(dir.join(format!("{id}.png"))).unwrap().to_rgba8();
-		// Match PreviewImage::crop in the Renderer. A full transparent canvas would lift the feet off the stage.
-		let canvas = rgba.dimensions();
-		let (mut left, mut top) = canvas;
-		let (mut right, mut bottom) = (0, 0);
-		for (x, y, _) in rgba.enumerate_pixels().filter(|(_, _, p)| p[3] > 3) {
-			left = left.min(x);
-			top = top.min(y);
-			right = right.max(x + 1);
-			bottom = bottom.max(y + 1);
-		}
-		assert!(right > left && bottom > top, "empty Renderer capture: {id}");
-		let size = (right - left, bottom - top);
-		let rgba = image::imageops::crop_imm(&rgba, left, top, size.0, size.1).to_image().into_raw();
-		let picture = picture::Picture { canvas, origin: (left, top), size, rgba };
-		wardrobe::Look { id: id.into(), picture, worn: true }
-	}).collect();
+	let Some(dir) = std::env::var_os("UNA_RELEASE_STAGE").map(PathBuf::from) else {
+		return;
+	};
+	let looks: Vec<_> = ["base", "dress"]
+		.into_iter()
+		.map(|id| {
+			let rgba = image::open(dir.join(format!("{id}.png"))).unwrap().to_rgba8();
+			// Match PreviewImage::crop in the Renderer. A full transparent canvas would lift the feet off the stage.
+			let canvas = rgba.dimensions();
+			let (mut left, mut top) = canvas;
+			let (mut right, mut bottom) = (0, 0);
+			for (x, y, _) in rgba.enumerate_pixels().filter(|(_, _, p)| p[3] > 3) {
+				left = left.min(x);
+				top = top.min(y);
+				right = right.max(x + 1);
+				bottom = bottom.max(y + 1);
+			}
+			assert!(right > left && bottom > top, "empty Renderer capture: {id}");
+			let size = (right - left, bottom - top);
+			let rgba = image::imageops::crop_imm(&rgba, left, top, size.0, size.1).to_image().into_raw();
+			let picture = picture::Picture {
+				canvas,
+				origin: (left, top),
+				size,
+				rgba,
+			};
+			wardrobe::Look {
+				id: id.into(),
+				picture,
+				worn: true,
+			}
+		})
+		.collect();
 	let mut fonts = load_font_set().unwrap();
 	let (w, h) = (1440, 960);
 	let mut buf = vec![0u32; w * h];
@@ -238,7 +248,13 @@ fn with_terms(s: &mut AppState) {
 		license: String::new(),
 		links: vec!["https://example.com/license".into()],
 	};
-	s.about.insert("rin".into(), wardrobe::About { terms: Some(sample), fidelity: None });
+	s.about.insert(
+		"rin".into(),
+		wardrobe::About {
+			terms: Some(sample),
+			fidelity: None,
+		},
+	);
 	s.set_current_scroll(420.);
 }
 
@@ -260,7 +276,13 @@ fn with_fidelity(s: &mut AppState) {
 			"leftOut": { "AudioSource": 2 },
 		} },
 	});
-	s.about.insert("rin".into(), wardrobe::About { terms: None, fidelity: un_avatar_core::fidelity::read(&sample) });
+	s.about.insert(
+		"rin".into(),
+		wardrobe::About {
+			terms: None,
+			fidelity: un_avatar_core::fidelity::read(&sample),
+		},
+	);
 	s.set_current_scroll(420.);
 }
 
@@ -268,7 +290,10 @@ fn with_fidelity(s: &mut AppState) {
 fn with_link(s: &mut AppState, step: link::Step) {
 	use link::Pc;
 	s.section = knobs::Section::Motion;
-	let pc = |name: &str, ip: &str| Pc { name: name.into(), senders: vec![vec![format!("{ip}:47447")]] };
+	let pc = |name: &str, ip: &str| Pc {
+		name: name.into(),
+		senders: vec![vec![format!("{ip}:47447")]],
+	};
 	s.link = Some(link::Link {
 		owner: "rin".into(),
 		name: "STUDIO-PC".into(),
@@ -283,106 +308,133 @@ fn render_preview_screenshots(out_dir: &Path) -> Result<(), String> {
 	use ThemePreference::{AnnularEclipse as Annular, LunarEclipse as Lunar, MidnightSun as Sun};
 	use knobs::Section;
 	use state::{Ask, Pref};
-	render_screens(out_dir, &[
-		("stage-annular.png", Tab::Home, Annular, "ja-JP", |_| {}),
-		("stage-empty-sun.png", Tab::Home, Sun, "ja-JP", |s| s.renderers.clear()),
-		("avatar-basic.png", Tab::Avatars, Annular, "ja-JP", |_| {}),
-		("avatar-sign.png", Tab::Avatars, Annular, "ja-JP", |s| {
-			let p=&mut s.profiles[s.selected_profile];
-            p.set(knobs::FX_SIGN,"Channel.webm");
-            p.set(knobs::FX_ANIM,true);
-            p.set(knobs::FX_AUDIO,true);
-            p.set(knobs::FX_WAIT,true);
-            s.set_current_scroll(240.);
-		}),
-		("avatar-sign-en.png", Tab::Avatars, Lunar, "en-US", |s| {
-			let p=&mut s.profiles[s.selected_profile];
-            p.set(knobs::FX_SIGN,"Channel.webm");
-            p.set(knobs::FX_ANIM,true);
-            p.set(knobs::FX_AUDIO,true);
-            p.set(knobs::FX_WAIT,true);
-            s.set_current_scroll(240.);
-		}),
-		("avatar-motion.png", Tab::Avatars, Lunar, "ja-JP", |s| s.section = Section::Motion),
-		("avatar-link-legacy.png", Tab::Avatars, Annular, "ja-JP", |s| {
-			s.section = Section::Motion;
-			let p = &mut s.profiles[s.selected_profile];
-			let raw = format!("[profile]\nid = {:?}\ndisplay_name = {:?}\n[motion.unmotion_zenoh]\nenabled = true\nconnect = '192.0.2.15:47447'\nkey = 'un-motion/frame'\n", p.id, p.name());
-			*p = profiles::AvatarProfile::parse(p.path.clone(), &raw).expect("legacy preview");
-		}),
-		("avatar-link.png", Tab::Avatars, Annular, "ja-JP", |s| with_link(s, link::Step::Idle)),
-		("avatar-link-refused-en.png", Tab::Avatars, Sun, "en-US", |s| with_link(s, link::Step::Refused)),
-		("avatar-link-none.png", Tab::Avatars, Lunar, "ja-JP", |s| {
-			with_link(s, link::Step::Idle);
-			*s.link.as_mut().unwrap() = link::Link { owner: "rin".into(), found: Some(Vec::new()), ..Default::default() };
-		}),
-		("avatar-look.png", Tab::Avatars, Annular, "ja-JP", |s| s.section = Section::Look),
-		("avatar-look-sun.png", Tab::Avatars, Sun, "ja-JP", |s| s.section = Section::Look),
-		("avatar-sway.png", Tab::Avatars, Annular, "ja-JP", |s| s.section = Section::Sway),
-		("avatar-sway-en.png", Tab::Avatars, Sun, "en-US", |s| {
-			s.section = Section::Sway;
-			s.sway_part = Some(1);
-		}),
-		("avatar-outfits.png", Tab::Avatars, Annular, "ja-JP", |s| {
-			s.profiles[0].set_model("C:/Avatars/Rin.vrm");
-			s.profiles[0].add_outfits(&["C:/Avatars/Rin_yukata.vrm".into(), "C:/Avatars/Rin_winter.vrm".into()]);
-			s.profiles[0].name_outfit(1, "浴衣");
-		}),
-		("avatar-motions.png", Tab::Avatars, Annular, "ja-JP", |s| {
-			s.section = Section::Motion;
-			s.profiles[0].add_motions(&["C:/Avatars/Pose_peace.vrma".into(), "C:/Avatars/Dance_loop.vrma".into()]);
-			s.profiles[0].repeat_motion(1);
-		}),
-		("avatar-devices.png", Tab::Avatars, Annular, "ja-JP", with_devices),
-		("avatar-devices-en.png", Tab::Avatars, Sun, "en-US", with_devices),
-		("ask-plain.png", Tab::Avatars, Annular, "ja-JP", |s| {
-			with_devices(s);
-			s.ask = Some(Ask::Unshuffle);
-		}),
-		("avatar-terms.png", Tab::Avatars, Annular, "ja-JP", with_terms),
-		("avatar-terms-en.png", Tab::Avatars, Sun, "en-US", with_terms),
-		("avatar-fidelity.png", Tab::Avatars, Annular, "ja-JP", with_fidelity),
-		("avatar-fidelity-en.png", Tab::Avatars, Sun, "en-US", with_fidelity),
-		("avatar-keys.png", Tab::Avatars, Annular, "ja-JP", |s| {
-			s.section = Section::Keys;
-			let p = &mut s.profiles[0];
-			keys::assign(p, &keys::Target::Burst("hearts".into()), &keys::Trigger::Sign("heart".into()));
-			keys::assign(p, &keys::Target::Burst("confetti".into()), &keys::Trigger::Sign("clap".into()));
-			keys::assign(p, &keys::Target::Burst("confetti".into()), &keys::Trigger::Key("F9".into()));
-		}),
-		("avatar-keys-clash.png", Tab::Avatars, Annular, "ja-JP", |s| {
-			s.section = Section::Keys;
-			for (i, key) in [(0, "F9"), (0, "Escape"), (1, "F9")] {
-				let to = if key == "F9" { "confetti" } else { "hearts" };
-				keys::assign(&mut s.profiles[i], &keys::Target::Burst(to.into()), &keys::Trigger::Key(key.into()));
-			}
-			s.renderers[0].live.taken_keys = vec!["F9".into()];
-			s.settings.renderer_close_hotkey = "Escape".into();
-		}),
-		("avatar-keys-listen-en.png", Tab::Avatars, Sun, "en-US", |s| {
-			s.section = Section::Keys;
-			s.listening = Some(keys::Target::Burst("hearts".into()));
-		}),
-		("avatar-output.png", Tab::Avatars, Annular, "ja-JP", |s| s.section = Section::Output),
-		("avatar-output-en.png", Tab::Avatars, Lunar, "en-US", |s| s.section = Section::Output),
-		("dress.png", Tab::Avatars, Annular, "ja-JP", |s| s.dressing = Some(dressing::Dressing::sample())),
-		("dress-reading.png", Tab::Avatars, Annular, "ja-JP", |s| s.dressing.insert(dressing::Dressing::sample()).busy = Some(dressing::Busy::Reading)),
-		("dress-how-en.png", Tab::Avatars, Sun, "en-US", |s| s.dressing.insert(dressing::Dressing::sample()).view = dressing::View::Outfit(0)),
-		("dress-mix.png", Tab::Avatars, Annular, "ja-JP", |s| s.dressing.insert(dressing::Dressing::sample()).view = dressing::View::Mix(0)),
-		("dress-mix-en.png", Tab::Avatars, Sun, "en-US", |s| {
-			let d = s.dressing.insert(dressing::Dressing::sample());
-			(d.view, d.target, d.mixes[0].name) = (dressing::View::Mix(0), Some("Rin.unavatar".into()), "White boots".into());
-		}),
-		("dress-empty.png", Tab::Avatars, Lunar, "ja-JP", |s| s.dressing.insert(dressing::Dressing::default()).files = vec!["RibbonDress_Rin.zip".into()]),
-		("ask-exit.png", Tab::Avatars, Annular, "ja-JP", |s| s.ask = Some(Ask::PutAway(2))),
-		("settings-look.png", Tab::Settings, Lunar, "ja-JP", |_| {}),
-		("settings-start.png", Tab::Settings, Annular, "ja-JP", |s| {
-			s.pref = Pref::Start;
-			s.settings.system_tray_enabled = true;
-		}),
-		("settings-records.png", Tab::Settings, Annular, "ja-JP", |s| s.pref = Pref::Records),
-		("settings-about-en.png", Tab::Settings, Sun, "en-US", |s| s.pref = Pref::About),
-	])
+	render_screens(
+		out_dir,
+		&[
+			("stage-annular.png", Tab::Home, Annular, "ja-JP", |_| {}),
+			("stage-empty-sun.png", Tab::Home, Sun, "ja-JP", |s| s.renderers.clear()),
+			("avatar-basic.png", Tab::Avatars, Annular, "ja-JP", |_| {}),
+			("avatar-sign.png", Tab::Avatars, Annular, "ja-JP", |s| {
+				let p = &mut s.profiles[s.selected_profile];
+				p.set(knobs::FX_SIGN, "Channel.webm");
+				p.set(knobs::FX_ANIM, true);
+				p.set(knobs::FX_AUDIO, true);
+				p.set(knobs::FX_WAIT, true);
+				s.set_current_scroll(240.);
+			}),
+			("avatar-sign-en.png", Tab::Avatars, Lunar, "en-US", |s| {
+				let p = &mut s.profiles[s.selected_profile];
+				p.set(knobs::FX_SIGN, "Channel.webm");
+				p.set(knobs::FX_ANIM, true);
+				p.set(knobs::FX_AUDIO, true);
+				p.set(knobs::FX_WAIT, true);
+				s.set_current_scroll(240.);
+			}),
+			("avatar-motion.png", Tab::Avatars, Lunar, "ja-JP", |s| s.section = Section::Motion),
+			("avatar-link-legacy.png", Tab::Avatars, Annular, "ja-JP", |s| {
+				s.section = Section::Motion;
+				let p = &mut s.profiles[s.selected_profile];
+				let raw = format!(
+					"[profile]\nid = {:?}\ndisplay_name = {:?}\n[motion.unmotion_zenoh]\nenabled = true\nconnect = '192.0.2.15:47447'\nkey = 'un-motion/frame'\n",
+					p.id,
+					p.name()
+				);
+				*p = profiles::AvatarProfile::parse(p.path.clone(), &raw).expect("legacy preview");
+			}),
+			("avatar-link.png", Tab::Avatars, Annular, "ja-JP", |s| {
+				with_link(s, link::Step::Idle)
+			}),
+			("avatar-link-refused-en.png", Tab::Avatars, Sun, "en-US", |s| {
+				with_link(s, link::Step::Refused)
+			}),
+			("avatar-link-none.png", Tab::Avatars, Lunar, "ja-JP", |s| {
+				with_link(s, link::Step::Idle);
+				*s.link.as_mut().unwrap() = link::Link {
+					owner: "rin".into(),
+					found: Some(Vec::new()),
+					..Default::default()
+				};
+			}),
+			("avatar-look.png", Tab::Avatars, Annular, "ja-JP", |s| s.section = Section::Look),
+			("avatar-look-sun.png", Tab::Avatars, Sun, "ja-JP", |s| s.section = Section::Look),
+			("avatar-sway.png", Tab::Avatars, Annular, "ja-JP", |s| s.section = Section::Sway),
+			("avatar-sway-en.png", Tab::Avatars, Sun, "en-US", |s| {
+				s.section = Section::Sway;
+				s.sway_part = Some(1);
+			}),
+			("avatar-outfits.png", Tab::Avatars, Annular, "ja-JP", |s| {
+				s.profiles[0].set_model("C:/Avatars/Rin.vrm");
+				s.profiles[0].add_outfits(&["C:/Avatars/Rin_yukata.vrm".into(), "C:/Avatars/Rin_winter.vrm".into()]);
+				s.profiles[0].name_outfit(1, "浴衣");
+			}),
+			("avatar-motions.png", Tab::Avatars, Annular, "ja-JP", |s| {
+				s.section = Section::Motion;
+				s.profiles[0].add_motions(&["C:/Avatars/Pose_peace.vrma".into(), "C:/Avatars/Dance_loop.vrma".into()]);
+				s.profiles[0].repeat_motion(1);
+			}),
+			("avatar-devices.png", Tab::Avatars, Annular, "ja-JP", with_devices),
+			("avatar-devices-en.png", Tab::Avatars, Sun, "en-US", with_devices),
+			("ask-plain.png", Tab::Avatars, Annular, "ja-JP", |s| {
+				with_devices(s);
+				s.ask = Some(Ask::Unshuffle);
+			}),
+			("avatar-terms.png", Tab::Avatars, Annular, "ja-JP", with_terms),
+			("avatar-terms-en.png", Tab::Avatars, Sun, "en-US", with_terms),
+			("avatar-fidelity.png", Tab::Avatars, Annular, "ja-JP", with_fidelity),
+			("avatar-fidelity-en.png", Tab::Avatars, Sun, "en-US", with_fidelity),
+			("avatar-keys.png", Tab::Avatars, Annular, "ja-JP", |s| {
+				s.section = Section::Keys;
+				let p = &mut s.profiles[0];
+				keys::assign(p, &keys::Target::Burst("hearts".into()), &keys::Trigger::Sign("heart".into()));
+				keys::assign(p, &keys::Target::Burst("confetti".into()), &keys::Trigger::Sign("clap".into()));
+				keys::assign(p, &keys::Target::Burst("confetti".into()), &keys::Trigger::Key("F9".into()));
+			}),
+			("avatar-keys-clash.png", Tab::Avatars, Annular, "ja-JP", |s| {
+				s.section = Section::Keys;
+				for (i, key) in [(0, "F9"), (0, "Escape"), (1, "F9")] {
+					let to = if key == "F9" { "confetti" } else { "hearts" };
+					keys::assign(&mut s.profiles[i], &keys::Target::Burst(to.into()), &keys::Trigger::Key(key.into()));
+				}
+				s.renderers[0].live.taken_keys = vec!["F9".into()];
+				s.settings.renderer_close_hotkey = "Escape".into();
+			}),
+			("avatar-keys-listen-en.png", Tab::Avatars, Sun, "en-US", |s| {
+				s.section = Section::Keys;
+				s.listening = Some(keys::Target::Burst("hearts".into()));
+			}),
+			("avatar-output.png", Tab::Avatars, Annular, "ja-JP", |s| s.section = Section::Output),
+			("avatar-output-en.png", Tab::Avatars, Lunar, "en-US", |s| {
+				s.section = Section::Output
+			}),
+			("dress.png", Tab::Avatars, Annular, "ja-JP", |s| {
+				s.dressing = Some(dressing::Dressing::sample())
+			}),
+			("dress-reading.png", Tab::Avatars, Annular, "ja-JP", |s| {
+				s.dressing.insert(dressing::Dressing::sample()).busy = Some(dressing::Busy::Reading)
+			}),
+			("dress-how-en.png", Tab::Avatars, Sun, "en-US", |s| {
+				s.dressing.insert(dressing::Dressing::sample()).view = dressing::View::Outfit(0)
+			}),
+			("dress-mix.png", Tab::Avatars, Annular, "ja-JP", |s| {
+				s.dressing.insert(dressing::Dressing::sample()).view = dressing::View::Mix(0)
+			}),
+			("dress-mix-en.png", Tab::Avatars, Sun, "en-US", |s| {
+				let d = s.dressing.insert(dressing::Dressing::sample());
+				(d.view, d.target, d.mixes[0].name) = (dressing::View::Mix(0), Some("Rin.unavatar".into()), "White boots".into());
+			}),
+			("dress-empty.png", Tab::Avatars, Lunar, "ja-JP", |s| {
+				s.dressing.insert(dressing::Dressing::default()).files = vec!["RibbonDress_Rin.zip".into()]
+			}),
+			("ask-exit.png", Tab::Avatars, Annular, "ja-JP", |s| s.ask = Some(Ask::PutAway(2))),
+			("settings-look.png", Tab::Settings, Lunar, "ja-JP", |_| {}),
+			("settings-start.png", Tab::Settings, Annular, "ja-JP", |s| {
+				s.pref = Pref::Start;
+				s.settings.system_tray_enabled = true;
+			}),
+			("settings-records.png", Tab::Settings, Annular, "ja-JP", |s| s.pref = Pref::Records),
+			("settings-about-en.png", Tab::Settings, Sun, "en-US", |s| s.pref = Pref::About),
+		],
+	)
 }
 
 struct ShellApp {
@@ -455,10 +507,14 @@ impl ShellApp {
 					if *state == ElementState::Pressed {
 						self.state.pressed = hit;
 					} else {
-						if hit == down && let Some((_, b)) = self.hits.iter().find(|(a, _)| Some(*a) == hit)
-							&& let Some(room) = self.state.fitting.as_mut() && room.live {
+						if hit == down
+							&& let Some((_, b)) = self.hits.iter().find(|(a, _)| Some(*a) == hit)
+							&& let Some(room) = self.state.fitting.as_mut()
+							&& room.live
+						{
 							room.proof.track = false;
-							room.lens.locate((self.cursor.0 - b.x) / b.w, (self.cursor.1 - b.y) / b.h, b.w / b.h);
+							room.lens
+								.locate((self.cursor.0 - b.x) / b.w, (self.cursor.1 - b.y) / b.h, b.w / b.h);
 							room.proof.update(room.lens);
 						}
 						self.state.pressed = None;
@@ -511,13 +567,17 @@ impl ShellApp {
 								};
 								room.proof.track = false;
 								room.lens.pan(dx, dy, b.w / b.h);
-							room.proof.update(room.lens);
+								room.proof.update(room.lens);
 							}
 						}
-						Key::Character(ref key) if matches!(key.as_str(), "1" | "2" | "4" | "6") => self.state.apply(Fit(Op::Magnify(key.as_bytes()[0] - b'0'))),
+						Key::Character(ref key) if matches!(key.as_str(), "1" | "2" | "4" | "6") => {
+							self.state.apply(Fit(Op::Magnify(key.as_bytes()[0] - b'0')))
+						}
 						Key::Named(NamedKey::Tab) => self.move_focus(self.mods.shift_key()),
 						Key::Named(NamedKey::Enter | NamedKey::Space) => {
-							if let Some(a @ Fit(Op::Live | Op::Back | Op::Magnify(_) | Op::Locate | Op::Proof)) = self.state.focused { self.state.apply(a) }
+							if let Some(a @ Fit(Op::Live | Op::Back | Op::Magnify(_) | Op::Locate | Op::Proof)) = self.state.focused {
+								self.state.apply(a)
+							}
 						}
 						_ => {}
 					}
@@ -609,15 +669,22 @@ impl ShellApp {
 
 	/// 舞台が目に入る間だけ、姿を送ってもらう。
 	fn sync_watch(&mut self) {
-		let seen = self.window.as_ref().filter(|w| w.is_visible() != Some(false) && w.is_minimized() != Some(true));
-		let want = seen.filter(|_| self.state.fitting.as_ref().is_none_or(|r| r.live) && self.state.tab != Tab::Settings && !self.state.renderers.is_empty()).map(|w| {
-			let size = w.inner_size();
-			// 画面に出る大きさより細かい絵は要らない。
-			let high = (size.height as f32 * 0.72) as u32;
-			// 揺れを見る間だけ、なめらかに送ってもらう。
-			let every = self.state.picture_every().as_millis() as u32;
-			((size.width as f32 * 0.9) as u32, high.clamp(240, 900), every)
-		});
+		let seen = self
+			.window
+			.as_ref()
+			.filter(|w| w.is_visible() != Some(false) && w.is_minimized() != Some(true));
+		let want = seen
+			.filter(|_| {
+				self.state.fitting.as_ref().is_none_or(|r| r.live) && self.state.tab != Tab::Settings && !self.state.renderers.is_empty()
+			})
+			.map(|w| {
+				let size = w.inner_size();
+				// 画面に出る大きさより細かい絵は要らない。
+				let high = (size.height as f32 * 0.72) as u32;
+				// 揺れを見る間だけ、なめらかに送ってもらう。
+				let every = self.state.picture_every().as_millis() as u32;
+				((size.width as f32 * 0.9) as u32, high.clamp(240, 900), every)
+			});
 		if want != self.watching {
 			self.watching = want;
 			let _ = self.backend.send(BackendCmd::WatchStage(want));
@@ -674,7 +741,11 @@ impl ShellApp {
 	/// 書いている欄の、押した場所へ移る。まだ描いていない欄なら、描いた後で移る。
 	fn point_field(&mut self, x: f32, extend: bool) {
 		let Some((id, field)) = &mut self.state.active_field else { return };
-		let view = self.fonts.edit.as_ref().filter(|e| e.id == *id && e.run.plan().display() == field.value());
+		let view = self
+			.fonts
+			.edit
+			.as_ref()
+			.filter(|e| e.id == *id && e.run.plan().display() == field.value());
 		let Some(view) = view else {
 			self.point_later = Some((x, extend));
 			return;
@@ -736,11 +807,8 @@ impl ShellApp {
 			win.set_theme(Some(if dark { WinitTheme::Dark } else { WinitTheme::Light }));
 			self.last_dark = Some(dark);
 		}
-		self.tray.sync(
-			self.state.settings.system_tray_enabled,
-			self.state.brand.as_ref(),
-			&self.state.i18n,
-		);
+		self.tray
+			.sync(self.state.settings.system_tray_enabled, self.state.brand.as_ref(), &self.state.i18n);
 		let size = win.inner_size();
 		if size.width == 0 || size.height == 0 {
 			return;
@@ -754,7 +822,14 @@ impl ShellApp {
 		let Ok(mut buffer) = surface.buffer_mut() else {
 			return;
 		};
-		let out = ui::render(&mut buffer, size.width as usize, size.height as usize, self.scale, &mut self.fonts, &self.state);
+		let out = ui::render(
+			&mut buffer,
+			size.width as usize,
+			size.height as usize,
+			self.scale,
+			&mut self.fonts,
+			&self.state,
+		);
 		self.hits = out.hits;
 		self.max_scroll = out.max_scroll;
 		(self.list_rect, self.list_max) = (out.list_rect, out.list_max);
@@ -820,11 +895,8 @@ impl ApplicationHandler<AppEvent> for ShellApp {
 		self.last_dark = Some(dark);
 		self.window = Some(window.clone());
 		self.surface = Some(surface);
-		self.tray.sync(
-			self.state.settings.system_tray_enabled,
-			self.state.brand.as_ref(),
-			&self.state.i18n,
-		);
+		self.tray
+			.sync(self.state.settings.system_tray_enabled, self.state.brand.as_ref(), &self.state.i18n);
 		if self.state.settings.auto_launch_selected_on_startup && !self.state.profiles.is_empty() {
 			self.state.apply(Action::Launch(self.state.selected_profile));
 		}
@@ -860,8 +932,20 @@ impl ApplicationHandler<AppEvent> for ShellApp {
 		if due {
 			self.picture_due = None;
 		}
-		let fitting = self.state.fitting.as_ref().filter(|r| r.waiting()).map(|_| now + Duration::from_millis(35));
-		event_loop.set_control_flow(self.picture_due.into_iter().chain(banner).chain(fitting).min().map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+		let fitting = self
+			.state
+			.fitting
+			.as_ref()
+			.filter(|r| r.waiting())
+			.map(|_| now + Duration::from_millis(35));
+		event_loop.set_control_flow(
+			self.picture_due
+				.into_iter()
+				.chain(banner)
+				.chain(fitting)
+				.min()
+				.map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
+		);
 	}
 
 	fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
@@ -869,7 +953,8 @@ impl ApplicationHandler<AppEvent> for ShellApp {
 			AppEvent::Backend(ev @ BackendEvent::Picture { .. }) => {
 				self.state.handle_backend_event(ev);
 				self.flush_backend_cmds();
-				self.picture_due.get_or_insert(self.picture_painted + self.state.picture_every() - Duration::from_millis(10));
+				self.picture_due
+					.get_or_insert(self.picture_painted + self.state.picture_every() - Duration::from_millis(10));
 			}
 			AppEvent::Backend(ev) => {
 				self.state.handle_backend_event(ev);
@@ -893,7 +978,8 @@ impl ApplicationHandler<AppEvent> for ShellApp {
 				self.show_window();
 				// たずねている間は、UNPM を待たせない。答えて終われば、更新は続く。
 				if let Err(error) = un_packagemanager::decline_close() {
-					self.state.log(state::LogLevel::Warn, format!("UNPM was not told that the app stays open: {error}"));
+					self.state
+						.log(state::LogLevel::Warn, format!("UNPM was not told that the app stays open: {error}"));
 				}
 			}
 		}
@@ -943,10 +1029,7 @@ impl ApplicationHandler<AppEvent> for ShellApp {
 			WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
 			WindowEvent::Resized(_) => {
 				if let Some(w) = &self.window {
-					if self.state.settings.system_tray_enabled
-						&& self.state.settings.minimize_to_tray
-						&& w.is_minimized() == Some(true)
-					{
+					if self.state.settings.system_tray_enabled && self.state.settings.minimize_to_tray && w.is_minimized() == Some(true) {
 						w.set_visible(false);
 					} else {
 						w.request_redraw();
@@ -997,7 +1080,11 @@ impl ApplicationHandler<AppEvent> for ShellApp {
 					}
 				}
 			}
-			WindowEvent::MouseInput { state: btn_state, button: MouseButton::Left, .. } => {
+			WindowEvent::MouseInput {
+				state: btn_state,
+				button: MouseButton::Left,
+				..
+			} => {
 				let hit = self.hit_test(self.cursor.0, self.cursor.1);
 				match btn_state {
 					ElementState::Pressed => {
@@ -1126,7 +1213,8 @@ impl ApplicationHandler<AppEvent> for ShellApp {
 					Some((_, field)) if field.composing() => Typing::Composing,
 					Some(_) => Typing::Field,
 				};
-				let act = controls::key(&event.logical_key, event.physical_key, self.mods).and_then(|input| CONTROLS.key(input, event.repeat, typing));
+				let act = controls::key(&event.logical_key, event.physical_key, self.mods)
+					.and_then(|input| CONTROLS.key(input, event.repeat, typing));
 				if act == Some(Target::App(Act::Save)) && self.state.tab == Tab::Avatars {
 					// 文字を入力している途中でも、その文字ごと保存する。
 					if self.state.active_field.is_some() {
@@ -1168,7 +1256,9 @@ impl ApplicationHandler<AppEvent> for ShellApp {
 				let mut dirty = true;
 				match &event.logical_key {
 					// 修飾キーと一緒なら、ほかの割り当て。
-					Key::Character(c) if matches!(c.as_str(), "1" | "2" | "3") && !(self.mods - ModifiersState::SHIFT).is_empty() => dirty = false,
+					Key::Character(c) if matches!(c.as_str(), "1" | "2" | "3") && !(self.mods - ModifiersState::SHIFT).is_empty() => {
+						dirty = false
+					}
 					Key::Character(c) => match c.to_ascii_lowercase().as_str() {
 						"1" => self.state.apply(Action::Nav(Tab::Home)),
 						"2" => self.state.apply(Action::Nav(Tab::Avatars)),
@@ -1176,7 +1266,9 @@ impl ApplicationHandler<AppEvent> for ShellApp {
 						_ => dirty = false,
 					},
 					Key::Named(NamedKey::Tab) => self.move_focus(self.mods.shift_key()),
-					Key::Named(key @ (NamedKey::ArrowLeft | NamedKey::ArrowRight)) if matches!(self.state.focused, Some(Action::Slide(_))) => {
+					Key::Named(key @ (NamedKey::ArrowLeft | NamedKey::ArrowRight))
+						if matches!(self.state.focused, Some(Action::Slide(_))) =>
+					{
 						if let Some(Action::Slide(knob)) = self.state.focused {
 							self.state.nudge(knob, if *key == NamedKey::ArrowLeft { -1. } else { 1. });
 						}
@@ -1208,10 +1300,7 @@ impl ApplicationHandler<AppEvent> for ShellApp {
 fn main() {
 	let args: Vec<String> = std::env::args().skip(1).collect();
 	if let Some(idx) = args.iter().position(|a| a == "--preview-screenshot") {
-		let dir = args
-			.get(idx + 1)
-			.map(PathBuf::from)
-			.unwrap_or_else(|| PathBuf::from("preview"));
+		let dir = args.get(idx + 1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("preview"));
 		if let Err(err) = render_preview_screenshots(&dir) {
 			eprintln!("{err}");
 			std::process::exit(1);
@@ -1232,10 +1321,16 @@ fn main() {
 		}
 	}
 	// An avatar's own menu asks for the page of that avatar.
-	let page = args.iter().position(|a| a == "--open-profile-manifest").and_then(|at| args.get(at + 1)).map(std::path::Path::new);
+	let page = args
+		.iter()
+		.position(|a| a == "--open-profile-manifest")
+		.and_then(|at| args.get(at + 1))
+		.map(std::path::Path::new);
 	let title = window_title(env!("CARGO_PKG_VERSION"));
 	let place = un_avatar_core::config_dir();
-	let Some(_only) = single::claim(&place, page, || single::show_existing(&title)) else { return };
+	let Some(_only) = single::claim(&place, page, || single::show_existing(&title)) else {
+		return;
+	};
 
 	let fonts = load_font_set().expect("load fonts");
 	let event_loop = EventLoop::<AppEvent>::with_user_event().build().expect("create event loop");

@@ -6,10 +6,10 @@ use crate::i18n::Msg;
 use crate::keys::{self, Target};
 use crate::knobs::{self, KNOBS, Kind, SECTIONS, SIZES, Section};
 use crate::link::{Link, Step};
-use crate::stage::Condition;
-use crate::sway::{self, FEELS, PARTS, SWAY_KNOBS};
 use crate::profiles::{AvatarProfile, Past};
+use crate::stage::Condition;
 use crate::state::{Action, AppState, Ask, Dot, FieldId, LogFilter, LogLevel, Pref, SWAY_SLIDE, SettingToggle, ThemeOption};
+use crate::sway::{self, FEELS, PARTS, SWAY_KNOBS};
 use crate::terms::{Business, Change, Content, Terms, Who};
 use crate::theme::{AppKeyColor, ResolvedPalette, ThemeId, ThemePreference};
 use un_avatar_core::fidelity::{Fidelity, Grade};
@@ -32,18 +32,36 @@ struct Page {
 
 fn open(ui: &mut Painter<'_>, fw: f32, fh: f32, title: &str, sub: &str) -> Page {
 	ui.heading(area(MARGIN, HEADER_H + 14., fw - MARGIN * 2., 44.), 32., ui.p.text, title);
-	ui.text(MARGIN + 1., HEADER_H + 60., fw - MARGIN * 2., 24., 15., false, ui.p.text_secondary, sub);
+	ui.text(
+		MARGIN + 1.,
+		HEADER_H + 60.,
+		fw - MARGIN * 2.,
+		24.,
+		15.,
+		false,
+		ui.p.text_secondary,
+		sub,
+	);
 	let top = HEADER_H + 108.;
 	let height = (fh - top - 16.).max(120.);
 	let list = area(MARGIN, top, if fw >= 1180. { 300. } else { 250. }, height);
 	let x = list.right() + 34.;
 	ui.rect(area(list.right() + 16., top, 1., height), 0., ui.p.border, 0.55, 0.);
-	Page { list, detail: area(x, top, fw - MARGIN - x, height) }
+	Page {
+		list,
+		detail: area(x, top, fw - MARGIN - x, height),
+	}
 }
 
 enum Item<'a> {
 	Head(&'a str),
-	Row { action: Action, on: bool, dot: Option<Dot>, title: String, note: String },
+	Row {
+		action: Action,
+		on: bool,
+		dot: Option<Dot>,
+		title: String,
+		note: String,
+	},
 	Button(&'a str, Action),
 }
 
@@ -63,7 +81,13 @@ fn list(ui: &mut Painter<'_>, b: Bounds, items: &[Item<'_>]) {
 					ui.key_button(area(b.x + 4., y + 8., w, 42.), label, *action, false);
 					y += 58.;
 				}
-				Item::Row { action, on, dot, title, note } => {
+				Item::Row {
+					action,
+					on,
+					dot,
+					title,
+					note,
+				} => {
 					let r = area(b.x, y, b.w - 6., ROW - 4.);
 					if *on {
 						ui.rect(r, 12., ui.p.card_selected, 0.95, 0.);
@@ -81,7 +105,16 @@ fn list(ui: &mut Painter<'_>, b: Bounds, items: &[Item<'_>]) {
 						ui.text(x, r.y, w, r.h, 14., *on, ui.p.text, title);
 					} else {
 						ui.text(x, r.y + 5., w, 21., 14., *on, ui.p.text, title);
-						ui.text(x, r.y + 26., w, 18., 12., false, if *dot == Some(Dot::Need) { ui.p.warning } else { ui.p.text_muted }, note);
+						ui.text(
+							x,
+							r.y + 26.,
+							w,
+							18.,
+							12.,
+							false,
+							if *dot == Some(Dot::Need) { ui.p.warning } else { ui.p.text_muted },
+							note,
+						);
 					}
 					ui.hit(*action, r);
 					y += ROW;
@@ -99,7 +132,9 @@ fn draw_dot(ui: &mut Painter<'_>, x: f32, y: f32, dot: Dot) {
 		Dot::Off => ui.circle(x, y, 4., ui.p.text_muted, 1., 1.4),
 		Dot::Need => {
 			let c = ui.p.warning;
-			ui.run_clipped(false, |k| k.polygon_alpha(&[[x, y - 5.4], [x + 5.6, y + 4.4], [x - 5.6, y + 4.4]], c, 1.));
+			ui.run_clipped(false, |k| {
+				k.polygon_alpha(&[[x, y - 5.4], [x + 5.6, y + 4.4], [x - 5.6, y + 4.4]], c, 1.)
+			});
 		}
 	}
 }
@@ -148,7 +183,8 @@ impl Pen<'_, '_> {
 		draw_dot(self.ui, self.x + 5., self.y + 11., Dot::Need);
 		let w = self.column();
 		for line in self.ui.wrap(text, 13.5, false, w - 20., 4) {
-			self.ui.text(self.x + 20., self.y, w - 20., 22., 13.5, false, self.ui.p.warning, &line);
+			self.ui
+				.text(self.x + 20., self.y, w - 20., 22., 13.5, false, self.ui.p.warning, &line);
 			self.y += 22.;
 		}
 		self.y += 12.;
@@ -201,8 +237,25 @@ impl Pen<'_, '_> {
 			}
 			let b = area(x, self.y, w, 38.);
 			let hot = self.ui.is_hot(*action);
-			self.ui.rect(b, 11., if *on { mix_rgb(p.card_selected, p.key_bright, 0.22) } else { p.card_elevated }, if *on { 1. } else if hot { 0.8 } else { 0.35 }, 0.);
-			self.ui.rect(b, 11., if *on { p.key_primary } else { p.border }, 0.9, if *on { 1.4 } else { 1. });
+			self.ui.rect(
+				b,
+				11.,
+				if *on {
+					mix_rgb(p.card_selected, p.key_bright, 0.22)
+				} else {
+					p.card_elevated
+				},
+				if *on {
+					1.
+				} else if hot {
+					0.8
+				} else {
+					0.35
+				},
+				0.,
+			);
+			self.ui
+				.rect(b, 11., if *on { p.key_primary } else { p.border }, 0.9, if *on { 1.4 } else { 1. });
 			let (cx, cy) = (b.x + 17., b.y + 19.);
 			if *on {
 				self.ui.line(cx - 4., cy, cx - 1., cy + 3.5, 1.7, p.text, 1.);
@@ -210,7 +263,16 @@ impl Pen<'_, '_> {
 			} else {
 				self.ui.circle(cx, cy, 4.2, p.text_muted, 0.8, 1.2);
 			}
-			self.ui.text(b.x + 31., b.y, b.w - 34., 38., 13., *on, if *on { p.text } else { p.text_secondary }, label);
+			self.ui.text(
+				b.x + 31.,
+				b.y,
+				b.w - 34.,
+				38.,
+				13.,
+				*on,
+				if *on { p.text } else { p.text_secondary },
+				label,
+			);
 			self.ui.hit(*action, b);
 			x += w + 8.;
 		}
@@ -239,7 +301,14 @@ impl Pen<'_, '_> {
 		let track = area(b.x + 4., b.y + (tall - 24.) * 0.5, 42., 24.);
 		self.ui.rect(track, 12., if on { p.live } else { p.input_bg }, 1., 0.);
 		self.ui.rect(track, 12., if on { p.live } else { p.text_muted }, 1., 1.2);
-		self.ui.circle(if on { track.right() - 12. } else { track.x + 12. }, track.y + 12., 8., if on { p.bg } else { p.text_muted }, 1., 0.);
+		self.ui.circle(
+			if on { track.right() - 12. } else { track.x + 12. },
+			track.y + 12.,
+			8.,
+			if on { p.bg } else { p.text_muted },
+			1.,
+			0.,
+		);
 		if note.is_empty() {
 			self.ui.text(b.x + 60., b.y, b.w - 66., tall, 14., true, p.text, label);
 		} else {
@@ -252,7 +321,8 @@ impl Pen<'_, '_> {
 
 	fn fact(&mut self, label: &str, value: &str) {
 		self.ui.text(self.x, self.y, 150., 32., 13., false, self.ui.p.text_muted, label);
-		self.ui.text(self.x + 150., self.y, self.column() - 150., 32., 13.5, false, self.ui.p.text, value);
+		self.ui
+			.text(self.x + 150., self.y, self.column() - 150., 32., 13.5, false, self.ui.p.text, value);
 		self.y += 32.;
 	}
 
@@ -267,7 +337,11 @@ impl Pen<'_, '_> {
 		if !is_default {
 			let reset = self.ui.state.tr(Msg::KnobReset);
 			let b = area(track.right() + 76., self.y + 4., self.ui.text_w(reset, 12.5, false) + 18., 32.);
-			let color = if self.ui.is_hot(Action::KnobReset(index)) { c.text } else { c.text_muted };
+			let color = if self.ui.is_hot(Action::KnobReset(index)) {
+				c.text
+			} else {
+				c.text_muted
+			};
 			self.ui.text_center(b, 12.5, false, color, reset);
 			self.ui.hit(Action::KnobReset(index), b);
 		}
@@ -284,7 +358,11 @@ impl Pen<'_, '_> {
 		}
 		self.ui.text(self.x + 4., self.y, 180., 44., 14., false, c.text, name);
 		let (mut x, right) = (self.x + 194., self.x + w);
-		let (label, action) = if listening { (Msg::KeysStop, Action::StopListening) } else { (Msg::KeysAdd, Action::Listen(index)) };
+		let (label, action) = if listening {
+			(Msg::KeysStop, Action::StopListening)
+		} else {
+			(Msg::KeysAdd, Action::Listen(index))
+		};
 		let button_w = self.ui.text_w(s.tr(label), 13., true) + 30.;
 		let button = area(right - button_w - 4., self.y + 5., button_w, 34.);
 		self.ui.key_button(button, s.tr(label), action, false);
@@ -331,24 +409,48 @@ impl Pen<'_, '_> {
 					self.hint(note);
 				}
 				let now = knob.chosen(p);
-				let items: Vec<_> = list.iter().enumerate().map(|(i, (_, name))| (s.tr(*name), Action::KnobChoice(index, i), i == now)).collect();
+				let items: Vec<_> = list
+					.iter()
+					.enumerate()
+					.map(|(i, (_, name))| (s.tr(*name), Action::KnobChoice(index, i), i == now))
+					.collect();
 				self.choices(&items);
 			}
 			Kind::Number(list) => {
 				self.head(label);
 				let now = knob.chosen(p);
-				let items: Vec<_> = list.iter().enumerate().map(|(i, (_, name))| (s.tr(*name), Action::KnobChoice(index, i), i == now)).collect();
+				let items: Vec<_> = list
+					.iter()
+					.enumerate()
+					.map(|(i, (_, name))| (s.tr(*name), Action::KnobChoice(index, i), i == now))
+					.collect();
 				self.choices(&items);
 			}
 			Kind::Tint(list) => {
 				self.head(label);
 				let now = knob.chosen(p);
-				let items: Vec<_> = list.iter().enumerate().map(|(i, (_, name))| (s.tr(*name), Action::KnobChoice(index, i), i == now)).collect();
+				let items: Vec<_> = list
+					.iter()
+					.enumerate()
+					.map(|(i, (_, name))| (s.tr(*name), Action::KnobChoice(index, i), i == now))
+					.collect();
 				self.choices(&items);
 			}
 			Kind::Slider { min, max, unit, .. } => {
 				let value = knob.number(p);
-				let shown = s.i18n.format(unit, &[("value", &if unit == Msg::UnitMillimetre { format!("{:.0}", value * 1000.) } else if max > 20. { format!("{value:.0}") } else { format!("{value:.2}") })]);
+				let shown = s.i18n.format(
+					unit,
+					&[(
+						"value",
+						&if unit == Msg::UnitMillimetre {
+							format!("{:.0}", value * 1000.)
+						} else if max > 20. {
+							format!("{value:.0}")
+						} else {
+							format!("{value:.2}")
+						},
+					)],
+				);
 				self.slider(index, label, ((value - min) / (max - min)) as f32, &shown, knob.is_default(p));
 				if !note.is_empty() {
 					self.hint(note);
@@ -373,14 +475,25 @@ fn detail(ui: &mut Painter<'_>, b: Bounds, draw: impl FnOnce(&mut Pen<'_, '_>)) 
 	let scroll = ui.state.current_scroll();
 	// 輪郭の枠が切れないよう、少し内側から描く。
 	ui.with_clip(area(b.x - 8., b.y - 4., b.w + 14., b.h + 4.), |ui| {
-		let mut pen = Pen { ui, x: b.x, y: b.y + 2. - scroll, w: b.w };
+		let mut pen = Pen {
+			ui,
+			x: b.x,
+			y: b.y + 2. - scroll,
+			w: b.w,
+		};
 		draw(&mut pen);
 		(pen.y + scroll - b.bottom()).max(0.)
 	})
 }
 
 /// 保存の帯。右側の下端に固定し、中身と重ならないよう残りの領域を返す。
-fn save_bar<'a>(ui: &mut Painter<'_>, b: Bounds, note: &str, main: (&'a str, Action), other: impl IntoIterator<Item = (&'a str, Action)>) -> Bounds {
+fn save_bar<'a>(
+	ui: &mut Painter<'_>,
+	b: Bounds,
+	note: &str,
+	main: (&'a str, Action),
+	other: impl IntoIterator<Item = (&'a str, Action)>,
+) -> Bounds {
 	let bar = area(b.x, b.bottom() - 60., b.w, 60.);
 	ui.rect(bar, 14., ui.p.card_elevated, 0.96, 0.);
 	ui.rect(bar, 14., ui.p.border, 0.9, 1.);
@@ -410,11 +523,23 @@ pub(super) fn avatars(ui: &mut Painter<'_>, fw: f32, fh: f32) -> f32 {
 		.enumerate()
 		.map(|(i, p)| {
 			let (dot, note) = s.avatar_state(i);
-			Item::Row { action: Action::SelectAvatar(i), on: i == s.selected_profile, dot: Some(dot), title: p.name(), note }
+			Item::Row {
+				action: Action::SelectAvatar(i),
+				on: i == s.selected_profile,
+				dot: Some(dot),
+				title: p.name(),
+				note,
+			}
 		})
 		.collect();
 	for (i, lost) in s.broken.iter().enumerate() {
-		rows.push(Item::Row { action: Action::AskBroken(i), on: false, dot: Some(Dot::Need), title: lost.name.clone(), note: s.tr(Msg::AvatarUnread).into() });
+		rows.push(Item::Row {
+			action: Action::AskBroken(i),
+			on: false,
+			dot: Some(Dot::Need),
+			title: lost.name.clone(),
+			note: s.tr(Msg::AvatarUnread).into(),
+		});
 	}
 	rows.push(Item::Button(s.tr(Msg::AvatarAdd), Action::AddAvatar));
 	rows.push(Item::Button(s.tr(Msg::AvatarDress), Action::AddPackages));
@@ -422,10 +547,22 @@ pub(super) fn avatars(ui: &mut Painter<'_>, fw: f32, fh: f32) -> f32 {
 	if !away.is_empty() || !gone.is_empty() {
 		rows.push(Item::Head(s.tr(Msg::AvatarsAway)));
 		for (i, item) in away.iter().enumerate().take(12) {
-			rows.push(Item::Row { action: Action::PutBack(i), on: false, dot: None, title: item.name.clone(), note: s.tr(Msg::AvatarPutBack).into() });
+			rows.push(Item::Row {
+				action: Action::PutBack(i),
+				on: false,
+				dot: None,
+				title: item.name.clone(),
+				note: s.tr(Msg::AvatarPutBack).into(),
+			});
 		}
 		for (i, item) in gone.iter().enumerate().take(12) {
-			rows.push(Item::Row { action: Action::PutBack(away.len() + i), on: false, dot: None, title: item.name.clone(), note: s.tr(Msg::AvatarGone).into() });
+			rows.push(Item::Row {
+				action: Action::PutBack(away.len() + i),
+				on: false,
+				dot: None,
+				title: item.name.clone(),
+				note: s.tr(Msg::AvatarGone).into(),
+			});
 		}
 	}
 	list(ui, page.list, &rows);
@@ -435,25 +572,52 @@ pub(super) fn avatars(ui: &mut Painter<'_>, fw: f32, fh: f32) -> f32 {
 	};
 	let mut region = page.detail;
 	if p.dirty() && !(s.preview_mode && s.section == Section::Basic && p.text(knobs::FX_SIGN).is_empty()) {
-		let label = if s.running(index).is_some() || s.section != Section::Basic { Msg::ActionSave } else { Msg::ActionSaveCall };
-		let action = if label == Msg::ActionSave { Action::Save } else { Action::Launch(index) };
-		region = save_bar(ui, region, s.tr(Msg::UnsavedNote), (s.tr(label), action), Some((s.tr(Msg::ActionRevert), Action::Revert)));
+		let label = if s.running(index).is_some() || s.section != Section::Basic {
+			Msg::ActionSave
+		} else {
+			Msg::ActionSaveCall
+		};
+		let action = if label == Msg::ActionSave {
+			Action::Save
+		} else {
+			Action::Launch(index)
+		};
+		region = save_bar(
+			ui,
+			region,
+			s.tr(Msg::UnsavedNote),
+			(s.tr(label), action),
+			Some((s.tr(Msg::ActionRevert), Action::Revert)),
+		);
 	} else if s.wants_recall(index) {
-		region = save_bar(ui, region, s.tr(Msg::RecallNote), (s.tr(Msg::ActionRecall), Action::Recall(index)), None);
+		region = save_bar(
+			ui,
+			region,
+			s.tr(Msg::RecallNote),
+			(s.tr(Msg::ActionRecall), Action::Recall(index)),
+			None,
+		);
 	}
 	// 舞台に出ていれば、姿を見ながら変えられる。
 	if let Some(r) = s.running(index)
 		&& region.w > 780.
 	{
 		// 揺れは細かい所を見るので、大きく映す。
-		let (w, h) = if s.section == Section::Sway { ((region.w * 0.42).clamp(250., 420.), 640.) } else { (250., 430.) };
+		let (w, h) = if s.section == Section::Sway {
+			((region.w * 0.42).clamp(250., 420.), 640.)
+		} else {
+			(250., 430.)
+		};
 		let b = area(region.right() - w, page.detail.y, w, region.h.min(h));
 		mirror(ui, b, r.id);
 		region = area(region.x, region.y, region.w - w - 30., region.h);
 	}
 	detail(ui, region, |pen| {
 		pen.title(&p.name());
-		let tabs: Vec<_> = SECTIONS.iter().map(|(section, msg)| (s.tr(*msg), Action::SelectSection(*section), *section == s.section)).collect();
+		let tabs: Vec<_> = SECTIONS
+			.iter()
+			.map(|(section, msg)| (s.tr(*msg), Action::SelectSection(*section), *section == s.section))
+			.collect();
 		pen.choices(&tabs);
 		match s.section {
 			Section::Basic => basic(pen, index),
@@ -494,7 +658,10 @@ fn basic(pen: &mut Pen<'_, '_>, index: usize) {
 	pen.fields(&[(s.tr(Msg::FieldName), FieldId::Name)]);
 	pen.head(s.tr(Msg::FieldModel));
 	let model = std::path::Path::new(p.model());
-	let file = model.file_name().and_then(|f| f.to_str()).unwrap_or_else(|| s.tr(Msg::AvatarNoModel));
+	let file = model
+		.file_name()
+		.and_then(|f| f.to_str())
+		.unwrap_or_else(|| s.tr(Msg::AvatarNoModel));
 	pen.lines(file, 14., pen.ui.p.text, 1);
 	if let Some(dir) = model.parent().and_then(|d| d.to_str()).filter(|d| !d.is_empty()) {
 		pen.hint(dir);
@@ -563,7 +730,13 @@ fn basic(pen: &mut Pen<'_, '_>, index: usize) {
 		pen.head(s.tr(Msg::PastTitle));
 		pen.hint(s.tr(Msg::PastNote));
 		let times: Vec<_> = s.past.iter().map(|past| when(s, past)).collect();
-		let items: Vec<_> = s.past.iter().zip(&times).enumerate().map(|(i, (past, time))| (time.as_str(), Action::OpenPast(i), p.shows(past))).collect();
+		let items: Vec<_> = s
+			.past
+			.iter()
+			.zip(&times)
+			.enumerate()
+			.map(|(i, (past, time))| (time.as_str(), Action::OpenPast(i), p.shows(past)))
+			.collect();
 		pen.choices(&items);
 	}
 	let about = s.about.get(&p.id);
@@ -577,22 +750,42 @@ fn basic(pen: &mut Pen<'_, '_>, index: usize) {
 		pen.head(s.tr(Msg::NowTitle));
 		let number = |v: Option<f32>, digits: usize| v.map_or_else(|| "—".to_string(), |v| format!("{v:.digits$}"));
 		pen.fact(s.tr(Msg::RowFps), &s.i18n.format(Msg::RowFpsValue, &[("count", &number(r.fps, 0))]));
-		pen.fact(s.tr(Msg::NowLoad), &s.i18n.format(Msg::NowLoadValue, &[("cpu", &number(r.cpu_ms, 1)), ("gpu", &number(r.gpu_ms, 1))]));
+		pen.fact(
+			s.tr(Msg::NowLoad),
+			&s.i18n
+				.format(Msg::NowLoadValue, &[("cpu", &number(r.cpu_ms, 1)), ("gpu", &number(r.gpu_ms, 1))]),
+		);
 		if let Some(mb) = r.ram_mb {
 			pen.fact(s.tr(Msg::NowMemory), &format!("{mb} MB"));
 		}
 		if let Some((w, h)) = r.surface_size {
 			pen.fact(s.tr(Msg::NowSize), &format!("{w} × {h}"));
 		}
-		pen.fact(s.tr(Msg::NowTime), &s.i18n.format(Msg::NowTimeValue, &[("h", &(r.uptime_secs / 3600).to_string()), ("m", &(r.uptime_secs / 60 % 60).to_string())]));
+		pen.fact(
+			s.tr(Msg::NowTime),
+			&s.i18n.format(
+				Msg::NowTimeValue,
+				&[
+					("h", &(r.uptime_secs / 3600).to_string()),
+					("m", &(r.uptime_secs / 60 % 60).to_string()),
+				],
+			),
+		);
 		pen.gap(10.);
-		pen.buttons(&[(s.tr(Msg::ActionShowWindow), Action::RendererActivate(r.id), false), (s.tr(Msg::ActorBack), Action::RendererStop(r.id), false)]);
+		pen.buttons(&[
+			(s.tr(Msg::ActionShowWindow), Action::RendererActivate(r.id), false),
+			(s.tr(Msg::ActorBack), Action::RendererStop(r.id), false),
+		]);
 	}
 }
 
 fn when(s: &AppState, past: &Past) -> String {
 	let (today, time) = past.kept.when();
-	if today { s.i18n.format(Msg::PastToday, &[("time", &time)]) } else { time }
+	if today {
+		s.i18n.format(Msg::PastToday, &[("time", &time)])
+	} else {
+		time
+	}
 }
 
 /// 何が元どおりに出て、何がそうでないか。訳は、元どおりでない物にだけ添える。
@@ -611,8 +804,10 @@ fn fidelity(pen: &mut Pen<'_, '_>, found: &Fidelity) {
 		};
 		draw_dot(pen.ui, pen.x + 5., pen.y + 16., dot);
 		let w = pen.column() - 170.;
-		pen.ui.text(pen.x + 20., pen.y, 146., 32., 13., false, pen.ui.p.text_muted, s.tr(part(row.part)));
-		pen.ui.text(pen.x + 170., pen.y, w, 32., 13.5, false, pen.ui.p.text, &counts(s, row));
+		pen.ui
+			.text(pen.x + 20., pen.y, 146., 32., 13., false, pen.ui.p.text_muted, s.tr(part(row.part)));
+		pen.ui
+			.text(pen.x + 170., pen.y, w, 32., 13.5, false, pen.ui.p.text, &counts(s, row));
 		pen.y += 32.;
 		for note in &row.notes {
 			for line in pen.ui.wrap(&reason(s, note), 12.5, false, w, 3) {
@@ -632,28 +827,49 @@ fn terms_of_use(pen: &mut Pen<'_, '_>, terms: &Terms) {
 	let may = |yes: bool| if yes { Msg::TermsYes } else { Msg::TermsNo };
 	pen.head(s.tr(Msg::TermsTitle));
 	pen.para(s.tr(Msg::TermsNote));
-	for (label, value) in [(Msg::TermsAuthor, &terms.author), (Msg::TermsContact, &terms.contact), (Msg::TermsLicense, &terms.license)] {
+	for (label, value) in [
+		(Msg::TermsAuthor, &terms.author),
+		(Msg::TermsContact, &terms.contact),
+		(Msg::TermsLicense, &terms.license),
+	] {
 		if !value.is_empty() {
 			pen.fact(s.tr(label), value);
 		}
 	}
 	let rows = [
-		terms.who.map(|who| (Msg::TermsWho, match who {
-			Who::Author => Msg::TermsWhoAuthor,
-			Who::Permitted => Msg::TermsWhoPermitted,
-			Who::Everyone => Msg::TermsWhoEveryone,
-		})),
-		terms.business.map(|business| (Msg::TermsBusiness, match business {
-			Business::No => Msg::TermsNo,
-			Business::Personal => Msg::TermsBusinessPersonal,
-			Business::Yes => Msg::TermsYes,
-		})),
-		terms.credit.map(|needed| (Msg::TermsCredit, if needed { Msg::TermsCreditNeeded } else { Msg::TermsCreditFree })),
-		terms.change.map(|change| (Msg::TermsChange, match change {
-			Change::No => Msg::TermsNo,
-			Change::Keep => Msg::TermsChangeKeep,
-			Change::Share => Msg::TermsYes,
-		})),
+		terms.who.map(|who| {
+			(
+				Msg::TermsWho,
+				match who {
+					Who::Author => Msg::TermsWhoAuthor,
+					Who::Permitted => Msg::TermsWhoPermitted,
+					Who::Everyone => Msg::TermsWhoEveryone,
+				},
+			)
+		}),
+		terms.business.map(|business| {
+			(
+				Msg::TermsBusiness,
+				match business {
+					Business::No => Msg::TermsNo,
+					Business::Personal => Msg::TermsBusinessPersonal,
+					Business::Yes => Msg::TermsYes,
+				},
+			)
+		}),
+		terms
+			.credit
+			.map(|needed| (Msg::TermsCredit, if needed { Msg::TermsCreditNeeded } else { Msg::TermsCreditFree })),
+		terms.change.map(|change| {
+			(
+				Msg::TermsChange,
+				match change {
+					Change::No => Msg::TermsNo,
+					Change::Keep => Msg::TermsChangeKeep,
+					Change::Share => Msg::TermsYes,
+				},
+			)
+		}),
 		terms.redistribute.map(|yes| (Msg::TermsShare, may(yes))),
 	];
 	for (label, value) in rows.into_iter().flatten() {
@@ -690,7 +906,8 @@ fn outfit_files(pen: &mut Pen<'_, '_>, p: &AvatarProfile) {
 		pen.ui.text(x, y, w, 20., 12.5, true, pen.ui.p.text_secondary, file);
 		pen.ui.field(area(x, y + 23., w, 40.), FieldId::OutfitName(i));
 		if i > 0 {
-			pen.ui.key_button(area(x + w + gap, y + 23., button, 40.), drop, Action::DropOutfit(i), false);
+			pen.ui
+				.key_button(area(x + w + gap, y + 23., button, 40.), drop, Action::DropOutfit(i), false);
 		}
 		pen.gap(78.);
 		if !s.preview_mode && !path.is_file() {
@@ -719,12 +936,20 @@ fn motion_files(pen: &mut Pen<'_, '_>, p: &AvatarProfile) {
 	let s = pen.ui.state;
 	pen.head(s.tr(Msg::SideMotion));
 	pen.para(s.tr(Msg::MotionFilesNote));
-	let broken = s.running(s.selected_profile).map(|r| r.live.broken_motions.as_slice()).unwrap_or_default();
+	let broken = s
+		.running(s.selected_profile)
+		.map(|r| r.live.broken_motions.as_slice())
+		.unwrap_or_default();
 	for (i, motion) in p.motions().iter().enumerate() {
 		pen.switch(&motion.name(), s.tr(Msg::MotionRepeat), motion.repeat, Action::RepeatMotion(i));
 		let drop = s.tr(Msg::OutfitDrop);
 		let w = pen.ui.text_w(drop, 13., true) + 36.;
-		pen.ui.key_button(area(pen.x + pen.column() - w, pen.y - 51., w, 40.), drop, Action::DropMotion(i), false);
+		pen.ui.key_button(
+			area(pen.x + pen.column() - w, pen.y - 51., w, 40.),
+			drop,
+			Action::DropMotion(i),
+			false,
+		);
 		if !s.preview_mode && !std::path::Path::new(&motion.path).is_file() {
 			pen.state(Dot::Need, &s.i18n.format(Msg::OutfitMissing, &[("file", &motion.path)]));
 		} else if broken.contains(&motion.id) {
@@ -767,7 +992,9 @@ fn motion(pen: &mut Pen<'_, '_>) {
 		pen.fields(&[(s.tr(Msg::FieldVmcAddress), FieldId::VmcAddress)]);
 	}
 	pen.knobs(Section::Motion, |path| path[1] == "apply_vmc_root_translation" && p.vmc());
-	pen.knobs(Section::Motion, |path| path[0] != "input_devices" && path[1] != "apply_vmc_root_translation");
+	pen.knobs(Section::Motion, |path| {
+		path[0] != "input_devices" && path[1] != "apply_vmc_root_translation"
+	});
 	devices(pen, p);
 	motion_files(pen, p);
 	pen.head(s.tr(Msg::VoiceTitle));
@@ -776,7 +1003,12 @@ fn motion(pen: &mut Pen<'_, '_>) {
 	if voice {
 		let device = p.text(&["lip_sync", "device"]);
 		let mut items = vec![(s.tr(Msg::VoiceDefault), Action::PickMic(0), device.is_empty())];
-		items.extend(s.mics.iter().enumerate().map(|(i, mic)| (mic.as_str(), Action::PickMic(i + 1), device == mic)));
+		items.extend(
+			s.mics
+				.iter()
+				.enumerate()
+				.map(|(i, mic)| (mic.as_str(), Action::PickMic(i + 1), device == mic)),
+		);
 		pen.choices(&items);
 		if !device.is_empty() && s.mics.iter().all(|mic| mic != device) {
 			pen.state(Dot::Need, &s.i18n.format(Msg::VoiceMissing, &[("name", device)]));
@@ -794,7 +1026,12 @@ fn other_pc(pen: &mut Pen<'_, '_>, link: &Link) {
 	} else if s.peers.at(&host).is_none() {
 		pen.warn(s.tr(Msg::LinkPairAgain));
 	} else {
-		let name = s.peers.at(&host).map(|p| p.name.clone()).filter(|n| !n.is_empty()).unwrap_or(host.clone());
+		let name = s
+			.peers
+			.at(&host)
+			.map(|p| p.name.clone())
+			.filter(|n| !n.is_empty())
+			.unwrap_or(host.clone());
 		let say = |msg| s.i18n.format(msg, &[("name", &name)]);
 		match s.running(s.selected_profile).map(|r| s.condition(r)) {
 			Some(Condition::Good) => pen.state(Dot::Off, &say(Msg::LinkGood)),
@@ -807,7 +1044,11 @@ fn other_pc(pen: &mut Pen<'_, '_>, link: &Link) {
 	if link.step == Step::Looking {
 		pen.para(s.tr(Msg::LinkLooking));
 	} else {
-		pen.buttons(&[(s.tr(if fresh { Msg::LinkFind } else { Msg::LinkFindAgain }), Action::FindPcs, fresh && !chosen)]);
+		pen.buttons(&[(
+			s.tr(if fresh { Msg::LinkFind } else { Msg::LinkFindAgain }),
+			Action::FindPcs,
+			fresh && !chosen,
+		)]);
 		if link.found.as_ref().is_none_or(Vec::is_empty) {
 			pen.hint(s.tr(Msg::LinkFindNote));
 		}
@@ -816,10 +1057,17 @@ fn other_pc(pen: &mut Pen<'_, '_>, link: &Link) {
 		pen.warn(s.tr(Msg::LinkNoSearch));
 	}
 	if let Some(found) = &link.found {
-		let pcs: Vec<_> = found.iter().enumerate().filter_map(|(i, pc)| Some((i, pc.label()?, &pc.senders))).collect();
+		let pcs: Vec<_> = found
+			.iter()
+			.enumerate()
+			.filter_map(|(i, pc)| Some((i, pc.label()?, &pc.senders)))
+			.collect();
 		if !pcs.is_empty() {
 			pen.small_head(s.tr(Msg::LinkPick));
-			let items: Vec<_> = pcs.iter().map(|(i, label, at)| (label.as_str(), Action::PickPc(*i), **at == link.senders)).collect();
+			let items: Vec<_> = pcs
+				.iter()
+				.map(|(i, label, at)| (label.as_str(), Action::PickPc(*i), **at == link.senders))
+				.collect();
 			pen.choices(&items);
 		} else if found.is_empty() {
 			pen.warn(s.tr(Msg::LinkNobody));
@@ -828,7 +1076,10 @@ fn other_pc(pen: &mut Pen<'_, '_>, link: &Link) {
 			pen.warn(s.tr(Msg::LinkOldPc));
 		}
 	}
-	pen.fields(&[(s.tr(Msg::FieldMotionHost), FieldId::MotionHost), (s.tr(Msg::FieldMotionCode), FieldId::MotionCode)]);
+	pen.fields(&[
+		(s.tr(Msg::FieldMotionHost), FieldId::MotionHost),
+		(s.tr(Msg::FieldMotionCode), FieldId::MotionCode),
+	]);
 	let trouble = match link.step {
 		Step::Refused => Some(Msg::LinkRefused),
 		Step::Moved => Some(Msg::LinkMoved),
@@ -865,9 +1116,13 @@ fn sway_page(pen: &mut Pen<'_, '_>, index: usize) {
 	let part = s.sway_part;
 	pen.head(s.tr(Msg::SwayWhere));
 	let mut items = vec![(s.tr(Msg::PartAll), Action::PickSwayPart(None), part.is_none())];
-	items.extend(PARTS.iter().enumerate().filter(|(i, (id, _))| parts.is_empty() || found(id).is_some() || part == Some(*i)).map(|(i, (_, name))| {
-		(s.tr(*name), Action::PickSwayPart(Some(i)), part == Some(i))
-	}));
+	items.extend(
+		PARTS
+			.iter()
+			.enumerate()
+			.filter(|(i, (id, _))| parts.is_empty() || found(id).is_some() || part == Some(*i))
+			.map(|(i, (_, name))| (s.tr(*name), Action::PickSwayPart(Some(i)), part == Some(i))),
+	);
 	pen.choices(&items);
 	let joints: usize = match part {
 		Some(i) => found(PARTS[i].0).map_or(0, |found| found.joints),
@@ -878,9 +1133,17 @@ fn sway_page(pen: &mut Pen<'_, '_>, index: usize) {
 	}
 	pen.head(s.tr(Msg::SwayFeel));
 	let now = sway::feel(p, part);
-	let items: Vec<_> = FEELS.iter().enumerate().map(|(i, (name, _))| (s.tr(*name), Action::PickFeel(i), now == Some(i))).collect();
+	let items: Vec<_> = FEELS
+		.iter()
+		.enumerate()
+		.map(|(i, (name, _))| (s.tr(*name), Action::PickFeel(i), now == Some(i)))
+		.collect();
 	pen.choices(&items);
-	pen.hint(s.tr(if sway::has_retired(p) { Msg::SwayRetired } else { Msg::SwayFeelNote }));
+	pen.hint(s.tr(if sway::has_retired(p) {
+		Msg::SwayRetired
+	} else {
+		Msg::SwayFeelNote
+	}));
 	if running.is_some() {
 		pen.gap(6.);
 		pen.buttons(&[(s.tr(Msg::SwayShake), Action::Shake, false)]);
@@ -943,7 +1206,12 @@ fn look(pen: &mut Pen<'_, '_>, index: usize) {
 		pen.buttons(&items);
 	}
 	if let Some(r) = running {
-		pen.switch(s.tr(Msg::FramingLock), s.tr(Msg::FramingLockNote), r.camera_locked, Action::RendererToggleLock(r.id));
+		pen.switch(
+			s.tr(Msg::FramingLock),
+			s.tr(Msg::FramingLockNote),
+			r.camera_locked,
+			Action::RendererToggleLock(r.id),
+		);
 	}
 }
 
@@ -982,7 +1250,12 @@ fn keys_page(pen: &mut Pen<'_, '_>, index: usize) {
 			pen.head(s.tr(kind));
 			last = Some(kind);
 		}
-		let mine: Vec<_> = given.iter().enumerate().filter(|(_, (to, _))| to == target).map(|(at, (_, by))| (at, by.shown(&s.i18n))).collect();
+		let mine: Vec<_> = given
+			.iter()
+			.enumerate()
+			.filter(|(_, (to, _))| to == target)
+			.map(|(at, (_, by))| (at, by.shown(&s.i18n)))
+			.collect();
 		let listening = s.listening.as_ref() == Some(target);
 		pen.key_row(i, name, &mine, listening);
 		if listening {
@@ -990,7 +1263,15 @@ fn keys_page(pen: &mut Pen<'_, '_>, index: usize) {
 			let signs: Vec<_> = keys::SIGNS
 				.iter()
 				.enumerate()
-				.map(|(at, (id, msg))| (s.tr(*msg), Action::GiveSign(at), given.iter().any(|(to, by)| to == target && *by == keys::Trigger::Sign((*id).into()))))
+				.map(|(at, (id, msg))| {
+					(
+						s.tr(*msg),
+						Action::GiveSign(at),
+						given
+							.iter()
+							.any(|(to, by)| to == target && *by == keys::Trigger::Sign((*id).into())),
+					)
+				})
 				.collect();
 			pen.choices(&signs);
 		}
@@ -1011,14 +1292,23 @@ fn output(pen: &mut Pen<'_, '_>, index: usize) {
 	if s.running(index).is_some_and(|r| r.spout_failing) {
 		pen.state(Dot::Need, s.tr(Msg::VideoFailing));
 	}
-	pen.switch(s.tr(Msg::VideoSwitch), s.tr(Msg::VideoNote), knobs::video_on(p), Action::ToggleVideo);
+	pen.switch(
+		s.tr(Msg::VideoSwitch),
+		s.tr(Msg::VideoNote),
+		knobs::video_on(p),
+		Action::ToggleVideo,
+	);
 	if knobs::video_on(p) {
 		pen.fields(&[(s.tr(Msg::FieldVideoName), FieldId::VideoName)]);
 	}
 	pen.head(s.tr(Msg::SizeTitle));
 	let now = knobs::video_size(p);
 	let names = SIZES.map(|(w, h)| format!("{w} × {h}"));
-	let mut items: Vec<_> = names.iter().enumerate().map(|(i, name)| (name.as_str(), Action::PickSize(i), SIZES[i] == now)).collect();
+	let mut items: Vec<_> = names
+		.iter()
+		.enumerate()
+		.map(|(i, name)| (name.as_str(), Action::PickSize(i), SIZES[i] == now))
+		.collect();
 	let own = s.i18n.format(Msg::SizeOwn, &[("size", &format!("{} × {}", now.0, now.1))]);
 	if !SIZES.contains(&now) {
 		items.push((own.as_str(), Action::SelectSection(Section::Output), true));
@@ -1039,7 +1329,11 @@ pub(super) fn preferences(ui: &mut Painter<'_>, fw: f32, fh: f32) -> f32 {
 		ThemePreference::LunarEclipse => Msg::ThemeLunar,
 		_ => Msg::ThemeSystem,
 	};
-	let error_note = if errors > 0 { s.i18n.format(Msg::PrefErrors, &[("count", &errors.to_string())]) } else { String::new() };
+	let error_note = if errors > 0 {
+		s.i18n.format(Msg::PrefErrors, &[("count", &errors.to_string())])
+	} else {
+		String::new()
+	};
 	let rows: Vec<Item<'_>> = [
 		(Pref::Look, Msg::PrefLook, s.tr(theme).to_string()),
 		(Pref::Start, Msg::PrefStart, String::new()),
@@ -1047,7 +1341,13 @@ pub(super) fn preferences(ui: &mut Painter<'_>, fw: f32, fh: f32) -> f32 {
 		(Pref::About, Msg::PrefAbout, format!("U.N. Avatar {}", s.version)),
 	]
 	.into_iter()
-	.map(|(pref, title, note)| Item::Row { action: Action::SelectPref(pref), on: s.pref == pref, dot: None, title: s.tr(title).to_string(), note })
+	.map(|(pref, title, note)| Item::Row {
+		action: Action::SelectPref(pref),
+		on: s.pref == pref,
+		dot: None,
+		title: s.tr(title).to_string(),
+		note,
+	})
 	.collect();
 	list(ui, page.list, &rows);
 	match s.pref {
@@ -1064,15 +1364,30 @@ fn themes(pen: &mut Pen<'_, '_>) {
 	pen.head(s.tr(Msg::SettingsThemeLabel));
 	let options = [
 		(ThemeOption::System, Msg::ThemeSystem, Msg::ThemeSystemSub, None),
-		(ThemeOption::Annular, Msg::ThemeAnnular, Msg::ThemeAnnularSub, Some(ThemeId::AnnularEclipse)),
-		(ThemeOption::Midnight, Msg::ThemeMidnight, Msg::ThemeMidnightSub, Some(ThemeId::MidnightSun)),
+		(
+			ThemeOption::Annular,
+			Msg::ThemeAnnular,
+			Msg::ThemeAnnularSub,
+			Some(ThemeId::AnnularEclipse),
+		),
+		(
+			ThemeOption::Midnight,
+			Msg::ThemeMidnight,
+			Msg::ThemeMidnightSub,
+			Some(ThemeId::MidnightSun),
+		),
 		(ThemeOption::Lunar, Msg::ThemeLunar, Msg::ThemeLunarSub, Some(ThemeId::LunarEclipse)),
 	];
 	let gap = 12.;
 	let columns = if pen.w >= 860. { 4 } else { 2 };
 	let w = ((pen.w - gap * (columns - 1) as f32) / columns as f32).min(230.);
 	for (i, (option, title, sub, id)) in options.into_iter().enumerate() {
-		let b = area(pen.x + (i % columns) as f32 * (w + gap), pen.y + (i / columns) as f32 * 132., w, 120.);
+		let b = area(
+			pen.x + (i % columns) as f32 * (w + gap),
+			pen.y + (i / columns) as f32 * 132.,
+			w,
+			120.,
+		);
 		let on = s.settings.theme_mode == option.to_pref();
 		let p = pen.ui.p;
 		pen.ui.rect(b, 14., if on { p.card_selected } else { p.card }, 0.95, 0.);
@@ -1088,11 +1403,14 @@ fn themes(pen: &mut Pen<'_, '_>) {
 			pen.ui.rect(r, 8., q.bg, 1., 0.);
 			pen.ui.rect(area(r.x + 12., r.y + 13., part * 0.42, 4.), 2., q.text, 0.95, 0.);
 			pen.ui.rect(area(r.x + 12., r.y + 25., part * 0.30, 4.), 2., q.text_muted, 0.95, 0.);
-			pen.ui.rect(area(r.right() - 42., r.y + 15., 30., 14.), 7., q.gold_key.face_bottom, 1., 0.);
+			pen.ui
+				.rect(area(r.right() - 42., r.y + 15., 30., 14.), 7., q.gold_key.face_bottom, 1., 0.);
 		}
-		pen.ui.rect(b, 14., if on { p.text } else { p.border }, 0.95, if on { 2. } else { 1. });
+		pen.ui
+			.rect(b, 14., if on { p.text } else { p.border }, 0.95, if on { 2. } else { 1. });
 		pen.ui.text(b.x + 14., b.y + 62., b.w - 28., 24., 14., true, p.text, s.tr(title));
-		pen.ui.text(b.x + 14., b.y + 86., b.w - 28., 22., 12., false, p.text_secondary, s.tr(sub));
+		pen.ui
+			.text(b.x + 14., b.y + 86., b.w - 28., 22., 12., false, p.text_secondary, s.tr(sub));
 		pen.ui.hit(Action::PickTheme(option), b);
 	}
 	pen.gap((4 / columns) as f32 * 132.);
@@ -1117,14 +1435,44 @@ fn start(pen: &mut Pen<'_, '_>) {
 	pen.gap(6.);
 	let who = s.current_profile().map(|p| p.name()).unwrap_or_default();
 	let auto = s.i18n.format(Msg::StartAutoNote, &[("name", &who)]);
-	pen.switch(s.tr(Msg::StartAuto), &auto, v.auto_launch_selected_on_startup, Action::ToggleSetting(SettingToggle::AutoLaunch));
-	pen.switch(s.tr(Msg::StartStopAll), s.tr(Msg::StartStopAllNote), v.stop_all_on_console_exit, Action::ToggleSetting(SettingToggle::StopOnExit));
+	pen.switch(
+		s.tr(Msg::StartAuto),
+		&auto,
+		v.auto_launch_selected_on_startup,
+		Action::ToggleSetting(SettingToggle::AutoLaunch),
+	);
+	pen.switch(
+		s.tr(Msg::StartStopAll),
+		s.tr(Msg::StartStopAllNote),
+		v.stop_all_on_console_exit,
+		Action::ToggleSetting(SettingToggle::StopOnExit),
+	);
 	pen.head(s.tr(Msg::TrayTitle));
-	pen.switch(s.tr(Msg::TrayUse), s.tr(Msg::TrayUseNote), v.system_tray_enabled, Action::ToggleSetting(SettingToggle::SystemTray));
+	pen.switch(
+		s.tr(Msg::TrayUse),
+		s.tr(Msg::TrayUseNote),
+		v.system_tray_enabled,
+		Action::ToggleSetting(SettingToggle::SystemTray),
+	);
 	if v.system_tray_enabled {
-		pen.switch(s.tr(Msg::TrayClose), "", v.close_to_tray_while_running, Action::ToggleSetting(SettingToggle::CloseToTray));
-		pen.switch(s.tr(Msg::TrayMinimize), "", v.minimize_to_tray, Action::ToggleSetting(SettingToggle::MinimizeToTray));
-		pen.switch(s.tr(Msg::TrayStart), "", v.start_minimized_to_tray, Action::ToggleSetting(SettingToggle::StartMinimized));
+		pen.switch(
+			s.tr(Msg::TrayClose),
+			"",
+			v.close_to_tray_while_running,
+			Action::ToggleSetting(SettingToggle::CloseToTray),
+		);
+		pen.switch(
+			s.tr(Msg::TrayMinimize),
+			"",
+			v.minimize_to_tray,
+			Action::ToggleSetting(SettingToggle::MinimizeToTray),
+		);
+		pen.switch(
+			s.tr(Msg::TrayStart),
+			"",
+			v.start_minimized_to_tray,
+			Action::ToggleSetting(SettingToggle::StartMinimized),
+		);
 	}
 	pen.head(s.tr(Msg::HotkeyTitle));
 	pen.hint(s.tr(Msg::HotkeyNote));
@@ -1136,13 +1484,26 @@ fn start(pen: &mut Pen<'_, '_>) {
 
 fn records(ui: &mut Painter<'_>, b: Bounds) -> f32 {
 	let s = ui.state;
-	let mut pen = Pen { ui, x: b.x, y: b.y + 2., w: b.w };
+	let mut pen = Pen {
+		ui,
+		x: b.x,
+		y: b.y + 2.,
+		w: b.w,
+	};
 	pen.title(s.tr(Msg::PrefRecords));
 	let on = |f| s.log_filter == f;
 	pen.choices(&[
 		(s.tr(Msg::LogsFilterAll), Action::SetLogFilter(LogFilter::All), on(LogFilter::All)),
-		(s.tr(Msg::LogsFilterWarn), Action::SetLogFilter(LogFilter::Warn), on(LogFilter::Warn)),
-		(s.tr(Msg::LogsFilterError), Action::SetLogFilter(LogFilter::Error), on(LogFilter::Error)),
+		(
+			s.tr(Msg::LogsFilterWarn),
+			Action::SetLogFilter(LogFilter::Warn),
+			on(LogFilter::Warn),
+		),
+		(
+			s.tr(Msg::LogsFilterError),
+			Action::SetLogFilter(LogFilter::Error),
+			on(LogFilter::Error),
+		),
 	]);
 	let mut x = b.right();
 	for (label, action) in [(Msg::ActionExportLogs, Action::ExportLogs), (Msg::ActionClear, Action::ClearLogs)] {
@@ -1216,19 +1577,44 @@ pub(crate) fn question(s: &AppState, ask: Ask) -> Option<(Msg, String, &'static 
 	let (title, body, who, choices): (_, _, _, &'static [Msg]) = match ask {
 		Ask::Exit => {
 			let names: Vec<_> = s.profiles.iter().filter(|p| p.dirty()).map(|p| p.name()).collect();
-			(Msg::AskExitTitle, Msg::AskExitBody, names.join(s.tr(Msg::ListAnd)), &[Msg::ActionSave, Msg::AskDrop, Msg::AskCancel])
+			(
+				Msg::AskExitTitle,
+				Msg::AskExitBody,
+				names.join(s.tr(Msg::ListAnd)),
+				&[Msg::ActionSave, Msg::AskDrop, Msg::AskCancel],
+			)
 		}
-		Ask::Unshuffle => (Msg::AskPlainTitle, Msg::AskPlainBody, String::new(), &[Msg::AskPlainYes, Msg::AskCancel]),
+		Ask::Unshuffle => (
+			Msg::AskPlainTitle,
+			Msg::AskPlainBody,
+			String::new(),
+			&[Msg::AskPlainYes, Msg::AskCancel],
+		),
 		Ask::PutAway(i) => (Msg::AskAwayTitle, Msg::AskAwayBody, name(i), &[Msg::ActionPutAway, Msg::AskCancel]),
-		Ask::Changed(i) => (Msg::AskChangedTitle, Msg::AskChangedBody, name(i), &[Msg::AskChangedOpen, Msg::AskChangedOver, Msg::AskCancel]),
+		Ask::Changed(i) => (
+			Msg::AskChangedTitle,
+			Msg::AskChangedBody,
+			name(i),
+			&[Msg::AskChangedOpen, Msg::AskChangedOver, Msg::AskCancel],
+		),
 		Ask::Broken(i) => {
 			let lost = s.broken.get(i)?;
 			match &lost.past {
 				Some(past) => {
 					time = when(s, past);
-					(Msg::AskBrokenTitle, Msg::AskBrokenBody, lost.name.clone(), &[Msg::AskBrokenBack, Msg::AskLater])
+					(
+						Msg::AskBrokenTitle,
+						Msg::AskBrokenBody,
+						lost.name.clone(),
+						&[Msg::AskBrokenBack, Msg::AskLater],
+					)
 				}
-				None => (Msg::AskBrokenTitle, Msg::AskNoCopyBody, lost.name.clone(), &[Msg::ActionOpenFolder, Msg::AskLater]),
+				None => (
+					Msg::AskBrokenTitle,
+					Msg::AskNoCopyBody,
+					lost.name.clone(),
+					&[Msg::ActionOpenFolder, Msg::AskLater],
+				),
 			}
 		}
 	};
@@ -1243,7 +1629,13 @@ pub(super) fn ask(ui: &mut Painter<'_>, fw: f32, fh: f32) {
 	let Some(ask) = s.ask else { return };
 	let Some((title, body, choices)) = question(s, ask) else { return };
 	let p = ui.p;
-	ui.rect(area(0., 0., fw, fh), 0., p.dialog.backdrop, f32::from(p.dialog.backdrop_alpha) / 255., 0.);
+	ui.rect(
+		area(0., 0., fw, fh),
+		0.,
+		p.dialog.backdrop,
+		f32::from(p.dialog.backdrop_alpha) / 255.,
+		0.,
+	);
 	// 外側を押しても、答えたことにはしない。後ろの画面にも届かせない。
 	ui.hits.clear();
 	let w = 520f32.min(fw - 48.);
@@ -1266,7 +1658,12 @@ pub(super) fn ask(ui: &mut Painter<'_>, fw: f32, fh: f32) {
 		let answer = if matches!(*msg, Msg::AskCancel | Msg::AskLater) { 2 } else { i };
 		let bw = ui.text_w(label, 15., true) + 40.;
 		right -= bw;
-		ui.key_button(area(right, b.bottom() - 60., bw, 40.), label, Action::Answer(answer), i == 0 && matches!(ask, Ask::Exit | Ask::Broken(_)));
+		ui.key_button(
+			area(right, b.bottom() - 60., bw, 40.),
+			label,
+			Action::Answer(answer),
+			i == 0 && matches!(ask, Ask::Exit | Ask::Broken(_)),
+		);
 		right -= 10.;
 	}
 }
@@ -1277,7 +1674,17 @@ impl Painter<'_> {
 		let p = self.p;
 		let editing = s.active_field.as_ref().filter(|(active, _)| *active == id).map(|(_, field)| field);
 		self.rect(b, 10., p.input_bg, 1., 0.);
-		self.rect(b, 10., if self.is_hot(Action::FocusField(id)) { p.text_secondary } else { p.border }, 1., 1.);
+		self.rect(
+			b,
+			10.,
+			if self.is_hot(Action::FocusField(id)) {
+				p.text_secondary
+			} else {
+				p.border
+			},
+			1.,
+			1.,
+		);
 		if editing.is_some() {
 			self.rect(area(b.x - 3., b.y - 3., b.w + 6., b.h + 6.), 13., p.border_focus, 0.96, 2.);
 		}
@@ -1285,11 +1692,20 @@ impl Painter<'_> {
 		let inner = area(b.x + 12., b.y, b.w - 24., b.h);
 		let clip = self.clip.map_or(inner, |c| {
 			let (x, y) = (c.x.max(inner.x), c.y.max(inner.y));
-			area(x, y, (c.right().min(inner.right()) - x).max(0.), (c.bottom().min(inner.bottom()) - y).max(0.))
+			area(
+				x,
+				y,
+				(c.right().min(inner.right()) - x).max(0.),
+				(c.bottom().min(inner.bottom()) - y).max(0.),
+			)
 		});
 		let Some(field) = editing else {
 			// 配信に映っても読まれないよう、直している間だけ文字を見せる。
-			let value = if id == FieldId::MotionCode && !value.is_empty() { "••••-••••-••••".into() } else { value };
+			let value = if id == FieldId::MotionCode && !value.is_empty() {
+				"••••-••••-••••".into()
+			} else {
+				value
+			};
 			self.with_clip(clip, |ui| ui.text(inner.x, inner.y, inner.w, inner.h, 14., false, p.text, &value));
 			self.hit(Action::FocusField(id), b);
 			return;
@@ -1298,7 +1714,12 @@ impl Painter<'_> {
 		let before = self.fonts.edit.take().filter(|e| e.id == id).map_or(0., |e| e.scroll);
 		let run = self.canvas(false).prepare(&shown.text, 14., inner.h, Mode::Natural);
 		// 線の太さの分だけ、右端を空けておく。
-		let Some((run, at)) = run.ok().and_then(|run| Some((run.clone(), field.geometry(run.plan(), inner.w - 2., before).ok()?))) else { return };
+		let Some((run, at)) = run
+			.ok()
+			.and_then(|run| Some((run.clone(), field.geometry(run.plan(), inner.w - 2., before).ok()?)))
+		else {
+			return;
+		};
 		self.with_clip(clip, |ui| {
 			if let Some(r) = &at.selection {
 				ui.rect(area(inner.x + r.start, b.y + 9., r.end - r.start, 22.), 3., p.key_primary, 0.35, 0.);
@@ -1306,13 +1727,27 @@ impl Painter<'_> {
 			let text = area(inner.x - at.scroll, inner.y, inner.w + at.scroll, inner.h);
 			ui.run_clipped(false, |c| c.text(text, &run, p.text, 0.));
 			if let Some(r) = &at.underline {
-				ui.line(inner.x + r.start, b.bottom() - 9., inner.x + r.end, b.bottom() - 9., 1.4, p.key_primary, 0.9);
+				ui.line(
+					inner.x + r.start,
+					b.bottom() - 9.,
+					inner.x + r.end,
+					b.bottom() - 9.,
+					1.4,
+					p.key_primary,
+					0.9,
+				);
 			}
 			if let Some(x) = at.caret {
 				ui.rect(area(inner.x + x, b.y + 10., 1.5, 20.), 0., p.text, 1., 0.);
 			}
 		});
-		self.fonts.edit = Some(EditView { id, run, inner, scroll: at.scroll, anchor: at.anchor });
+		self.fonts.edit = Some(EditView {
+			id,
+			run,
+			inner,
+			scroll: at.scroll,
+			anchor: at.anchor,
+		});
 		self.hit(Action::FocusField(id), b);
 	}
 }

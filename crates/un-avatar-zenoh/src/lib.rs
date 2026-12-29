@@ -40,10 +40,7 @@ pub fn accepts_subject(frame: &UNMotionFrame, dedicated_key: Option<&str>) -> bo
 		SubjectKind::Owner => true,
 		SubjectKind::Companion => dedicated_key.is_some_and(|key| {
 			let key = key.trim().trim_end_matches('/');
-			!key.is_empty()
-				&& key != "un-motion/frame"
-				&& !key.contains('*')
-				&& frame.subject.id.as_deref() == Some(key)
+			!key.is_empty() && key != "un-motion/frame" && !key.contains('*') && frame.subject.id.as_deref() == Some(key)
 		}),
 		_ => false,
 	}
@@ -92,7 +89,11 @@ pub fn open_sender() -> Result<un_link_session::Session, Error> {
 /// Explicit motion endpoints replace the senders on this PC, so nobody else moves the avatar.
 #[cfg(feature = "zenoh-transport")]
 fn open_motion_backend(lan: &Lan) -> Result<ZenohSubscriberBackend, Error> {
-	let session = if lan.connect.is_empty() { open_renderer(None)? } else { local::open_lan(lan)? };
+	let session = if lan.connect.is_empty() {
+		open_renderer(None)?
+	} else {
+		local::open_lan(lan)?
+	};
 	Ok(ZenohSubscriberBackend::from_session(session))
 }
 
@@ -128,10 +129,7 @@ impl UnAvatarZenohReceiver {
 
 	/// 一つのZenoh sessionを共有し、複数のUNMF/Z keyを購読する。
 	#[cfg(feature = "zenoh-transport")]
-	pub fn declare_zenoh_many(
-		lan: &Lan,
-		strategies: impl IntoIterator<Item = ZenohTopicStrategy>,
-	) -> Result<Vec<Self>, Error> {
+	pub fn declare_zenoh_many(lan: &Lan, strategies: impl IntoIterator<Item = ZenohTopicStrategy>) -> Result<Vec<Self>, Error> {
 		let backend = open_motion_backend(lan)?;
 		let session = backend.session().clone();
 		strategies
@@ -497,7 +495,9 @@ mod tests {
 		let name = format!("un-avatar-test.window.{}", std::process::id());
 		let window = open_window(&name).unwrap();
 		assert!(open_window(&name).is_err(), "a second window must not share the place");
-		let renderer = local::open_in(&Place::new(&name, 1).unwrap(), &[], Role::Receiver, None).unwrap().session;
+		let renderer = local::open_in(&Place::new(&name, 1).unwrap(), &[], Role::Receiver, None)
+			.unwrap()
+			.session;
 		let heard = window.declare_subscriber("un-avatar-test/local").wait().unwrap();
 		let arrived = (0..80).any(|_| {
 			renderer.put("un-avatar-test/local", "hi").wait().unwrap();
@@ -512,8 +512,8 @@ mod tests {
 	fn motion_reaches_the_avatar_whichever_starts_first() {
 		use un_motion_frame_zenoh::ZenohSessionBackend;
 		for motion_first in [true, false] {
-            let place=Place::new(format!("startup-{}-{motion_first}",std::process::id()), 4).unwrap();
-            let join=|role|local::open_in(&place,&[],role,None).unwrap().session;
+			let place = Place::new(format!("startup-{}-{motion_first}", std::process::id()), 4).unwrap();
+			let join = |role| local::open_in(&place, &[], role, None).unwrap().session;
 			let strategy = ZenohTopicStrategy {
 				base_key_expr: format!("un-avatar-test/{motion_first}"),
 				..Default::default()
@@ -525,7 +525,11 @@ mod tests {
 					.with_v1(v1)
 			};
 			let early = motion_first.then(|| [open_motion(false), open_motion(true)]);
-			let receiver = UnAvatarZenohReceiver::declare_with_backend(un_motion_frame_zenoh::ZenohSubscriberBackend::from_session(join(Role::Receiver)),strategy.clone()).unwrap();
+			let receiver = UnAvatarZenohReceiver::declare_with_backend(
+				un_motion_frame_zenoh::ZenohSubscriberBackend::from_session(join(Role::Receiver)),
+				strategy.clone(),
+			)
+			.unwrap();
 			if !motion_first {
 				std::thread::sleep(Duration::from_secs(3));
 			}
@@ -541,7 +545,11 @@ mod tests {
 					let sequence = frame.header.sequence;
 					*seen.entry(sequence).or_default() += 1;
 					if !std::mem::replace(&mut arrived[(sequence % 2) as usize], true) {
-						println!("motion_first={motion_first} sender {} arrived in {:?}", sequence % 2, started.elapsed());
+						println!(
+							"motion_first={motion_first} sender {} arrived in {:?}",
+							sequence % 2,
+							started.elapsed()
+						);
 					}
 				}
 				if arrived == [true; 2] && seq > 10 {
@@ -572,7 +580,10 @@ mod tests {
 			&payload,
 		)
 		.unwrap();
-		let got = receiver.recv_batch_timeout(1, Duration::from_secs(2)).pop().expect("a version 1 frame");
+		let got = receiver
+			.recv_batch_timeout(1, Duration::from_secs(2))
+			.pop()
+			.expect("a version 1 frame");
 		assert_eq!((got.header.sequence, got.mouth, got.face), (7, frame.mouth, None));
 	}
 
@@ -583,7 +594,12 @@ mod tests {
 		let reservation = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
 		let endpoint = format!("quic/{}", reservation.local_addr().unwrap());
 		drop(reservation);
-		let publisher = un_link_session::local::open_lan(&Lan {pass: Some(pass.clone()),listen: vec![endpoint.clone()],..Default::default()}).unwrap();
+		let publisher = un_link_session::local::open_lan(&Lan {
+			pass: Some(pass.clone()),
+			listen: vec![endpoint.clone()],
+			..Default::default()
+		})
+		.unwrap();
 		let strategies: Vec<_> = ["test/body", "test/face"]
 			.into_iter()
 			.map(|key| ZenohTopicStrategy {
@@ -592,7 +608,7 @@ mod tests {
 			})
 			.collect();
 		let upstream = Lan {
-			pass:Some(pass),
+			pass: Some(pass),
 			connect: vec![endpoint],
 			..Default::default()
 		};
@@ -601,7 +617,10 @@ mod tests {
 		for seq in 1..=50 {
 			for (i, strategy) in strategies.iter().enumerate() {
 				publisher
-					.motion(&strategy.subscribe_key_expr(), &un_motion_frame_zenoh::encode_frame(&make_frame(seq)).unwrap())
+					.motion(
+						&strategy.subscribe_key_expr(),
+						&un_motion_frame_zenoh::encode_frame(&make_frame(seq)).unwrap(),
+					)
 					.unwrap();
 				seen[i] |= !receivers[i].recv_batch_timeout(4, Duration::from_millis(20)).is_empty();
 			}
@@ -617,12 +636,22 @@ mod tests {
 	fn explicit_endpoints_receive_from_two_isolated_publishers() {
 		let pass = un_link_session::lan::Pass::new(&un_link_session::lan::Code::parse("ABCD-EFGH-JKMN").unwrap()).unwrap();
 		let mut publishers = Vec::new();
-		let mut upstream = Lan{pass:Some(pass.clone()),..Default::default()};
+		let mut upstream = Lan {
+			pass: Some(pass.clone()),
+			..Default::default()
+		};
 		for _ in 0..2 {
 			let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
 			let endpoint = format!("quic/{}", port.local_addr().unwrap());
 			drop(port);
-			publishers.push(un_link_session::local::open_lan(&Lan {pass: Some(pass.clone()),listen: vec![endpoint.clone()],..Default::default()}).unwrap());
+			publishers.push(
+				un_link_session::local::open_lan(&Lan {
+					pass: Some(pass.clone()),
+					listen: vec![endpoint.clone()],
+					..Default::default()
+				})
+				.unwrap(),
+			);
 			upstream.connect.push(endpoint);
 		}
 		let strategy = ZenohTopicStrategy {
@@ -634,7 +663,10 @@ mod tests {
 		for _ in 0..50 {
 			for (i, publisher) in publishers.iter().enumerate() {
 				publisher
-					.motion(&strategy.subscribe_key_expr(), &un_motion_frame_zenoh::encode_frame(&make_frame(i as u64)).unwrap())
+					.motion(
+						&strategy.subscribe_key_expr(),
+						&un_motion_frame_zenoh::encode_frame(&make_frame(i as u64)).unwrap(),
+					)
 					.unwrap();
 			}
 			for frame in receiver.recv_batch_timeout(8, Duration::from_millis(50)) {

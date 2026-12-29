@@ -866,7 +866,9 @@ pub(crate) fn picture_mips(rgba: &[u8], width: u32, height: u32) -> Vec<(u32, u3
 /// Keep complete atlas cells by selecting a mip, never cropping the sheet.
 pub(crate) fn particle_mips(image: un_avatar_core::UnaImageRgba, limit: u32) -> Vec<(u32, u32, Vec<u8>)> {
 	let (mut w, mut h) = (image.width, image.height);
-	let mut data = if matches!(image.pixel_format, un_avatar_core::UnaImagePixelFormat::R8G8B8A8) && image.pixels.len() == w as usize * h as usize * 4 {
+	let mut data = if matches!(image.pixel_format, un_avatar_core::UnaImagePixelFormat::R8G8B8A8)
+		&& image.pixels.len() == w as usize * h as usize * 4
+	{
 		image.pixels
 	} else {
 		normalized_rgba_base(&image.rgba8_compat_pixels(), w, h)

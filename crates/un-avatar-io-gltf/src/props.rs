@@ -236,7 +236,9 @@ fn target(b: &Value, base: &str, scene: &UnaSceneSnapshot, paths: &BTreeMap<Stri
 		return Ok(Key::Seen(index));
 	}
 	if let Some(shape) = property.strip_prefix("blendShape.") {
-		return blend_shape_weight(scene, index, shape).map(|_| Key::Shape(index, shape.to_string())).ok_or(false);
+		return blend_shape_weight(scene, index, shape)
+			.map(|_| Key::Shape(index, shape.to_string()))
+			.ok_or(false);
 	}
 	if !renderer_type(b) {
 		return Err(false);
@@ -254,7 +256,11 @@ fn target(b: &Value, base: &str, scene: &UnaSceneSnapshot, paths: &BTreeMap<Stri
 	}
 	if let Some(slot) = property.strip_prefix("m_Materials.Array.data[").and_then(|s| s.strip_suffix(']')) {
 		let slot = slot.parse().map_err(|_| true)?;
-		return if slot < slots(scene, index).count() { Ok(Key::Slot(index, slot)) } else { Err(false) };
+		return if slot < slots(scene, index).count() {
+			Ok(Key::Slot(index, slot))
+		} else {
+			Err(false)
+		};
 	}
 	Err(true)
 }
@@ -297,7 +303,10 @@ fn writes(motion: &Value, base: &str, scene: &UnaSceneSnapshot, paths: &BTreeMap
 				let name = b["lastValue"]["name"].as_str();
 				let named = || {
 					// 小物のために作った写しは、元と同じ名前を持つ。
-					let mut same = scene.materials[..originals].iter().enumerate().filter(|(_, m)| m.name.as_deref() == name);
+					let mut same = scene.materials[..originals]
+						.iter()
+						.enumerate()
+						.filter(|(_, m)| m.name.as_deref() == name);
 					same.next().map(|(i, _)| i).filter(|_| name.is_some() && same.next().is_none())
 				};
 				let written = b["lastMaterial"].as_u64().map(|i| i as usize).filter(|i| *i < originals);
@@ -316,7 +325,13 @@ fn writes(motion: &Value, base: &str, scene: &UnaSceneSnapshot, paths: &BTreeMap
 }
 
 /// ダイヤルの値で姿が決まる状態の、値の動き方。ダイヤルでなければ `None`。
-fn curves(state: &Value, base: &str, scene: &UnaSceneSnapshot, paths: &BTreeMap<String, Vec<usize>>, originals: usize) -> Option<(Vec<Curve>, bool)> {
+fn curves(
+	state: &Value,
+	base: &str,
+	scene: &UnaSceneSnapshot,
+	paths: &BTreeMap<String, Vec<usize>>,
+	originals: usize,
+) -> Option<(Vec<Curve>, bool)> {
 	let motion = &state["motion"];
 	let mut partial = false;
 	if let Some(param) = state["timeParameter"].as_str() {
@@ -371,7 +386,11 @@ fn curves(state: &Value, base: &str, scene: &UnaSceneSnapshot, paths: &BTreeMap<
 fn mentions(layer: &Value, wanted: &BTreeSet<&str>) -> bool {
 	let known = |name: &Value| name.as_str().is_some_and(|name| wanted.contains(name));
 	let moves = |edges: &Value| {
-		let conditions = edges.as_array().into_iter().flatten().flat_map(|e| e["conditions"].as_array().into_iter().flatten());
+		let conditions = edges
+			.as_array()
+			.into_iter()
+			.flatten()
+			.flat_map(|e| e["conditions"].as_array().into_iter().flatten());
 		conditions.into_iter().any(|c| known(&c["parameter"]))
 	};
 	let mut states = layer["states"].as_array().into_iter().flatten();
@@ -527,7 +546,9 @@ fn collect(control: &Value, folder: &mut Vec<String>, out: &mut Menu) {
 	// 同じ項目が、開いた先のメニューとしても並んで書き出される。奥まで分かる方を残す。
 	if control["type"] == "RadialPuppet" {
 		let first = &control["subParameters"][0];
-		let Some(param) = first["name"].as_str().or(first.as_str()).filter(|p| !p.is_empty()) else { return };
+		let Some(param) = first["name"].as_str().or(first.as_str()).filter(|p| !p.is_empty()) else {
+			return;
+		};
 		match out.dials.iter_mut().find(|d| d.param == param) {
 			Some(old) if old.folder.len() < folder.len() => old.folder = folder.clone(),
 			Some(_) => {}
@@ -570,7 +591,11 @@ impl Kit {
 		}
 		paths.extend(original);
 
-		let originals = document.runtime_state.prop_materials_from.unwrap_or(scene.materials.len()).min(scene.materials.len());
+		let originals = document
+			.runtime_state
+			.prop_materials_from
+			.unwrap_or(scene.materials.len())
+			.min(scene.materials.len());
 		let mut menu = Menu::default();
 		let mut menu_names = BTreeMap::new();
 		for c in unavatar_modular_avatar_components(unavatar) {
@@ -605,7 +630,12 @@ impl Kit {
 		}
 		let Menu { toggles, dials } = menu;
 		let mut layers = Vec::new();
-		let wanted: BTreeSet<&str> = toggles.iter().map(|t| &t.param).chain(dials.iter().map(|d| &d.param)).map(String::as_str).collect();
+		let wanted: BTreeSet<&str> = toggles
+			.iter()
+			.map(|t| &t.param)
+			.chain(dials.iter().map(|d| &d.param))
+			.map(String::as_str)
+			.collect();
 		for c in unavatar.source["animator"]["controllers"].as_array().into_iter().flatten() {
 			if c["vrcLayerType"] != "FX" {
 				continue;
@@ -649,7 +679,10 @@ impl Kit {
 			for effect in &action.effects {
 				let (target, visible) = match effect {
 					UnaRuntimeActionEffect::NodeVisibility { target, visible } => (target, visible),
-					UnaRuntimeActionEffect::MaterialSlot { target, material: Some(material) } if paints => {
+					UnaRuntimeActionEffect::MaterialSlot {
+						target,
+						material: Some(material),
+					} if paints => {
 						let by_id = target.node.source_node_id.as_ref().and_then(|id| ids.get(id)).copied();
 						let slot = target.primitive_index.unwrap_or(0);
 						if let (Some(node), Some(material)) = (by_id, unavatar_scene_material_index(scene, material))
@@ -690,7 +723,9 @@ impl Kit {
 				.cloned()
 				.unwrap_or_else(|| plain(parent.rsplit('/').next().unwrap_or_default()));
 			// 1つの項目が、物と材質の両方を替えることがある。
-			let whole: Option<&mut Swap> = swaps.iter_mut().find(|s: &&mut Swap| menu.is_some() && s.label == label && s.folder == folder);
+			let whole: Option<&mut Swap> = swaps
+				.iter_mut()
+				.find(|s: &&mut Swap| menu.is_some() && s.label == label && s.folder == folder);
 			if let Some(whole) = whole.filter(|s| s.paint.is_empty() != paint.is_empty()) {
 				whole.targets.extend(targets);
 				whole.paint.extend(paint);
@@ -706,7 +741,10 @@ impl Kit {
 		}
 		// メニューに無くても、部品として分かれている飾り物は付け外しできる。
 		let switched = |node: usize| {
-			let by_menu = layers.iter().flat_map(|l| &l.states).any(|s| s.writes.contains_key(&Key::Seen(node)));
+			let by_menu = layers
+				.iter()
+				.flat_map(|l| &l.states)
+				.any(|s| s.writes.contains_key(&Key::Seen(node)));
 			by_menu || swaps.iter().any(|s| s.targets.iter().any(|t| t.0 == node))
 		};
 		let parents = scene_parent_indices(scene);
@@ -879,7 +917,12 @@ pub(super) fn restore(document: &mut UnaDocument) {
 
 /// 衣装を着ただけの姿での値を返す関数。
 fn base_reader(document: &UnaDocument) -> impl Fn(&Key) -> f32 + '_ {
-	let kept: Writes = document.runtime_state.prop_baseline.iter().map(|b| (kept_key(b), b.value)).collect();
+	let kept: Writes = document
+		.runtime_state
+		.prop_baseline
+		.iter()
+		.map(|b| (kept_key(b), b.value))
+		.collect();
 	move |key| match (kept.get(key), &document.scene) {
 		(Some(value), _) => *value,
 		(None, Some(scene)) => read_scene(scene, key, |node, slot| match kept.get(&Key::Slot(node, slot)) {
@@ -906,7 +949,11 @@ struct Repaint {
 }
 
 fn repaint(scene: &UnaSceneSnapshot, changes: &Writes, slot_of: impl Fn(usize, usize) -> Option<usize>) -> Repaint {
-	let nodes: BTreeSet<usize> = changes.keys().filter(|k| matches!(k, Key::Paint(..) | Key::Slot(..))).map(Key::node).collect();
+	let nodes: BTreeSet<usize> = changes
+		.keys()
+		.filter(|k| matches!(k, Key::Paint(..) | Key::Slot(..)))
+		.map(Key::node)
+		.collect();
 	let mut out = Repaint::default();
 	// 多くの部品が、同じ材質を同じように変える。作るのは1度でよい。
 	let mut done: Vec<(usize, Vec<(&str, f32)>, Option<usize>)> = Vec::new();
@@ -925,7 +972,10 @@ fn repaint(scene: &UnaSceneSnapshot, changes: &Writes, slot_of: impl Fn(usize, u
 				None => old,
 			};
 			let painted = new.filter(|_| !values.is_empty()).and_then(|i| {
-				let known = done.iter().find(|(from, with, _)| *from == i && *with == values).map(|(_, _, made)| *made);
+				let known = done
+					.iter()
+					.find(|(from, with, _)| *from == i && *with == values)
+					.map(|(_, _, made)| *made);
 				known.unwrap_or_else(|| {
 					let made = scene.materials.get(i).and_then(|m| paint::write(m, &values)).map(|material| {
 						out.made.push(material);
@@ -1066,7 +1116,12 @@ fn foreign_meshes(document: &UnaDocument) -> BTreeSet<usize> {
 	if worn.is_empty() {
 		return BTreeSet::new();
 	}
-	let meshes = |list: Vec<&UnaSceneAssetGroupOwnership>| list.into_iter().flat_map(|g| &g.mesh_primitives).map(|p| p.mesh_index).collect::<BTreeSet<_>>();
+	let meshes = |list: Vec<&UnaSceneAssetGroupOwnership>| {
+		list.into_iter()
+			.flat_map(|g| &g.mesh_primitives)
+			.map(|p| p.mesh_index)
+			.collect::<BTreeSet<_>>()
+	};
 	let worn = meshes(worn);
 	meshes(other).into_iter().filter(|m| !worn.contains(m)).collect()
 }
@@ -1090,7 +1145,12 @@ fn list(document: &UnaDocument) -> List {
 	let mut drawn = vec![false; scene.nodes.len()];
 	// 粒を出す物は、面を持たなくても見える。
 	let source = document.unavatar.as_ref().map(|u| &u.source["particles"]);
-	let sparks: BTreeSet<&str> = source.and_then(Value::as_array).into_iter().flatten().filter_map(|p| p["nodeId"].as_str()).collect();
+	let sparks: BTreeSet<&str> = source
+		.and_then(Value::as_array)
+		.into_iter()
+		.flatten()
+		.filter_map(|p| p["nodeId"].as_str())
+		.collect();
 	let shows = |i: &usize| {
 		let node = &scene.nodes[*i];
 		node.mesh.is_some() || node.source_node_id.as_deref().is_some_and(|id| sparks.contains(id))
@@ -1165,10 +1225,16 @@ fn list(document: &UnaDocument) -> List {
 					continue;
 				}
 			}
-			here |= if matches!(key, Key::Seen(_)) { within(key.node()) } else { seen[key.node()] };
+			here |= if matches!(key, Key::Seen(_)) {
+				within(key.node())
+			} else {
+				seen[key.node()]
+			};
 		}
 		// 値が変わっても、こちらの描き方では同じに見えることがある。その時は、できるふりをしない。
-		let recolored: BTreeSet<usize> = painted_nodes(&painted[0]).filter(|node| looks_differ(scene, *node, &painted[0], &painted[1], &base)).collect();
+		let recolored: BTreeSet<usize> = painted_nodes(&painted[0])
+			.filter(|node| looks_differ(scene, *node, &painted[0], &painted[1], &base))
+			.collect();
 		let lost = !painted[0].is_empty() && recolored.is_empty() && painted[0].keys().any(|k| seen[k.node()]);
 		here |= recolored.iter().any(|node| seen[*node]);
 		shaped += recolored.len();
@@ -1222,7 +1288,10 @@ fn list(document: &UnaDocument) -> List {
 	}
 	for swap in &kit.swaps {
 		let reach = swap.targets.iter().any(|&(node, _)| drawn[node] && !absent(node) && within(node));
-		let paints = swap.paint.iter().any(|(key, value)| seen[key.node()] && (base(key) - value).abs() > 0.5);
+		let paints = swap
+			.paint
+			.iter()
+			.any(|(key, value)| seen[key.node()] && (base(key) - value).abs() > 0.5);
 		if !reach && !paints {
 			continue;
 		}
@@ -1240,7 +1309,11 @@ fn list(document: &UnaDocument) -> List {
 				id: swap.id.clone(),
 				label: thing(&swap.label),
 				folder: swap.folder.clone(),
-				on: if shown.is_empty() { on } else { shown.iter().all(|&node| scene.nodes[node].visible) },
+				on: if shown.is_empty() {
+					on
+				} else {
+					shown.iter().all(|&node| scene.nodes[node].visible)
+				},
 			},
 			param: swap.id.clone(),
 			on: Some(1.0),
@@ -1252,7 +1325,11 @@ fn list(document: &UnaDocument) -> List {
 	for dial in &kit.dials {
 		let label = plain(&dial.label);
 		let mine: Vec<_> = kit.layers.iter().filter(|l| l.params.contains(&dial.param)).collect();
-		let turns = mine.iter().flat_map(|l| &l.states).flat_map(|s| &s.curves).any(|c| c.param == dial.param);
+		let turns = mine
+			.iter()
+			.flat_map(|l| &l.states)
+			.flat_map(|s| &s.curves)
+			.any(|c| c.param == dial.param);
 		if !turns {
 			if kit.outdated {
 				outdated_dials.push(label);
@@ -1265,8 +1342,17 @@ fn list(document: &UnaDocument) -> List {
 			let partial = mine.iter().any(|l| l.settle(&values).is_some_and(|s| s.partial));
 			(kit.outcome(&values), partial)
 		});
-		let moved = |key: &Key| looks.iter().any(|(w, _)| (w.get(key).copied().unwrap_or_else(|| base(key)) - base(key)).abs() > 0.001);
-		let keys: BTreeSet<&Key> = mine.iter().flat_map(|l| &l.states).flat_map(|s| &s.curves).map(|c| &c.key).collect();
+		let moved = |key: &Key| {
+			looks
+				.iter()
+				.any(|(w, _)| (w.get(key).copied().unwrap_or_else(|| base(key)) - base(key)).abs() > 0.001)
+		};
+		let keys: BTreeSet<&Key> = mine
+			.iter()
+			.flat_map(|l| &l.states)
+			.flat_map(|s| &s.curves)
+			.map(|c| &c.key)
+			.collect();
 		if !keys.iter().any(|key| seen[key.node()] && drawn[key.node()] && moved(key)) {
 			continue;
 		}
@@ -1274,7 +1360,11 @@ fn list(document: &UnaDocument) -> List {
 		let shapes = keys.iter().any(|key| matches!(key, Key::Seen(_) | Key::Shape(..)));
 		let shows = || {
 			let mut nodes = painted_nodes(&looks[0].0).filter(|node| keys.iter().any(|k| k.node() == *node));
-			nodes.any(|node| [2, 4].into_iter().any(|i| looks_differ(scene, node, &looks[0].0, &looks[i].0, &base)))
+			nodes.any(|node| {
+				[2, 4]
+					.into_iter()
+					.any(|i| looks_differ(scene, node, &looks[0].0, &looks[i].0, &base))
+			})
 		};
 		if looks.iter().any(|(_, partial)| *partial) || (paints && !shapes && !shows()) {
 			unsupported.push(label);
@@ -1298,7 +1388,11 @@ fn list(document: &UnaDocument) -> List {
 }
 
 fn painted_nodes(changes: &Writes) -> impl Iterator<Item = usize> + '_ {
-	let nodes: BTreeSet<usize> = changes.keys().filter(|k| matches!(k, Key::Paint(..) | Key::Slot(..))).map(Key::node).collect();
+	let nodes: BTreeSet<usize> = changes
+		.keys()
+		.filter(|k| matches!(k, Key::Paint(..) | Key::Slot(..)))
+		.map(Key::node)
+		.collect();
 	nodes.into_iter()
 }
 
@@ -1309,11 +1403,20 @@ fn looks_differ(scene: &UnaSceneSnapshot, node: usize, a: &Writes, b: &Writes, b
 		(value >= 0.0).then_some(value as usize)
 	};
 	let [a, b] = [a, b].map(|changes| {
-		let mine = changes.iter().filter(|(key, _)| key.node() == node).map(|(key, value)| (key.clone(), *value)).collect();
+		let mine = changes
+			.iter()
+			.filter(|(key, _)| key.node() == node)
+			.map(|(key, value)| (key.clone(), *value))
+			.collect();
 		repaint(scene, &mine, slot_of)
 	});
 	fn worn<'a>(scene: &'a UnaSceneSnapshot, paint: &'a Repaint, slot: usize, old: Option<usize>) -> Option<&'a UnaMaterialPbr> {
-		match paint.slots.iter().find(|(_, s, _)| *s == slot).map_or(Paint::Other(old), |(_, _, paint)| *paint) {
+		match paint
+			.slots
+			.iter()
+			.find(|(_, s, _)| *s == slot)
+			.map_or(Paint::Other(old), |(_, _, paint)| *paint)
+		{
 			Paint::Made(made) => paint.made.get(made),
 			Paint::Other(index) => scene.materials.get(index?),
 		}
@@ -1542,7 +1645,13 @@ mod tests {
 		}
 		let group = |id: &str, meshes: &[usize]| UnaSceneAssetGroupOwnership {
 			group_id: id.into(),
-			mesh_primitives: meshes.iter().map(|&mesh_index| un_avatar_core::UnaMeshPrimitiveKey { mesh_index, primitive_index: 0 }).collect(),
+			mesh_primitives: meshes
+				.iter()
+				.map(|&mesh_index| un_avatar_core::UnaMeshPrimitiveKey {
+					mesh_index,
+					primitive_index: 0,
+				})
+				.collect(),
 			..Default::default()
 		};
 		scene.asset_group_ownership = vec![group("worn", &[0, 2, 4, 5, 6]), group("other", &[0, 1, 3])];
@@ -1620,7 +1729,13 @@ mod tests {
 				"objectReferenceBindingCount": objects.as_array().unwrap().len()});
 			json!({"name": name, "motion": motion, "transitions": go})
 		};
-		let lit = |on: f32| json!([curve("Lamp", "material._EmissionColor.r", on), curve("Lamp", "material._Nothing", on), curve("Lamp", "material._Color.g", 1.0 - on)]);
+		let lit = |on: f32| {
+			json!([
+				curve("Lamp", "material._EmissionColor.r", on),
+				curve("Lamp", "material._Nothing", on),
+				curve("Lamp", "material._Color.g", 1.0 - on)
+			])
+		};
 		let coat = |name: &str| json!([{"path": "Lamp", "propertyName": "m_Materials.Array.data[0]", "type": "UnityEngine.SkinnedMeshRenderer", "lastValue": {"name": name}}]);
 		let still = json!([]);
 		let source = json!({
@@ -1652,19 +1767,25 @@ mod tests {
 			}]}
 		});
 		let node = |name: &str, mesh: Option<usize>, children: &[usize]| -> UnaSceneNode {
-			serde_json::from_value(json!({"name": name, "children": children, "mesh": mesh, "visible": true, "transform": Mat4::IDENTITY.to_cols_array()}))
-				.unwrap()
+			serde_json::from_value(
+				json!({"name": name, "children": children, "mesh": mesh, "visible": true, "transform": Mat4::IDENTITY.to_cols_array()}),
+			)
+			.unwrap()
 		};
 		let material = |name: &str| UnaMaterialPbr {
 			name: Some(name.into()),
 			liltoon_like: Some(Default::default()),
-			unavatar_material: Some(json!({"family": "liltoon", "sourceShader": "lilToon", "floatParams": {"_UseEmission": 1.0}, "colorParams": {"_EmissionColor": [0.0, 0.5, 0.5, 1.0], "_Color": [1.0, 1.0, 1.0, 1.0], "_BaseColor": [1.0, 1.0, 1.0, 1.0]}})),
+			unavatar_material: Some(
+				json!({"family": "liltoon", "sourceShader": "lilToon", "floatParams": {"_UseEmission": 1.0}, "colorParams": {"_EmissionColor": [0.0, 0.5, 0.5, 1.0], "_Color": [1.0, 1.0, 1.0, 1.0], "_BaseColor": [1.0, 1.0, 1.0, 1.0]}}),
+			),
 			..Default::default()
 		};
 		let mesh = |shapes: &[&str]| -> Vec<UnaMeshBuffers> {
 			let targets: Vec<_> = shapes.iter().map(|_| json!({"position_deltas": []})).collect();
-			serde_json::from_value(json!([{"positions": [], "indices": [], "material_index": 0, "morph_target_names": shapes,
-				"morph_targets": targets, "default_morph_weights": vec![0.0; shapes.len()]}]))
+			serde_json::from_value(
+				json!([{"positions": [], "indices": [], "material_index": 0, "morph_target_names": shapes,
+				"morph_targets": targets, "default_morph_weights": vec![0.0; shapes.len()]}]),
+			)
 			.unwrap()
 		};
 		UnaDocument {
@@ -1694,7 +1815,10 @@ mod tests {
 		assert_eq!(lamp.emissive_factor, [1.0, 0.5, 0.5]);
 		assert_eq!(lamp.base_color_factor, [1.0, 0.0, 1.0, 1.0]);
 		assert_eq!(lamp.liltoon_like.as_ref().unwrap().emission.color_factor[0], 1.0);
-		assert_eq!((scene.meshes[1][0].material_index, &scene.materials[0]), (Some(0), &start.as_ref().unwrap().materials[0]));
+		assert_eq!(
+			(scene.meshes[1][0].material_index, &scene.materials[0]),
+			(Some(0), &start.as_ref().unwrap().materials[0])
+		);
 		assert_eq!(worn(&document), pairs(&[("Light", true), ("Gold", false)]));
 		// 材質ごと替えた上にも、光る色が乗る。
 		set_unavatar_prop(&mut document, "Gold=1", true).unwrap();
@@ -1712,7 +1836,10 @@ mod tests {
 		let mut document = painted();
 		let shapes = |d: &UnaDocument| d.scene.as_ref().unwrap().meshes[1][0].default_morph_weights.clone();
 		let dials = unavatar_props(&document).dials;
-		assert_eq!(dials.iter().map(|d| (d.label.as_str(), d.value)).collect::<Vec<_>>(), [("Hair", 0.5), ("Size", 0.0)]);
+		assert_eq!(
+			dials.iter().map(|d| (d.label.as_str(), d.value)).collect::<Vec<_>>(),
+			[("Hair", 0.5), ("Size", 0.0)]
+		);
 		set_unavatar_dial(&mut document, "Hair", 0.75).unwrap();
 		set_unavatar_dial(&mut document, "Size", 0.5).unwrap();
 		assert_eq!(shapes(&document), [0.5, 0.0, 0.4]);
@@ -1731,7 +1858,10 @@ mod tests {
 		let mut document = painted();
 		let animator = &mut document.unavatar.as_mut().unwrap().source["animator"];
 		animator.as_object_mut().unwrap().remove("menuDefaults");
-		animator["controllers"][0]["layers"][2]["states"][0].as_object_mut().unwrap().remove("timeParameter");
+		animator["controllers"][0]["layers"][2]["states"][0]
+			.as_object_mut()
+			.unwrap()
+			.remove("timeParameter");
 		let props = unavatar_props(&document);
 		assert_eq!((props.dials.len(), props.outdated_dials), (1, vec!["Hair".to_string()]));
 	}
@@ -1742,7 +1872,10 @@ mod tests {
 		let materials = &mut document.scene.as_mut().unwrap().materials;
 		materials[0].unavatar_material.as_mut().unwrap()["floatParams"]["_UseEmission"] = json!(0.0);
 		materials[0].liltoon_like = None;
-		materials[0].unavatar_material.as_mut().unwrap()["colorParams"].as_object_mut().unwrap().remove("_Color");
+		materials[0].unavatar_material.as_mut().unwrap()["colorParams"]
+			.as_object_mut()
+			.unwrap()
+			.remove("_Color");
 		let props = unavatar_props(&document);
 		assert_eq!(props.unsupported, ["Light"]);
 		assert!(props.items.iter().all(|p| p.label != "Light"));

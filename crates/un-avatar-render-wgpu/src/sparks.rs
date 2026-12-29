@@ -120,7 +120,11 @@ impl Look {
 			_ => Blend::Solid,
 		};
 		let clear = blend != Blend::Solid;
-		let tint = if legacy { floats(&v["_TintColor"]).or(Some([0.5; 4])) } else { floats(&v["_Color"]) };
+		let tint = if legacy {
+			floats(&v["_TintColor"]).or(Some([0.5; 4]))
+		} else {
+			floats(&v["_Color"])
+		};
 		let mut color: Color = tint.unwrap_or([1.; 4]);
 		color[..3].iter_mut().for_each(|c| *c = linear(*c));
 		if legacy && !shader.starts_with("Mobile/") {
@@ -137,7 +141,9 @@ impl Look {
 				depth: !clear && number("_ZWrite").unwrap_or(1.) > 0.5,
 			},
 			color,
-			emission: floats::<4>(&v["_EmissionColor"]).filter(|_| glows).map_or([0.; 3], |[r, g, b, _]| [r, g, b].map(linear)),
+			emission: floats::<4>(&v["_EmissionColor"])
+				.filter(|_| glows)
+				.map_or([0.; 3], |[r, g, b, _]| [r, g, b].map(linear)),
 			cutoff: if cuts { number("_Cutoff").unwrap_or(0.5) as f32 } else { -1. },
 			tiling: floats(&v["tiling"]).unwrap_or([1., 1., 0., 0.]),
 			material,
@@ -199,7 +205,10 @@ impl Solid {
 					out.triangles.extend([i, above, above + 1, i, above + 1, i + 1]);
 				}
 			}
-			let ends = out.points.iter().fold((Vec3::MAX, Vec3::MIN), |(a, b), (p, _)| (a.min(*p), b.max(*p)));
+			let ends = out
+				.points
+				.iter()
+				.fold((Vec3::MAX, Vec3::MIN), |(a, b), (p, _)| (a.min(*p), b.max(*p)));
 			out.size = ends.1 - ends.0;
 			out
 		};
@@ -241,7 +250,11 @@ impl Drawn {
 			pivot: Vec3::new(part("m_Pivot", "x"), part("m_Pivot", "y"), part("m_Pivot", "z")),
 			flip: Vec2::new(part("m_Flip", "x"), part("m_Flip", "y")),
 			corrects: number("m_ApplyActiveColorSpace", 1.) > 0.5,
-			mesh: if style == Style::Mesh { Solid::named(mesh)? } else { Default::default() },
+			mesh: if style == Style::Mesh {
+				Solid::named(mesh)?
+			} else {
+				Default::default()
+			},
 		})
 	}
 
@@ -260,7 +273,11 @@ impl Drawn {
 			let right = up.cross(forward).normalize_or(view.right);
 			Mat3::from_cols(right, forward.cross(right), forward)
 		};
-		let screen = if self.roll { Mat3::from_cols(view.right, view.up, view.forward) } else { look(view.forward, Vec3::Y) };
+		let screen = if self.roll {
+			Mat3::from_cols(view.right, view.up, view.forward)
+		} else {
+			look(view.forward, Vec3::Y)
+		};
 		let heading = p.velocity.normalize_or(view.forward);
 		let mirror = Vec2::new(
 			if p.mirror.x < self.flip.x { -1. } else { 1. },
@@ -310,7 +327,11 @@ impl Drawn {
 		let pivot = Vec3::new(self.pivot.x, self.pivot.y, -self.pivot.z);
 		for uv in CORNERS {
 			let at = turn * (((uv - 0.5).extend(0.) + pivot) * size);
-			let at = if scale_first { basis * (at * p.scale) } else { basis * at * p.scale };
+			let at = if scale_first {
+				basis * (at * p.scale)
+			} else {
+				basis * at * p.scale
+			};
 			put(p.position + at * shrink, side(uv));
 		}
 	}
@@ -418,10 +439,17 @@ impl Sparks {
 			..Default::default()
 		};
 		let (Some(list), Some(scene)) = (list, &doc.scene) else { return };
-		let nodes: HashMap<&str, usize> = scene.nodes.iter().enumerate().filter_map(|(i, n)| Some((n.source_node_id.as_deref()?, i))).collect();
+		let nodes: HashMap<&str, usize> = scene
+			.nodes
+			.iter()
+			.enumerate()
+			.filter_map(|(i, n)| Some((n.source_node_id.as_deref()?, i)))
+			.collect();
 		for v in list {
 			let Some(id) = v["nodeId"].as_str() else { continue };
-			let (Some(&node), Some(system)) = (nodes.get(id), System::read(&v["system"])) else { continue };
+			let (Some(&node), Some(system)) = (nodes.get(id), System::read(&v["system"])) else {
+				continue;
+			};
 			self.emitters.push(Emitter {
 				node,
 				id: id.to_string(),
@@ -470,14 +498,22 @@ impl Sparks {
 		let parents = scene_parent_indices(scene);
 		let seen = |node: usize| {
 			let shown = |i: &usize| self.signs.get(i).copied().unwrap_or(scene.nodes[*i].visible);
-			std::iter::successors(Some(node), |i| parents.get(*i).copied().flatten()).take(scene.nodes.len()).all(|i| shown(&i))
+			std::iter::successors(Some(node), |i| parents.get(*i).copied().flatten())
+				.take(scene.nodes.len())
+				.all(|i| shown(&i))
 		};
-		self.locals = self.emitters.iter().map(|e| Mat4::from_cols_array(&scene.nodes[e.node].transform)).collect();
+		self.locals = self
+			.emitters
+			.iter()
+			.map(|e| Mat4::from_cols_array(&scene.nodes[e.node].transform))
+			.collect();
 		for e in &mut self.emitters {
 			e.visible = seen(e.node);
 			for look in e.looks.iter().flatten().filter(|_| e.visible) {
 				if !self.pictures.contains_key(&look.material) {
-					self.opening.entry(look.material).or_insert_with(|| Picture::open(scene, look.material, self.picture_limit.unwrap_or(u32::MAX)));
+					self.opening
+						.entry(look.material)
+						.or_insert_with(|| Picture::open(scene, look.material, self.picture_limit.unwrap_or(u32::MAX)));
 				}
 			}
 		}
@@ -492,7 +528,10 @@ impl Sparks {
 			return;
 		}
 		let now = Instant::now();
-		let seconds = self.at.replace(now).map_or(0., |at| now.saturating_duration_since(at).as_secs_f32());
+		let seconds = self
+			.at
+			.replace(now)
+			.map_or(0., |at| now.saturating_duration_since(at).as_secs_f32());
 		self.step(seconds, world);
 		self.build(world, view);
 		// 止まっていた間の分は進めない。
@@ -527,7 +566,11 @@ impl Sparks {
 			let range = first..self.indices.len() as u32;
 			if !range.is_empty() {
 				self.draws.push(Draw {
-					kind: Kind { blend: Blend::Over, cull: 0, depth: false },
+					kind: Kind {
+						blend: Blend::Over,
+						cull: 0,
+						depth: false,
+					},
 					material: burst_picture(cards[0].kind),
 					range,
 					key: (i64::MAX, 0, 0.),
@@ -562,14 +605,20 @@ impl Sparks {
 
 	fn build(&mut self, world: &[Mat4], view: &View) {
 		for (e, local) in self.emitters.iter().zip(&self.locals) {
-			let (Some(drawn), Some(place)) = (&e.drawn, world.get(e.node)) else { continue };
+			let (Some(drawn), Some(place)) = (&e.drawn, world.get(e.node)) else {
+				continue;
+			};
 			if e.system.is_empty() {
 				continue;
 			}
 			let place = Place::of(place, local);
 			let distance = (place.position - view.at).length();
 			let tone = |c: Color, look: &Look| {
-				let c = if drawn.corrects { [linear(c[0]), linear(c[1]), linear(c[2]), c[3]] } else { c };
+				let c = if drawn.corrects {
+					[linear(c[0]), linear(c[1]), linear(c[2]), c[3]]
+				} else {
+					c
+				};
 				std::array::from_fn(|i| c[i] * look.color[i])
 			};
 			let vertex = |at: Vec3, uv: Vec2, color: Color, look: &Look| {
@@ -609,7 +658,11 @@ impl Sparks {
 						3 => shown.sort_by(|a, b| a.age.total_cmp(&b.age)),
 						_ => {}
 					}
-					let triangles: &[u32] = if drawn.style == Style::Mesh { &drawn.mesh.triangles } else { &[0, 1, 2, 0, 2, 3] };
+					let triangles: &[u32] = if drawn.style == Style::Mesh {
+						&drawn.mesh.triangles
+					} else {
+						&[0, 1, 2, 0, 2, 3]
+					};
 					for p in shown.iter().filter(|p| p.color[3] > 0. || look.kind.blend != Blend::Over) {
 						let base = self.vertices.len() as u32;
 						if base as usize + drawn.mesh.points.len().max(4) > MOST_VERTICES {
@@ -635,10 +688,18 @@ impl Sparks {
 				}
 			}
 		}
-		self.draws.sort_by(|a, b| a.key.partial_cmp(&b.key).unwrap_or(std::cmp::Ordering::Equal));
+		self.draws
+			.sort_by(|a, b| a.key.partial_cmp(&b.key).unwrap_or(std::cmp::Ordering::Equal));
 	}
 
-	pub(super) fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, globals: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, samples: u32) {
+	pub(super) fn upload(
+		&mut self,
+		device: &wgpu::Device,
+		queue: &wgpu::Queue,
+		globals: &wgpu::BindGroupLayout,
+		format: wgpu::TextureFormat,
+		samples: u32,
+	) {
 		self.opening.retain(|material, open| match open.try_recv() {
 			Ok(picture) => {
 				let gpu = self.gpu.get_or_insert_with(|| Gpu::new(device));
@@ -658,7 +719,11 @@ impl Sparks {
 				let picture = Picture {
 					mips: crate::texture_pipeline::picture_mips(&data, side, side),
 					plain: false,
-					how: UnaTextureSampler { wrap_s: UnaTextureWrapMode::ClampToEdge, wrap_t: UnaTextureWrapMode::ClampToEdge, ..Default::default() },
+					how: UnaTextureSampler {
+						wrap_s: UnaTextureWrapMode::ClampToEdge,
+						wrap_t: UnaTextureWrapMode::ClampToEdge,
+						..Default::default()
+					},
 				};
 				self.pictures.insert(material, gpu.picture(device, queue, &picture));
 			}
@@ -690,7 +755,9 @@ impl Sparks {
 	}
 
 	pub(super) fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, globals: &'a wgpu::BindGroup) {
-		let Some(gpu) = self.gpu.as_ref().filter(|_| !self.draws.is_empty()) else { return };
+		let Some(gpu) = self.gpu.as_ref().filter(|_| !self.draws.is_empty()) else {
+			return;
+		};
 		let [Some(vertices), Some(indices)] = &gpu.buffers else { return };
 		pass.set_bind_group(0, globals, &[]);
 		pass.set_vertex_buffer(0, vertices.slice(..));
@@ -716,20 +783,26 @@ struct Picture {
 impl Picture {
 	fn open(scene: &UnaSceneSnapshot, material: usize, limit: u32) -> Receiver<Self> {
 		let index = scene.materials.get(material).and_then(|m| m.base_color_texture_index);
-		let image = index.and_then(|i| scene.images.get(i)).filter(|i| i.width > 0 && i.height > 0).cloned();
+		let image = index
+			.and_then(|i| scene.images.get(i))
+			.filter(|i| i.width > 0 && i.height > 0)
+			.cloned();
 		let source = index.and_then(|i| scene.image_sources.get(i)?.clone());
 		let (send, open) = std::sync::mpsc::channel();
 		std::thread::spawn(move || {
 			let image = image.or_else(|| crate::mesh_pass::decode_encoded_source_image(source.as_ref()?));
-			let mips = image.map_or_else(|| vec![(1, 1, vec![255; 4])], |image| {
-				let (w, h) = (image.width, image.height);
-				let levels = crate::texture_pipeline::particle_mips(image, limit);
-				let (width, height, _) = levels[0];
-				if (w, h) != (width, height) {
-					eprintln!("[UNA particles] material {material}: {w}x{h} -> {width}x{height} (effective limit {limit})");
-				}
-				levels
-			});
+			let mips = image.map_or_else(
+				|| vec![(1, 1, vec![255; 4])],
+				|image| {
+					let (w, h) = (image.width, image.height);
+					let levels = crate::texture_pipeline::particle_mips(image, limit);
+					let (width, height, _) = levels[0];
+					if (w, h) != (width, height) {
+						eprintln!("[UNA particles] material {material}: {w}x{h} -> {width}x{height} (effective limit {limit})");
+					}
+					levels
+				},
+			);
 			// 受け取る側は、別のアバターに替わると先にいなくなる。
 			let _ = send.send(Self {
 				mips,
@@ -786,22 +859,24 @@ impl Gpu {
 	fn picture(&self, device: &wgpu::Device, queue: &wgpu::Queue, picture: &Picture) -> wgpu::BindGroup {
 		let (width, height, _) = picture.mips[0];
 		let how = picture.how;
-		let texture = device.create_texture(
-			&wgpu::TextureDescriptor {
-				label: Some("spark picture"),
-				size: wgpu::Extent3d {
-					width,
-					height,
-					depth_or_array_layers: 1,
-				},
-				mip_level_count: picture.mips.len() as u32,
-				sample_count: 1,
-				dimension: wgpu::TextureDimension::D2,
-				format: if picture.plain { wgpu::TextureFormat::Rgba8Unorm } else { wgpu::TextureFormat::Rgba8UnormSrgb },
-				usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-				view_formats: &[],
+		let texture = device.create_texture(&wgpu::TextureDescriptor {
+			label: Some("spark picture"),
+			size: wgpu::Extent3d {
+				width,
+				height,
+				depth_or_array_layers: 1,
 			},
-		);
+			mip_level_count: picture.mips.len() as u32,
+			sample_count: 1,
+			dimension: wgpu::TextureDimension::D2,
+			format: if picture.plain {
+				wgpu::TextureFormat::Rgba8Unorm
+			} else {
+				wgpu::TextureFormat::Rgba8UnormSrgb
+			},
+			usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+			view_formats: &[],
+		});
 		// Upload directly from each level instead of cloning the whole atlas chain.
 		for (level, (w, h, bytes)) in picture.mips.iter().enumerate() {
 			crate::mesh_pass::write_texture_level(device, queue, &texture, level as u32, (*w, *h), (*w * 4, *h), bytes, None);
@@ -811,7 +886,13 @@ impl Gpu {
 			UnaTextureWrapMode::MirrorOnce | UnaTextureWrapMode::MirroredRepeat => wgpu::AddressMode::MirrorRepeat,
 			UnaTextureWrapMode::Repeat => wgpu::AddressMode::Repeat,
 		};
-		let filter = |mode| if mode == UnaTextureFilterMode::Nearest { wgpu::FilterMode::Nearest } else { wgpu::FilterMode::Linear };
+		let filter = |mode| {
+			if mode == UnaTextureFilterMode::Nearest {
+				wgpu::FilterMode::Nearest
+			} else {
+				wgpu::FilterMode::Linear
+			}
+		};
 		let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
 			address_mode_u: wrap(how.wrap_s),
 			address_mode_v: wrap(how.wrap_t),
@@ -836,7 +917,14 @@ impl Gpu {
 		})
 	}
 
-	fn pipeline(&self, device: &wgpu::Device, globals: &wgpu::BindGroupLayout, kind: Kind, format: wgpu::TextureFormat, samples: u32) -> wgpu::RenderPipeline {
+	fn pipeline(
+		&self,
+		device: &wgpu::Device,
+		globals: &wgpu::BindGroupLayout,
+		kind: Kind,
+		format: wgpu::TextureFormat,
+		samples: u32,
+	) -> wgpu::RenderPipeline {
 		let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
 			label: Some("sparks"),
 			bind_group_layouts: &[Some(globals), Some(&self.pictures)],

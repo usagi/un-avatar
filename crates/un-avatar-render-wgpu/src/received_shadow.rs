@@ -83,9 +83,16 @@ pub(crate) fn light_view_proj((min, max): (Vec3, Vec3), to_light: Vec3) -> (Mat4
 	let up = if to_light.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
 	let rotation = Mat4::look_at_rh(Vec3::ZERO, -to_light, up);
 	let center = rotation.transform_point3((min + max) * 0.5);
-	let snapped = Vec3::new((center.x / texel).round() * texel, (center.y / texel).round() * texel, center.z + radius);
+	let snapped = Vec3::new(
+		(center.x / texel).round() * texel,
+		(center.y / texel).round() * texel,
+		center.z + radius,
+	);
 	let view = Mat4::from_translation(-snapped) * rotation;
-	(Mat4::orthographic_rh(-radius, radius, -radius, radius, 0.0, radius * 2.0) * view, texel)
+	(
+		Mat4::orthographic_rh(-radius, radius, -radius, radius, 0.0, radius * 2.0) * view,
+		texel,
+	)
 }
 
 #[cfg(test)]
@@ -107,7 +114,10 @@ mod tests {
 					pick(4, BODY.0.z, BODY.1.z),
 				);
 				let seen = light.project_point3(point);
-				assert!(seen.x.abs() < 1.0 && seen.y.abs() < 1.0 && (0.0..1.0).contains(&seen.z), "{to_light} {seen}");
+				assert!(
+					seen.x.abs() < 1.0 && seen.y.abs() < 1.0 && (0.0..1.0).contains(&seen.z),
+					"{to_light} {seen}"
+				);
 			}
 			let to_light = to_light.try_normalize().unwrap_or(Vec3::Y);
 			let middle = (BODY.0 + BODY.1) * 0.5;
@@ -124,6 +134,9 @@ mod tests {
 		assert_eq!(texel, same_texel);
 		let point = Vec3::new(0.1, 1.2, 0.05);
 		let shift = (moved.project_point3(point) - light.project_point3(point)) * MAP_SIZE as f32 * 0.5;
-		assert!((shift.x - shift.x.round()).abs() < 0.01 && (shift.y - shift.y.round()).abs() < 0.01, "{shift}");
+		assert!(
+			(shift.x - shift.x.round()).abs() < 0.01 && (shift.y - shift.y.round()).abs() < 0.01,
+			"{shift}"
+		);
 	}
 }

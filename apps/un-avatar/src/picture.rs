@@ -36,7 +36,12 @@ impl Picture {
 		if bytes.len() != HEAD + size.0 as usize * size.1 as usize * 4 {
 			return None;
 		}
-		let mut picture = Self { canvas, origin, size, rgba: bytes[HEAD..].to_vec() };
+		let mut picture = Self {
+			canvas,
+			origin,
+			size,
+			rgba: bytes[HEAD..].to_vec(),
+		};
 		picture.separate_alpha();
 		Some(picture)
 	}
@@ -44,9 +49,8 @@ impl Picture {
 	/// 輪郭の画素は、黒い背景と混ざった色で届く。混ざる前の色へ戻す。
 	fn separate_alpha(&mut self) {
 		// 透過度は8ビット。レンダラーごと、画素ごとに同じべき乗を繰り返さない。
-		static GAINS: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(|| {
-			std::array::from_fn(|alpha| (255.0 / alpha.max(1) as f32).powf(1.0 / 2.2))
-		});
+		static GAINS: std::sync::LazyLock<[f32; 256]> =
+			std::sync::LazyLock::new(|| std::array::from_fn(|alpha| (255.0 / alpha.max(1) as f32).powf(1.0 / 2.2)));
 		let gains = &*GAINS;
 		for px in self.rgba.chunks_exact_mut(4) {
 			let alpha = px[3];
@@ -168,12 +172,22 @@ mod tests {
 
 	#[test]
 	fn the_figure_does_not_pump_when_it_moves() {
-		let still = Extent { x0: 0.3, y0: 0.1, x1: 0.7, y1: 0.9 };
+		let still = Extent {
+			x0: 0.3,
+			y0: 0.1,
+			x1: 0.7,
+			y1: 0.9,
+		};
 		let wide = still.follow(Extent { x0: 0.2, ..still });
 		assert_eq!(wide.x0, 0.2);
 		let back = wide.follow(still);
 		assert!(back.x0 > 0.2 && back.x0 < 0.22);
-		let face = Extent { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 };
+		let face = Extent {
+			x0: 0.0,
+			y0: 0.0,
+			x1: 1.0,
+			y1: 1.0,
+		};
 		assert_eq!(still.follow(face), face);
 	}
 }

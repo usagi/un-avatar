@@ -36,7 +36,11 @@ pub fn parse_host(text: &str) -> Option<(String, u16)> {
 	// 数字と点だけなら、住所として正しい形の時だけ受け取る。
 	let numeric = host.chars().all(|c| c.is_ascii_digit() || c == '.');
 	let named = host.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') && !host.starts_with(['-', '.']);
-	let valid = if numeric { host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| !ip.is_unspecified()) } else { named };
+	let valid = if numeric {
+		host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| !ip.is_unspecified())
+	} else {
+		named
+	};
 	(valid && !host.is_empty()).then(|| (host.to_string(), port))
 }
 
@@ -81,8 +85,18 @@ pub enum SaveError {
 
 impl AvatarProfile {
 	pub fn parse(path: PathBuf, text: &str) -> Result<Self, String> {
-		let doc: DocumentMut = text.trim_start_matches('\u{feff}').parse().map_err(|e: toml_edit::TomlError| e.to_string())?;
-		let mut profile = Self { id: String::new(), path, clean: doc.to_string(), doc, saved: text.to_string(), not_kept: None };
+		let doc: DocumentMut = text
+			.trim_start_matches('\u{feff}')
+			.parse()
+			.map_err(|e: toml_edit::TomlError| e.to_string())?;
+		let mut profile = Self {
+			id: String::new(),
+			path,
+			clean: doc.to_string(),
+			doc,
+			saved: text.to_string(),
+			not_kept: None,
+		};
 		let id = profile.text(&["profile", "id"]).trim().to_string();
 		profile.id = if id.is_empty() { slugify(&profile.stem()) } else { id };
 		Ok(profile)
@@ -92,7 +106,14 @@ impl AvatarProfile {
 	pub fn create(dir: &Path, model: &Path, existing: &[Self]) -> Self {
 		let name = model.file_stem().and_then(|s| s.to_str()).unwrap_or("Avatar").to_string();
 		let id = free_id(&slugify(&name), existing);
-		let mut profile = Self { path: new_path(dir, &id), id: id.clone(), doc: TEMPLATE.parse().expect("template is valid"), saved: String::new(), clean: String::new(), not_kept: None };
+		let mut profile = Self {
+			path: new_path(dir, &id),
+			id: id.clone(),
+			doc: TEMPLATE.parse().expect("template is valid"),
+			saved: String::new(),
+			clean: String::new(),
+			not_kept: None,
+		};
 		profile.set(&["profile", "id"], id.as_str());
 		profile.set_name(&name);
 		profile.set(&["output", "spout2", "name"], format!("UN Avatar {name}"));
@@ -114,7 +135,12 @@ impl AvatarProfile {
 	}
 
 	fn stem(&self) -> String {
-		self.path.file_stem().and_then(|s| s.to_str()).map(strip_timestamp_prefix).unwrap_or("avatar").to_string()
+		self.path
+			.file_stem()
+			.and_then(|s| s.to_str())
+			.map(strip_timestamp_prefix)
+			.unwrap_or("avatar")
+			.to_string()
 	}
 
 	pub fn get(&self, path: &[&str]) -> Option<&Item> {
@@ -134,7 +160,8 @@ impl AvatarProfile {
 	}
 
 	pub fn number(&self, path: &[&str]) -> Option<f64> {
-		self.get(path).and_then(|v| v.as_float().or_else(|| v.as_integer().map(|n| n as f64)))
+		self.get(path)
+			.and_then(|v| v.as_float().or_else(|| v.as_integer().map(|n| n as f64)))
 	}
 
 	pub fn color(&self, path: &[&str]) -> Option<[f64; 3]> {
@@ -168,7 +195,9 @@ impl AvatarProfile {
 		let Some((last, tables)) = path.split_last() else { return };
 		let mut item = self.doc.as_item_mut();
 		for key in tables {
-			let Some(next) = item.as_table_like_mut().and_then(|t| t.get_mut(key)) else { return };
+			let Some(next) = item.as_table_like_mut().and_then(|t| t.get_mut(key)) else {
+				return;
+			};
 			item = next;
 		}
 		if let Some(table) = item.as_table_like_mut() {
@@ -180,7 +209,11 @@ impl AvatarProfile {
 	pub fn tables(&self, path: &[&str]) -> Vec<&dyn TableLike> {
 		match self.get(path) {
 			Some(Item::ArrayOfTables(list)) => list.iter().map(|t| t as &dyn TableLike).collect(),
-			Some(Item::Value(Value::Array(list))) => list.iter().filter_map(Value::as_inline_table).map(|t| t as &dyn TableLike).collect(),
+			Some(Item::Value(Value::Array(list))) => list
+				.iter()
+				.filter_map(Value::as_inline_table)
+				.map(|t| t as &dyn TableLike)
+				.collect(),
 			_ => Vec::new(),
 		}
 	}
@@ -188,7 +221,11 @@ impl AvatarProfile {
 	pub fn edit_tables(&mut self, path: &[&str], change: impl FnOnce(&mut ArrayOfTables)) {
 		let mut list = match self.get(path) {
 			Some(Item::ArrayOfTables(list)) => list.clone(),
-			_ => self.tables(path).iter().map(|t| t.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<Table>()).collect(),
+			_ => self
+				.tables(path)
+				.iter()
+				.map(|t| t.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<Table>())
+				.collect(),
 		};
 		change(&mut list);
 		if list.is_empty() {
@@ -218,7 +255,8 @@ impl AvatarProfile {
 	}
 
 	pub fn sway(&self, part: &str, key: &str) -> Option<f64> {
-		self.sway_item(part, key).and_then(|v| v.as_float().or_else(|| v.as_integer().map(|n| n as f64)))
+		self.sway_item(part, key)
+			.and_then(|v| v.as_float().or_else(|| v.as_integer().map(|n| n as f64)))
 	}
 
 	pub fn set_sway(&mut self, part: &str, key: &str, number: Option<f64>) {
@@ -250,7 +288,11 @@ impl AvatarProfile {
 
 	/// どれかの揺れの調整に、挙げた項目が残っているか。
 	pub fn has_sway_keys(&self, keys: &[&str]) -> bool {
-		SWAY_TABLES.iter().any(|name| self.tables(&["physics", "dynamics", "solver", name]).iter().any(|t| keys.iter().any(|key| t.contains_key(key))))
+		SWAY_TABLES.iter().any(|name| {
+			self.tables(&["physics", "dynamics", "solver", name])
+				.iter()
+				.any(|t| keys.iter().any(|key| t.contains_key(key)))
+		})
 	}
 
 	/// 揺れの調整から、挙げた項目を除く。
@@ -297,7 +339,10 @@ impl AvatarProfile {
 	pub fn model(&self) -> &str {
 		// 二重に書かれている時は、後から足された物が、最後に選んだモデル。
 		let named = MODEL_KEYS.iter().rev().chain(&STRAY_MODEL_KEYS);
-		named.map(|key| self.text(&[key])).find(|v| !v.trim().is_empty()).unwrap_or_default()
+		named
+			.map(|key| self.text(&[key]))
+			.find(|v| !v.trim().is_empty())
+			.unwrap_or_default()
 	}
 
 	pub fn set_model(&mut self, model: &str) {
@@ -317,7 +362,9 @@ impl AvatarProfile {
 
 	/// 衣装をファイルごと替えられるか。`.unavatar` は、衣装を自分の中に持つ。
 	pub fn takes_outfits(&self) -> bool {
-		Path::new(self.model()).extension().is_some_and(|e| ["vrm", "glb"].iter().any(|known| e.eq_ignore_ascii_case(known)))
+		Path::new(self.model())
+			.extension()
+			.is_some_and(|e| ["vrm", "glb"].iter().any(|known| e.eq_ignore_ascii_case(known)))
 	}
 
 	/// 衣装のファイルの並び。先頭は、最初に選んだモデル。足した衣装がなければ空。
@@ -327,10 +374,18 @@ impl AvatarProfile {
 		}
 		let text = |t: &dyn TableLike, key: &str| t.get(key).and_then(Item::as_str).unwrap_or_default().to_string();
 		let named = |name: String, path: &str| if name.is_empty() { file_stem(path) } else { name };
-		let first = Outfit { id: OUTFIT_BASE.into(), name: named(self.text(BASE_NAME).to_string(), self.model()), path: self.model().into() };
+		let first = Outfit {
+			id: OUTFIT_BASE.into(),
+			name: named(self.text(BASE_NAME).to_string(), self.model()),
+			path: self.model().into(),
+		};
 		let more = self.tables(OUTFITS).into_iter().map(|t| {
 			let path = text(t, "path");
-			Outfit { id: text(t, "id"), name: named(text(t, "name"), &path), path }
+			Outfit {
+				id: text(t, "id"),
+				name: named(text(t, "name"), &path),
+				path,
+			}
 		});
 		std::iter::once(first).chain(more).collect()
 	}
@@ -345,7 +400,10 @@ impl AvatarProfile {
 			// 外してまた足した時に、覚えた姿やキーが戻るよう、ID はファイルの名前から作る。
 			let stem = format!("vrm:{}", file_stem(file));
 			let free = |id: &String| known.iter().all(|o| o.id != *id);
-			let id = std::iter::once(stem.clone()).chain((2..).map(|n| format!("{stem}-{n}"))).find(free).expect("endless");
+			let id = std::iter::once(stem.clone())
+				.chain((2..).map(|n| format!("{stem}-{n}")))
+				.find(free)
+				.expect("endless");
 			let mut made = Table::new();
 			made.insert("id", toml_edit::value(id));
 			made.insert("name", toml_edit::value(file_stem(file)));
@@ -367,7 +425,9 @@ impl AvatarProfile {
 
 	/// 足した衣装を外す。ファイルは残る。次に着る姿やキーに選ばれていれば、それも戻す。
 	pub fn drop_outfit(&mut self, index: usize) {
-		let Some(gone) = index.checked_sub(1).and_then(|_| self.outfits().get(index).cloned()) else { return };
+		let Some(gone) = index.checked_sub(1).and_then(|_| self.outfits().get(index).cloned()) else {
+			return;
+		};
 		self.edit_tables(OUTFITS, |list| {
 			list.remove(index - 1);
 		});
@@ -380,7 +440,11 @@ impl AvatarProfile {
 	/// 足したポーズやダンス。
 	pub fn motions(&self) -> Vec<MotionFile> {
 		let text = |t: &dyn TableLike, key: &str| t.get(key).and_then(Item::as_str).unwrap_or_default().to_string();
-		let read = |t: &dyn TableLike| MotionFile { id: text(t, "id"), path: text(t, "path"), repeat: t.get("loop").and_then(Item::as_bool).unwrap_or(false) };
+		let read = |t: &dyn TableLike| MotionFile {
+			id: text(t, "id"),
+			path: text(t, "path"),
+			repeat: t.get("loop").and_then(Item::as_bool).unwrap_or(false),
+		};
 		self.tables(MOTIONS).into_iter().map(read).collect()
 	}
 
@@ -393,7 +457,10 @@ impl AvatarProfile {
 			}
 			let stem = format!("vrma:{}", file_stem(file));
 			let free = |id: &String| known.iter().all(|m| m.id != *id);
-			let id = std::iter::once(stem.clone()).chain((2..).map(|n| format!("{stem}-{n}"))).find(free).expect("endless");
+			let id = std::iter::once(stem.clone())
+				.chain((2..).map(|n| format!("{stem}-{n}")))
+				.find(free)
+				.expect("endless");
 			let mut made = Table::new();
 			made.insert("id", toml_edit::value(id));
 			made.insert("path", toml_edit::value(file));
@@ -403,7 +470,9 @@ impl AvatarProfile {
 	}
 
 	pub fn repeat_motion(&mut self, index: usize) {
-		let Some(now) = self.motions().get(index).map(|m| m.repeat) else { return };
+		let Some(now) = self.motions().get(index).map(|m| m.repeat) else {
+			return;
+		};
 		self.edit_tables(MOTIONS, |list| {
 			if let Some(motion) = list.get_mut(index) {
 				motion.insert("loop", toml_edit::value(!now));
@@ -431,7 +500,10 @@ impl AvatarProfile {
 				return self.text(path).to_string();
 			}
 		}
-		let port = self.number(&["motion", "vmc_udp", "port"]).or_else(|| self.number(&["vmc_port"])).unwrap_or(39539.);
+		let port = self
+			.number(&["motion", "vmc_udp", "port"])
+			.or_else(|| self.number(&["vmc_port"]))
+			.unwrap_or(39539.);
 		format!("0.0.0.0:{port:.0}")
 	}
 
@@ -451,7 +523,10 @@ impl AvatarProfile {
 	pub fn unmotion_key(&self) -> String {
 		let listed = self.subscription().and_then(|t| t.get("id")).and_then(Item::as_str);
 		let single = self.text(&["motion", "unmotion_zenoh", "key"]);
-		listed.or((!single.is_empty()).then_some(single)).unwrap_or("un-motion/frame").to_string()
+		listed
+			.or((!single.is_empty()).then_some(single))
+			.unwrap_or("un-motion/frame")
+			.to_string()
 	}
 
 	fn subscription_mut(&mut self) -> Option<&mut dyn TableLike> {
@@ -474,11 +549,17 @@ impl AvatarProfile {
 	/// 別の PC の U.N. Motion から受け取る時の、住所と番号。空なら、この PC の中から受け取る。
 	pub fn motion_host(&self) -> String {
 		let address = self.configured_motion_host();
-		if un_avatar_zenoh::peers::local_endpoint(&address) { String::new() } else { address }
+		if un_avatar_zenoh::peers::local_endpoint(&address) {
+			String::new()
+		} else {
+			address
+		}
 	}
 
 	fn configured_motion_host(&self) -> String {
-		let Some(t) = self.subscription() else { return self.text(&["motion", "unmotion_zenoh", "connect"]).to_string() };
+		let Some(t) = self.subscription() else {
+			return self.text(&["motion", "unmotion_zenoh", "connect"]).to_string();
+		};
 		let host = t.get("host").and_then(Item::as_str).unwrap_or_default().trim();
 		if host.is_empty() || !t.get("lan_enabled").and_then(Item::as_bool).unwrap_or(false) {
 			return String::new();
@@ -503,7 +584,9 @@ impl AvatarProfile {
 
 	/// 表を JSON にして返す。動いているレンダラーへそのまま渡すために使う。
 	pub fn json(&self, path: &[&str]) -> serde_json::Value {
-		let Ok(value) = self.doc.to_string().parse::<toml::Table>().map(toml::Value::Table) else { return serde_json::Value::Null };
+		let Ok(value) = self.doc.to_string().parse::<toml::Table>().map(toml::Value::Table) else {
+			return serde_json::Value::Null;
+		};
 		let found = path.iter().try_fold(&value, |v, key| v.get(key));
 		found.and_then(|v| serde_json::to_value(v).ok()).unwrap_or(serde_json::Value::Null)
 	}
@@ -547,7 +630,11 @@ impl AvatarProfile {
 		}
 		let clean = self.doc.to_string();
 		// 元の改行の種類を保つ。
-		let text = if self.saved.contains("\r\n") { clean.replace("\r\n", "\n").replace('\n', "\r\n") } else { clean.clone() };
+		let text = if self.saved.contains("\r\n") {
+			clean.replace("\r\n", "\n").replace('\n', "\r\n")
+		} else {
+			clean.clone()
+		};
 		self.not_kept = history::keep(&self.path).err().map(|e| e.to_string());
 		atomic_write(&self.path, &text).map_err(SaveError::Io)?;
 		(self.saved, self.clean) = (text, clean);
@@ -590,11 +677,18 @@ impl AvatarProfile {
 
 	/// 次に呼んだ時の姿。衣装の ID と、衣装ごとの小物。
 	pub fn costume(&self) -> (&str, PropChoices) {
-		(self.text(&["wardrobe_set"]), serde_json::from_value(self.json(PROPS)).unwrap_or_default())
+		(
+			self.text(&["wardrobe_set"]),
+			serde_json::from_value(self.json(PROPS)).unwrap_or_default(),
+		)
 	}
 
 	pub fn set_costume(&mut self, outfit: &str, props: &PropChoices) {
-		if outfit.is_empty() { self.remove(&["wardrobe_set"]) } else { self.set(&["wardrobe_set"], outfit) }
+		if outfit.is_empty() {
+			self.remove(&["wardrobe_set"])
+		} else {
+			self.set(&["wardrobe_set"], outfit)
+		}
 		self.remove(PROPS);
 		for (outfit, choices) in props {
 			for (name, value) in choices {
@@ -610,10 +704,24 @@ impl AvatarProfile {
 
 	/// 次に呼ぶまで効かない項目の、いまの値。舞台に出た時の物と比べる。
 	pub fn needs_recall_key(&self) -> String {
-		let parts = [&["render_quality"][..], &["physics", "contacts"], &["window", "width"], &["window", "height"], &["window", "transparent"], &["transparent"], &["wardrobe_set"]];
-		let values = parts.iter().map(|path| self.get(path).map(|v| v.to_string().trim().to_string()).unwrap_or_default());
+		let parts = [
+			&["render_quality"][..],
+			&["physics", "contacts"],
+			&["window", "width"],
+			&["window", "height"],
+			&["window", "transparent"],
+			&["transparent"],
+			&["wardrobe_set"],
+		];
+		let values = parts
+			.iter()
+			.map(|path| self.get(path).map(|v| v.to_string().trim().to_string()).unwrap_or_default());
 		let outfits = self.outfits().into_iter().flat_map(|o| [o.id, o.path]);
-		std::iter::once(self.model().to_string()).chain(values).chain(outfits).collect::<Vec<_>>().join("\u{1}")
+		std::iter::once(self.model().to_string())
+			.chain(values)
+			.chain(outfits)
+			.collect::<Vec<_>>()
+			.join("\u{1}")
 	}
 }
 
@@ -680,7 +788,10 @@ pub fn free_id(base: &str, existing: &[AvatarProfile]) -> String {
 	if !taken(base) {
 		return base.to_string();
 	}
-	(2..).map(|n| format!("{base}-{n}")).find(|id| !taken(id)).expect("some number is free")
+	(2..)
+		.map(|n| format!("{base}-{n}"))
+		.find(|id| !taken(id))
+		.expect("some number is free")
 }
 
 fn new_path(dir: &Path, id: &str) -> PathBuf {
@@ -707,7 +818,13 @@ impl Lost {
 		let read = past.as_ref().and_then(|p| AvatarProfile::parse(path.clone(), &p.text).ok());
 		let stem = strip_timestamp_prefix(path.file_stem().and_then(|s| s.to_str()).unwrap_or_default()).to_string();
 		let (id, name) = read.map_or((String::new(), stem), |p| (p.id.clone(), p.name()));
-		Self { path, id, name, reason, past }
+		Self {
+			path,
+			id,
+			name,
+			reason,
+			past,
+		}
 	}
 
 	/// 控えから書き直す。読めないファイルは、先に別の名前で取っておく。
@@ -723,8 +840,15 @@ impl Lost {
 
 /// 控えだけが残っていて、ファイルがなくなっているアバター。
 pub fn missing(dir: &Path) -> Vec<Lost> {
-	let kept = fs::read_dir(dir.join("history")).into_iter().flatten().flatten().map(|e| dir.join(e.file_name()));
-	kept.filter(|path| !path.exists()).map(|path| Lost::new(path, "the file is gone".into())).filter(|lost| lost.past.is_some()).collect()
+	let kept = fs::read_dir(dir.join("history"))
+		.into_iter()
+		.flatten()
+		.flatten()
+		.map(|e| dir.join(e.file_name()));
+	kept.filter(|path| !path.exists())
+		.map(|path| Lost::new(path, "the file is gone".into()))
+		.filter(|lost| lost.past.is_some())
+		.collect()
 }
 
 pub use un_avatar_core::config_dir;
@@ -738,7 +862,11 @@ pub fn load_all_profiles(dir: &Path) -> (Vec<AvatarProfile>, Vec<Lost>) {
 	let (mut found, mut broken) = (Vec::<AvatarProfile>::new(), Vec::new());
 	for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
 		let path = entry.path();
-		if !path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("toml")) {
+		if !path
+			.extension()
+			.and_then(|e| e.to_str())
+			.is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+		{
 			continue;
 		}
 		// 手で取った控え（`foo.before-….toml`）は一覧に出さない。
@@ -747,7 +875,11 @@ pub fn load_all_profiles(dir: &Path) -> (Vec<AvatarProfile>, Vec<Lost>) {
 		}
 		let read = fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|text| {
 			// 書いている途中で電源が落ちると、空のファイルが残ることがある。
-			if text.trim().is_empty() { Err("the file is empty".into()) } else { AvatarProfile::parse(path.clone(), &text) }
+			if text.trim().is_empty() {
+				Err("the file is empty".into())
+			} else {
+				AvatarProfile::parse(path.clone(), &text)
+			}
 		});
 		match read {
 			Ok(mut profile) => {
@@ -774,13 +906,21 @@ fn strip_timestamp_prefix(stem: &str) -> &str {
 	let rest = &stem[digits..];
 	match digits {
 		10 | 13 => rest.strip_prefix('-').unwrap_or(stem),
-		8 => rest.split_once("Z-").filter(|(time, _)| time.len() == 7 && time.starts_with('T')).map_or(stem, |(_, name)| name),
+		8 => rest
+			.split_once("Z-")
+			.filter(|(time, _)| time.len() == 7 && time.starts_with('T'))
+			.map_or(stem, |(_, name)| name),
 		_ => stem,
 	}
 }
 
 fn slugify(raw: &str) -> String {
-	let s: String = raw.trim().to_ascii_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+	let s: String = raw
+		.trim()
+		.to_ascii_lowercase()
+		.chars()
+		.map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+		.collect();
 	s.split('-').filter(|part| !part.is_empty()).collect::<Vec<_>>().join("-")
 }
 
@@ -801,7 +941,13 @@ mod tests {
 		p.set_unmotion_key("un-motion/b");
 		p.set(&["environment", "color", "exposure"], 0.5);
 		let text = p.doc.to_string();
-		for kept in ["# 配信用", "# ここ", "future_flag = \"keep-me\"", "lan_enabled = true", "id = \"un-motion/b\""] {
+		for kept in [
+			"# 配信用",
+			"# ここ",
+			"future_flag = \"keep-me\"",
+			"lan_enabled = true",
+			"id = \"un-motion/b\"",
+		] {
 			assert!(text.contains(kept), "{kept}\n{text}");
 		}
 		assert!(p.dirty());
@@ -817,7 +963,10 @@ mod tests {
 		// 以前の設定は、住所がないまま LAN だけを入れていることがある。
 		assert_eq!(p.motion_host(), "");
 		p.set_motion_host(Some(("192.168.1.20", 47447)));
-		assert_eq!((p.motion_host().as_str(), p.unmotion_key().as_str()), ("192.168.1.20:47447", "un-motion/a"));
+		assert_eq!(
+			(p.motion_host().as_str(), p.unmotion_key().as_str()),
+			("192.168.1.20:47447", "un-motion/a")
+		);
 		p.set_motion_host(None);
 		assert_eq!(p.motion_host(), "");
 		let mut p = AvatarProfile::parse(PathBuf::from("a.toml"), "title = \"a\"\n").unwrap();
@@ -825,7 +974,10 @@ mod tests {
 		assert!(p.motion_host().is_empty());
 		assert_eq!(p.configured_motion_host(), "127.0.0.1:47447");
 		p.set_motion_host(Some(("studio-pc", 5000)));
-		assert_eq!((p.motion_host().as_str(), p.text(&["motion", "unmotion_zenoh", "connect"])), ("studio-pc:5000", "studio-pc:5000"));
+		assert_eq!(
+			(p.motion_host().as_str(), p.text(&["motion", "unmotion_zenoh", "connect"])),
+			("studio-pc:5000", "studio-pc:5000")
+		);
 		p.set_motion_host(None);
 		assert!(p.get(&["motion", "unmotion_zenoh", "connect"]).is_none());
 	}
@@ -835,7 +987,18 @@ mod tests {
 		let ok = |text: &str| parse_host(text).map(|(host, port)| format!("{host}:{port}"));
 		assert_eq!(ok(" 192.168.1.20 ").as_deref(), Some("192.168.1.20:47447"));
 		assert_eq!(ok("studio-pc.local:5000").as_deref(), Some("studio-pc.local:5000"));
-		for bad in ["", "192.168.1", "192.168.1.300", "0.0.0.0", "a:0", "a:b", "a:1:2", "tcp/1.2.3.4", "ここ", "-a"] {
+		for bad in [
+			"",
+			"192.168.1",
+			"192.168.1.300",
+			"0.0.0.0",
+			"a:0",
+			"a:b",
+			"a:1:2",
+			"tcp/1.2.3.4",
+			"ここ",
+			"-a",
+		] {
 			assert_eq!(ok(bad), None, "{bad}");
 		}
 	}
@@ -910,7 +1073,13 @@ mod tests {
 
 	#[test]
 	fn old_time_prefixes_are_not_part_of_the_name() {
-		for (stem, name) in [("20260101T000000Z-rin", "rin"), ("1798185585-rin", "rin"), ("1798185585310-rin-2", "rin-2"), ("rin", "rin"), ("2026", "2026")] {
+		for (stem, name) in [
+			("20260101T000000Z-rin", "rin"),
+			("1798185585-rin", "rin"),
+			("1798185585310-rin-2", "rin-2"),
+			("rin", "rin"),
+			("2026", "2026"),
+		] {
 			assert_eq!(strip_timestamp_prefix(stem), name);
 		}
 	}
@@ -923,7 +1092,10 @@ mod tests {
 		p.add_outfits(&["C:/a/Rin.vrm", "C:/a/Yukata.vrm", "C:/b/Yukata.vrm", "C:/a/Yukata.vrm"].map(PathBuf::from));
 		let seen = |p: &AvatarProfile| p.outfits().into_iter().map(|o| (o.id, o.name)).collect::<Vec<_>>();
 		let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
-		assert_eq!(seen(&p), [pair("base", "Rin"), pair("vrm:Yukata", "Yukata"), pair("vrm:Yukata-2", "Yukata")]);
+		assert_eq!(
+			seen(&p),
+			[pair("base", "Rin"), pair("vrm:Yukata", "Yukata"), pair("vrm:Yukata-2", "Yukata")]
+		);
 		let added = p.needs_recall_key();
 		assert_ne!(before, added);
 		p.name_outfit(0, "普段着");
@@ -946,15 +1118,29 @@ mod tests {
 
 	#[test]
 	fn motions_are_added_repeated_and_dropped_with_their_keys() {
-		let mut p = AvatarProfile::parse(PathBuf::from("a.toml"), "avatar_path = 'C:/a/Rin.vrm'\n[motion.unmotion_zenoh]\nenabled = true\n").unwrap();
+		let mut p = AvatarProfile::parse(
+			PathBuf::from("a.toml"),
+			"avatar_path = 'C:/a/Rin.vrm'\n[motion.unmotion_zenoh]\nenabled = true\n",
+		)
+		.unwrap();
 		let recall = p.needs_recall_key();
 		p.add_motions(&["C:/a/dance.vrma", "C:/b/dance.vrma", "C:/a/dance.vrma"].map(PathBuf::from));
-		assert_eq!(p.motions().iter().map(|m| (m.id.as_str(), m.repeat)).collect::<Vec<_>>(), [("vrma:dance", false), ("vrma:dance-2", false)]);
+		assert_eq!(
+			p.motions().iter().map(|m| (m.id.as_str(), m.repeat)).collect::<Vec<_>>(),
+			[("vrma:dance", false), ("vrma:dance-2", false)]
+		);
 		p.repeat_motion(1);
 		assert!(p.motions()[1].repeat && p.motions()[1].name() == "dance" && p.unmotion());
 		let sent = p.json(&["motion", "clips"]);
-		assert_eq!((sent[1]["id"].as_str(), sent[1]["loop"].as_bool()), (Some("vrma:dance-2"), Some(true)));
-		crate::keys::assign(&mut p, &crate::keys::Target::Motion("vrma:dance".into()), &crate::keys::Trigger::Key("F7".into()));
+		assert_eq!(
+			(sent[1]["id"].as_str(), sent[1]["loop"].as_bool()),
+			(Some("vrma:dance-2"), Some(true))
+		);
+		crate::keys::assign(
+			&mut p,
+			&crate::keys::Target::Motion("vrma:dance".into()),
+			&crate::keys::Trigger::Key("F7".into()),
+		);
 		p.drop_motion(0);
 		assert!(p.motions().len() == 1 && crate::keys::all(&p).is_empty());
 		p.drop_motion(0);
@@ -971,7 +1157,10 @@ mod tests {
 		fs::write(&path, text).unwrap();
 		let mut p = AvatarProfile::parse(path.clone(), text).unwrap();
 		p.set_name("B");
-		let props = PropChoices::from([("Field Drape".to_string(), [("HeadAcce".to_string(), 2.), ("part:B/Hat".to_string(), 0.)].into())]);
+		let props = PropChoices::from([(
+			"Field Drape".to_string(),
+			[("HeadAcce".to_string(), 2.), ("part:B/Hat".to_string(), 0.)].into(),
+		)]);
 		p.save_only(|p| p.set_costume("Field Drape", &props)).unwrap();
 		let written = AvatarProfile::parse(path.clone(), &fs::read_to_string(&path).unwrap()).unwrap();
 		assert_eq!((written.name().as_str(), written.costume()), ("A", ("Field Drape", props.clone())));

@@ -1659,7 +1659,8 @@ impl MotionInput {
 			self.previous = self.target;
 			self.target
 		} else {
-			self.previous.lerp(self.target, (skipped + (step + 1) as f32) / (skipped + count as f32))
+			self.previous
+				.lerp(self.target, (skipped + (step + 1) as f32) / (skipped + count as f32))
 		};
 		scene.nodes[self.node].transform[12..15].copy_from_slice(&translation.to_array());
 	}
@@ -2518,11 +2519,17 @@ impl DynamicsSimulator {
 					ancestor = parents[node];
 				}
 			}
-			let motion_inputs = external.into_iter().enumerate()
+			let motion_inputs = external
+				.into_iter()
+				.enumerate()
 				.filter(|&(node, used)| used && runtime_joint_by_child_node[node].is_none())
 				.map(|(node, _)| {
 					let previous = MotionInput::read(scene, node);
-					MotionInput { node, previous, target: previous }
+					MotionInput {
+						node,
+						previous,
+						target: previous,
+					}
 				})
 				.collect();
 			Some(Self {
@@ -2632,7 +2639,11 @@ impl DynamicsSimulator {
 		let sub_dt = fixed_dt / substeps as f32;
 		// Spread translation over the simulated interval instead of applying the
 		// entire frame displacement to the first tick and then abruptly stopping.
-		let budget = if self.motion_inputs.is_empty() { MAX_ACCUM } else { fixed_dt * MAX_STEPS_PER_FRAME as f32 };
+		let budget = if self.motion_inputs.is_empty() {
+			MAX_ACCUM
+		} else {
+			fixed_dt * MAX_STEPS_PER_FRAME as f32
+		};
 		let elapsed = self.accumulator + dt;
 		let skipped = ((elapsed - budget).max(0.0) / fixed_dt).min(1e6);
 		self.accumulator = elapsed.min(budget);
@@ -2676,7 +2687,8 @@ impl DynamicsSimulator {
 					self.runtime_collider_indices.get(runtime_index).map(Vec::as_slice).unwrap_or(&[]),
 				);
 				for substep in 0..substeps {
-					let skip_fraction = if steps == 0 && substep == 0 && g.source_kind == un_avatar_core::UnaDynamicsSourceKind::VrcPhysBone {
+					let skip_fraction = if steps == 0 && substep == 0 && g.source_kind == un_avatar_core::UnaDynamicsSourceKind::VrcPhysBone
+					{
 						skipped / (skipped + 1.0)
 					} else {
 						0.0
@@ -3357,13 +3369,8 @@ fn apply_parent_motion_to_joint(joint: &mut JointRuntime, child_pos: Vec3, targe
 		joint.curr_tail = joint.curr_tail.lerp(followed_curr, follow_parent_motion);
 		joint.prev_tail = joint.prev_tail.lerp(followed_prev, follow_parent_motion);
 		joint.last_target_tail = joint.last_target_tail.map(|last| {
-			let followed = transform_tail_between_child_frames(
-				last,
-				joint.last_motion_pos,
-				joint.last_motion_rotation,
-				motion_pos,
-				motion_rotation,
-			);
+			let followed =
+				transform_tail_between_child_frames(last, joint.last_motion_pos, joint.last_motion_rotation, motion_pos, motion_rotation);
 			last.lerp(followed, follow_parent_motion)
 		});
 	}
@@ -3426,12 +3433,7 @@ fn phys_bone_transition(q: f32, g: f32, steps: f32) -> ([f32; 4], [f32; 4]) {
 		let linear = steps * half_trace.powf(steps - 1.0);
 		(half_trace.powf(steps) - linear * half_trace, linear)
 	};
-	let [ee, ev, ve, vv] = [
-		identity + linear * (1.0 - q),
-		linear * g,
-		-linear * q,
-		identity + linear * g,
-	];
+	let [ee, ev, ve, vv] = [identity + linear * (1.0 - q), linear * g, -linear * q, identity + linear * g];
 	// I + A + … + A^(n-1) = (A^n - I) (A - I)^-1
 	let sum = |x: f32, y: f32| [x * (g - 1.0) / q + y, -x * g / q - y];
 	let ([e0, e1], [v0, v1]) = (sum(ee - 1.0, ev), sum(ve, vv - 1.0));
@@ -5926,11 +5928,18 @@ mod tests {
 		};
 		let run = |batch: usize, total: usize| {
 			let mut scene = UnaSceneSnapshot {
-				nodes: vec![node(0., Vec3::ZERO, vec![1]), node(0., Vec3::ZERO, vec![2]), node(0., -Vec3::Y * 0.1, vec![])],
+				nodes: vec![
+					node(0., Vec3::ZERO, vec![1]),
+					node(0., Vec3::ZERO, vec![2]),
+					node(0., -Vec3::Y * 0.1, vec![]),
+				],
 				roots: vec![0],
 				..Default::default()
 			};
-			let config = DynamicsPhysicsConfig { simulation_hz: 60., ..Default::default() };
+			let config = DynamicsPhysicsConfig {
+				simulation_hz: 60.,
+				..Default::default()
+			};
 			let mut sim = DynamicsSimulator::new_with_config(&scene, &settings, vec![], config).unwrap();
 			for i in (batch..=total).step_by(batch) {
 				scene.nodes[0].transform[12] = i as f32 * 0.004;
@@ -5974,7 +5983,13 @@ mod tests {
 			let way = if gravity > 0.0 { Vec3::X } else { Vec3::NEG_Y };
 			let mut scene = UnaSceneSnapshot {
 				nodes: (0..8)
-					.map(|i| node(0.0, if i < 2 { Vec3::ZERO } else { way * 0.1 }, if i < 7 { vec![i + 1] } else { vec![] }))
+					.map(|i| {
+						node(
+							0.0,
+							if i < 2 { Vec3::ZERO } else { way * 0.1 },
+							if i < 7 { vec![i + 1] } else { vec![] },
+						)
+					})
 					.collect(),
 				roots: vec![0],
 				..Default::default()
@@ -6262,7 +6277,13 @@ mod tests {
 	fn a_coat_stays_down_and_within_its_limit_while_walking() {
 		let scene = UnaSceneSnapshot {
 			nodes: (0..8)
-				.map(|i| node(0.0, if i == 0 { Vec3::Y } else { Vec3::NEG_Y * 0.1 }, if i < 7 { vec![i + 1] } else { vec![] }))
+				.map(|i| {
+					node(
+						0.0,
+						if i == 0 { Vec3::Y } else { Vec3::NEG_Y * 0.1 },
+						if i < 7 { vec![i + 1] } else { vec![] },
+					)
+				})
 				.collect(),
 			roots: vec![0],
 			..Default::default()
@@ -7100,7 +7121,10 @@ mod tests {
 		};
 		let sim = |params: DynamicsPhysicsParams| {
 			let config = DynamicsPhysicsConfig {
-				overrides: vec![DynamicsCategoryOverride { category: "hair".to_string(), params }],
+				overrides: vec![DynamicsCategoryOverride {
+					category: "hair".to_string(),
+					params,
+				}],
 				..Default::default()
 			};
 			DynamicsSimulator::new_with_config(&scene, &settings, Vec::new(), config.normalized()).expect("sim")
@@ -7130,10 +7154,30 @@ mod tests {
 		let authored = swing(DynamicsPhysicsParams::default());
 		assert_eq!(swing(scaled(1.0, 1.0, 1.0)), authored);
 		assert!(authored.0 > 0.01);
-		let report: Map<&str, _> = [("long", swing(scaled(3.0, 1.0, 1.0))), ("short", swing(scaled(0.3, 1.0, 1.0))), ("strong", swing(scaled(1.0, 2.5, 1.0))), ("loose", swing(scaled(1.0, 0.4, 1.0)))].into();
-		assert!(report["long"].1 > authored.1 && report["short"].1 < authored.1, "{authored:?} {report:?}");
-		assert!(report["strong"].0 < authored.0 && report["loose"].0 > authored.0, "{authored:?} {report:?}");
-		let joints = |sim: &DynamicsSimulator| sim.runtimes[0].as_ref().unwrap().joints.iter().map(|j| (j.rest_response, j.parent_motion_follow)).collect::<Vec<_>>();
+		let report: Map<&str, _> = [
+			("long", swing(scaled(3.0, 1.0, 1.0))),
+			("short", swing(scaled(0.3, 1.0, 1.0))),
+			("strong", swing(scaled(1.0, 2.5, 1.0))),
+			("loose", swing(scaled(1.0, 0.4, 1.0))),
+		]
+		.into();
+		assert!(
+			report["long"].1 > authored.1 && report["short"].1 < authored.1,
+			"{authored:?} {report:?}"
+		);
+		assert!(
+			report["strong"].0 < authored.0 && report["loose"].0 > authored.0,
+			"{authored:?} {report:?}"
+		);
+		let joints = |sim: &DynamicsSimulator| {
+			sim.runtimes[0]
+				.as_ref()
+				.unwrap()
+				.joints
+				.iter()
+				.map(|j| (j.rest_response, j.parent_motion_follow))
+				.collect::<Vec<_>>()
+		};
 		let (plain, tuned) = (joints(&sim(DynamicsPhysicsParams::default())), joints(&sim(scaled(1.0, 2.0, 0.5))));
 		assert!(plain[0].0 > plain[1].0);
 		for (a, b) in plain.iter().zip(&tuned) {
@@ -7181,7 +7225,13 @@ mod tests {
 			..Default::default()
 		};
 		let settings = UnaSpringBoneSettings {
-			groups: vec![UnaSpringBoneGroup { enabled: true, pull: 0.1, spring: 0.3, bone_node_indices: vec![0, 1, 2], ..Default::default() }],
+			groups: vec![UnaSpringBoneGroup {
+				enabled: true,
+				pull: 0.1,
+				spring: 0.3,
+				bone_node_indices: vec![0, 1, 2],
+				..Default::default()
+			}],
 			..Default::default()
 		};
 		let make = || DynamicsSimulator::new_with_config(&scene, &settings, Vec::new(), DynamicsPhysicsConfig::default()).expect("sim");

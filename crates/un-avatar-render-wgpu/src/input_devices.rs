@@ -47,7 +47,14 @@ struct Key {
 }
 
 fn keys() -> [Key; KEYS] {
-	let mut out = [Key { code: KeyCode::Space, at: Vec2::ZERO, width: 1., hand: 0, finger: 0, plain: false }; KEYS];
+	let mut out = [Key {
+		code: KeyCode::Space,
+		at: Vec2::ZERO,
+		width: 1.,
+		hand: 0,
+		finger: 0,
+		plain: false,
+	}; KEYS];
 	let mut i = 0;
 	for (row, list) in ROWS.iter().enumerate() {
 		let mut x = 0.;
@@ -63,7 +70,14 @@ fn keys() -> [Key; KEYS] {
 				(_, 9) => (1, 2),
 				_ => (1, 3),
 			};
-			out[i] = Key { code, at: Vec2::new(x + width / 2., row as f32), width, hand, finger, plain: row < 4 && (1..=10).contains(&n) };
+			out[i] = Key {
+				code,
+				at: Vec2::new(x + width / 2., row as f32),
+				width,
+				hand,
+				finger,
+				plain: row < 4 && (1..=10).contains(&n),
+			};
 			x += width;
 			i += 1;
 		}
@@ -133,8 +147,7 @@ pub(super) struct Pad {
 
 impl Pad {
 	fn used(&self, was: &Self) -> bool {
-		self.buttons != was.buttons
-			|| self.sticks.iter().chain([&Vec2::from(self.triggers)]).any(|v| v.length() > 0.3)
+		self.buttons != was.buttons || self.sticks.iter().chain([&Vec2::from(self.triggers)]).any(|v| v.length() > 0.3)
 	}
 }
 
@@ -275,13 +288,19 @@ impl Devices {
 			free[self.roll(free.len())]
 		} else {
 			let code = on_board(code);
-			let Some(i) = self.keys.iter().position(|k| k.code == code) else { return };
+			let Some(i) = self.keys.iter().position(|k| k.code == code) else {
+				return;
+			};
 			i
 		};
 		self.held.push((code, shown, self.clock));
 		// 速い打ちでも、押した所が必ず見えるようにする。
 		self.press[shown] = self.press[shown].max(0.6);
-		let hand = if self.keys[shown].code == KeyCode::Space && !self.on_mouse() { 1 } else { self.keys[shown].hand };
+		let hand = if self.keys[shown].code == KeyCode::Space && !self.on_mouse() {
+			1
+		} else {
+			self.keys[shown].hand
+		};
 		self.last[hand] = Some((shown, self.clock));
 		self.desk_at = self.clock;
 	}
@@ -391,7 +410,12 @@ impl Devices {
 	fn trial_step(&mut self) {
 		let Some((from, next)) = self.trial else { return };
 		let t = self.clock - from;
-		let kinds: Vec<u8> = [self.config.keyboard, self.config.mouse, self.config.gamepad].iter().zip(0..).filter(|(on, _)| **on).map(|(_, i)| i).collect();
+		let kinds: Vec<u8> = [self.config.keyboard, self.config.mouse, self.config.gamepad]
+			.iter()
+			.zip(0..)
+			.filter(|(on, _)| **on)
+			.map(|(_, i)| i)
+			.collect();
 		if t >= TRIAL || kinds.is_empty() {
 			self.trial = None;
 			self.let_go();
@@ -421,14 +445,22 @@ impl Devices {
 				let turn = |speed: f32| Vec2::new((t * speed).cos(), (t * speed).sin());
 				let mut buttons = [false; 14];
 				buttons[(t * 2.5) as usize % 4] = t * 2.5 % 1. < 0.4;
-				self.take_pad(Pad { sticks: [turn(3.1), turn(-2.3) * 0.8], triggers: [0., (t * 4.).sin().max(0.)], buttons });
+				self.take_pad(Pad {
+					sticks: [turn(3.1), turn(-2.3) * 0.8],
+					triggers: [0., (t * 4.).sin().max(0.)],
+					buttons,
+				});
 			}
 		}
 		self.paused = paused;
 	}
 
 	fn tilt(&self) -> f32 {
-		if self.config.tilt.is_finite() { self.config.tilt.clamp(0., 45.).to_radians() } else { 0. }
+		if self.config.tilt.is_finite() {
+			self.config.tilt.clamp(0., 45.).to_radians()
+		} else {
+			0.
+		}
 	}
 
 	/// 机の面。傾きの軸は、手首の少し先に置く。
@@ -455,7 +487,10 @@ impl Devices {
 
 	fn pad_place(&self) -> Mat4 {
 		let lean = self.pad.sticks[0].x * 0.03;
-		Mat4::from_rotation_translation(Quat::from_euler(glam::EulerRot::ZXY, lean, (-28f32).to_radians(), 0.), Vec3::new(0., -0.22, 0.30))
+		Mat4::from_rotation_translation(
+			Quat::from_euler(glam::EulerRot::ZXY, lean, (-28f32).to_radians(), 0.),
+			Vec3::new(0., -0.22, 0.30),
+		)
 	}
 
 	/// 本人の左手・右手の行き先。`None` の手は、選んだ形で休む。
@@ -476,7 +511,12 @@ impl Devices {
 				Some(Reach {
 					at: place.transform_point3(Vec3::new(s * 0.062, -0.004, -0.02)),
 					grip: Grip::Palm,
-					curls: [[30. + pull * 10., 38. + pull * 22., 18.], [52., 60., 30.], [55., 62., 30.], [55., 60., 30.]],
+					curls: [
+						[30. + pull * 10., 38. + pull * 22., 18.],
+						[52., 60., 30.],
+						[55., 62., 30.],
+						[55., 60., 30.],
+					],
 					thumb: Some(place.transform_point3(thumb)),
 					pad: true,
 					lean: 0.,
@@ -505,7 +545,12 @@ impl Devices {
 					return Some(Reach {
 						at: place.transform_point3(on),
 						grip: Grip::Tip(0),
-						curls: [[16. + stroke.y * 4., 30. + stroke.y * 5., 16.], [17. + late * 4., 33. + late * 5., 18.], [26., 30., 16.], [30., 32., 16.]],
+						curls: [
+							[16. + stroke.y * 4., 30. + stroke.y * 5., 16.],
+							[17. + late * 4., 33. + late * 5., 18.],
+							[26., 30., 16.],
+							[30., 32., 16.],
+						],
 						thumb: Some(place.transform_point3(thumb)),
 						pad: false,
 						// 手のひらを台の背に預けるぶん、手首を下げる。
@@ -515,7 +560,12 @@ impl Devices {
 				return Some(Reach {
 					at: self.mouse_place().transform_point3(Vec3::new(0., 0.036, -0.018)),
 					grip: Grip::Palm,
-					curls: [[6. + left * 9. + middle * 6. + spin, 14. + left * 5., 8.], [6. + right * 9., 15. + right * 5., 8.], [14., 24., 12.], [18., 28., 14.]],
+					curls: [
+						[6. + left * 9. + middle * 6. + spin, 14. + left * 5., 8.],
+						[6. + right * 9., 15. + right * 5., 8.],
+						[14., 24., 12.],
+						[18., 28., 14.],
+					],
 					thumb: None,
 					pad: false,
 					lean: self.tilt(),
@@ -537,7 +587,14 @@ impl Devices {
 				curls[k.finger][0] = f32::max(curls[k.finger][0], 24. + down * 13.);
 			}
 			let at = Self::key_top(key) + Vec3::Y * (0.004 - self.press[goal] * 0.004 - dip);
-			Some(Reach { at: self.board().transform_point3(at), grip: Grip::Tip(key.finger), curls, thumb: None, pad: false, lean: self.tilt() })
+			Some(Reach {
+				at: self.board().transform_point3(at),
+				grip: Grip::Tip(key.finger),
+				curls,
+				thumb: None,
+				pad: false,
+				lean: self.tilt(),
+			})
 		})
 	}
 
@@ -552,7 +609,14 @@ impl Devices {
 		if desk > 0. && self.config.keyboard {
 			let m = place * self.board();
 			let width = 7.5 * PITCH + 0.006;
-			block(out, m, Vec3::new(0., -0.013, 0.), Vec3::new(width, 0.007, 2.5 * PITCH + 0.006), 0.003, tint(CASE, desk));
+			block(
+				out,
+				m,
+				Vec3::new(0., -0.013, 0.),
+				Vec3::new(width, 0.007, 2.5 * PITCH + 0.006),
+				0.003,
+				tint(CASE, desk),
+			);
 			for (key, press) in self.keys.iter().zip(self.press) {
 				let half = Vec3::new(key.width * PITCH / 2. - 0.0012, 0.004, PITCH / 2. - 0.0012);
 				let at = Self::key_top(key) - Vec3::Y * (0.004 + press * 0.004);
@@ -578,7 +642,14 @@ impl Devices {
 			let spin = Mat4::from_translation(Vec3::new(0., 0.026, 0.032)) * Mat4::from_rotation_x(self.mouse.turned * 0.5);
 			for turn in 0..3 {
 				let m = m * spin * Mat4::from_rotation_x(turn as f32 * std::f32::consts::FRAC_PI_3);
-				block(out, m, Vec3::ZERO, Vec3::new(0.0032, 0.0085, 0.0048), 0.0004, tint(mix(CASE, LIT, middle), desk));
+				block(
+					out,
+					m,
+					Vec3::ZERO,
+					Vec3::new(0.0032, 0.0085, 0.0048),
+					0.0004,
+					tint(mix(CASE, LIT, middle), desk),
+				);
 			}
 		}
 		if pad > 0. {
@@ -596,19 +667,44 @@ impl Devices {
 				let click = f32::from(u8::from(self.pad.buttons[10 + hand]));
 				let turn = Quat::from_rotation_arc(Vec3::Y, (Vec3::Y + lean * 0.4).normalize());
 				let stick = m * Mat4::from_rotation_translation(turn, Vec3::new(at.x, 0.014, at.y));
-				blob(out, stick, Vec3::Y * 0.008, Vec3::new(0.0095, 0.004, 0.0095), false, |_| tint(mix(CASE, LIT, lean.length().min(1.).max(click)), pad));
+				blob(out, stick, Vec3::Y * 0.008, Vec3::new(0.0095, 0.004, 0.0095), false, |_| {
+					tint(mix(CASE, LIT, lean.length().min(1.).max(click)), pad)
+				});
 				let pull = self.pad.triggers[hand];
 				let shoulder = f32::from(u8::from(self.pad.buttons[8 + hand]));
-				blob(out, m, Vec3::new(s * 0.044, 0.007, 0.029 - shoulder * 0.002), Vec3::new(0.018, 0.005, 0.009), false, |_| tint(mix(SIDE, LIT, shoulder), pad));
-				blob(out, m, Vec3::new(s * 0.044, -0.005, 0.030 - pull * 0.005), Vec3::new(0.014, 0.007, 0.011), false, |_| tint(mix(SIDE, LIT, pull), pad));
+				blob(
+					out,
+					m,
+					Vec3::new(s * 0.044, 0.007, 0.029 - shoulder * 0.002),
+					Vec3::new(0.018, 0.005, 0.009),
+					false,
+					|_| tint(mix(SIDE, LIT, shoulder), pad),
+				);
+				blob(
+					out,
+					m,
+					Vec3::new(s * 0.044, -0.005, 0.030 - pull * 0.005),
+					Vec3::new(0.014, 0.007, 0.011),
+					false,
+					|_| tint(mix(SIDE, LIT, pull), pad),
+				);
 			}
 			for (i, down) in self.pad.buttons[..8].iter().enumerate() {
 				let down = f32::from(u8::from(*down));
-				blob(out, m, pad_button(i) - Vec3::Y * down * 0.002, Vec3::new(0.0052, 0.004, 0.0052), false, |_| tint(mix(CASE, LIT, down), pad));
+				blob(
+					out,
+					m,
+					pad_button(i) - Vec3::Y * down * 0.002,
+					Vec3::new(0.0052, 0.004, 0.0052),
+					false,
+					|_| tint(mix(CASE, LIT, down), pad),
+				);
 			}
 			for (i, x) in [(12, 0.012), (13, -0.012)] {
 				let down = f32::from(u8::from(self.pad.buttons[i]));
-				blob(out, m, Vec3::new(x, 0.018, 0.012), Vec3::new(0.0042, 0.003, 0.003), false, |_| tint(mix(CASE, LIT, down), pad));
+				blob(out, m, Vec3::new(x, 0.018, 0.012), Vec3::new(0.0042, 0.003, 0.003), false, |_| {
+					tint(mix(CASE, LIT, down), pad)
+				});
 			}
 		}
 	}
@@ -625,18 +721,38 @@ impl Devices {
 			Vec3::new(x, y, p.z)
 		};
 		blob_warped(out, m, Vec3::ZERO, SHELL, true, [36, 16], warp, |_| tint(CAP, desk));
-		blob(out, m, BALL_AT - Vec3::Y * 0.003, Vec3::new(BALL + 0.0035, 0.0065, BALL + 0.0035), false, |_| tint(CASE, desk));
-		sphere(out, m * Mat4::from_rotation_translation(self.mouse.ball, BALL_AT), BALL, |speck| tint(if speck { SPECK } else { BALL_RED }, desk));
+		blob(
+			out,
+			m,
+			BALL_AT - Vec3::Y * 0.003,
+			Vec3::new(BALL + 0.0035, 0.0065, BALL + 0.0035),
+			false,
+			|_| tint(CASE, desk),
+		);
+		sphere(out, m * Mat4::from_rotation_translation(self.mouse.ball, BALL_AT), BALL, |speck| {
+			tint(if speck { SPECK } else { BALL_RED }, desk)
+		});
 		for (at, down) in THUMB_KEYS.into_iter().zip([left, right]) {
-			blob(out, m, at - Vec3::X * down * 0.002, Vec3::new(0.0055, 0.0095, 0.012), false, |_| tint(mix(SIDE, LIT, down), desk));
+			blob(out, m, at - Vec3::X * down * 0.002, Vec3::new(0.0055, 0.0095, 0.012), false, |_| {
+				tint(mix(SIDE, LIT, down), desk)
+			});
 		}
 		for z in [0.034, 0.010] {
-			blob(out, m, Vec3::new(-0.036, 0.018, z), Vec3::new(0.007, 0.006, 0.010), false, |_| tint(SIDE, desk));
+			blob(out, m, Vec3::new(-0.036, 0.018, z), Vec3::new(0.007, 0.006, 0.010), false, |_| {
+				tint(SIDE, desk)
+			});
 		}
 		let spin = m * Mat4::from_translation(THUMB_WHEEL) * Mat4::from_rotation_y(self.mouse.turned * 0.5);
 		for turn in 0..3 {
 			let m = spin * Mat4::from_rotation_y(turn as f32 * std::f32::consts::FRAC_PI_3);
-			block(out, m, Vec3::ZERO, Vec3::new(0.0075, 0.0028, 0.0043), 0.0004, tint(mix(CASE, LIT, middle), desk));
+			block(
+				out,
+				m,
+				Vec3::ZERO,
+				Vec3::new(0.0075, 0.0028, 0.0043),
+				0.0004,
+				tint(mix(CASE, LIT, middle), desk),
+			);
 		}
 	}
 }
@@ -687,14 +803,19 @@ pub(super) struct Vertex {
 
 fn triangle(out: &mut Vec<Vertex>, points: [Vec3; 3], normals: [Vec3; 3], colors: [[f32; 4]; 3]) {
 	for i in 0..3 {
-		out.push(Vertex { position: points[i].to_array(), normal: normals[i].normalize_or_zero().to_array(), color: colors[i] });
+		out.push(Vertex {
+			position: points[i].to_array(),
+			normal: normals[i].normalize_or_zero().to_array(),
+			color: colors[i],
+		});
 	}
 }
 
 /// 上がすぼんだ箱。
 fn block(out: &mut Vec<Vertex>, m: Mat4, at: Vec3, half: Vec3, inset: f32, color: [f32; 4]) {
 	let ring = |y: f32, cut: f32| {
-		[(-1., -1.), (-1., 1.), (1., 1.), (1., -1.)].map(|(x, z)| m.transform_point3(at + Vec3::new(x * (half.x - cut), y, z * (half.z - cut))))
+		[(-1., -1.), (-1., 1.), (1., 1.), (1., -1.)]
+			.map(|(x, z)| m.transform_point3(at + Vec3::new(x * (half.x - cut), y, z * (half.z - cut))))
 	};
 	let (low, high) = (ring(-half.y, 0.), ring(half.y, inset));
 	let mut quad = |p: [Vec3; 4]| {
@@ -717,14 +838,32 @@ fn blob(out: &mut Vec<Vertex>, m: Mat4, at: Vec3, half: Vec3, flat: bool, color:
 
 /// `warp` で形を変えた塊。面の向きも合わせて変える。
 #[allow(clippy::too_many_arguments)]
-fn blob_warped(out: &mut Vec<Vertex>, m: Mat4, at: Vec3, half: Vec3, flat: bool, [around, up]: [usize; 2], warp: impl Fn(Vec3) -> Vec3, color: impl Fn(Vec3) -> [f32; 4]) {
-	let slope = |p: Vec3| Mat3::from_cols_array_2d(&[Vec3::X, Vec3::Y, Vec3::Z].map(|d| ((warp(p + d * 1e-3) - warp(p - d * 1e-3)) / 2e-3).to_array()));
+fn blob_warped(
+	out: &mut Vec<Vertex>,
+	m: Mat4,
+	at: Vec3,
+	half: Vec3,
+	flat: bool,
+	[around, up]: [usize; 2],
+	warp: impl Fn(Vec3) -> Vec3,
+	color: impl Fn(Vec3) -> [f32; 4],
+) {
+	let slope = |p: Vec3| {
+		Mat3::from_cols_array_2d(&[Vec3::X, Vec3::Y, Vec3::Z].map(|d| ((warp(p + d * 1e-3) - warp(p - d * 1e-3)) / 2e-3).to_array()))
+	};
 	let bend = |v: f32| v.signum() * v.abs().powf(0.8);
 	let point = |i: usize, j: usize| {
-		let (a, b) = (i as f32 / around as f32 * std::f32::consts::TAU, (j as f32 / up as f32 - 0.5) * std::f32::consts::PI);
+		let (a, b) = (
+			i as f32 / around as f32 * std::f32::consts::TAU,
+			(j as f32 / up as f32 - 0.5) * std::f32::consts::PI,
+		);
 		let round = Vec3::new(bend(b.cos()) * bend(a.cos()), bend(b.sin()), bend(b.cos()) * bend(a.sin()));
 		let y = if flat { round.y.max(0.) } else { round.y };
-		let n = if flat && round.y <= 0. && b < -0.01 { Vec3::NEG_Y } else { round / half };
+		let n = if flat && round.y <= 0. && b < -0.01 {
+			Vec3::NEG_Y
+		} else {
+			round / half
+		};
 		let p = Vec3::new(round.x, y, round.z) * half;
 		(at + warp(p), slope(p).inverse().transpose() * n)
 	};
@@ -746,7 +885,10 @@ fn sphere(out: &mut Vec<Vertex>, m: Mat4, radius: f32, color: impl Fn(bool) -> [
 	const AROUND: usize = 40;
 	const UP: usize = 24;
 	let point = |i: usize, j: usize| {
-		let (a, b) = (i as f32 / AROUND as f32 * std::f32::consts::TAU, (j as f32 / UP as f32 - 0.5) * std::f32::consts::PI);
+		let (a, b) = (
+			i as f32 / AROUND as f32 * std::f32::consts::TAU,
+			(j as f32 / UP as f32 - 0.5) * std::f32::consts::PI,
+		);
 		Vec3::new(b.cos() * a.cos(), b.sin(), b.cos() * a.sin())
 	};
 	for i in 0..AROUND {
@@ -754,7 +896,12 @@ fn sphere(out: &mut Vec<Vertex>, m: Mat4, radius: f32, color: impl Fn(bool) -> [
 			let corner = [point(i, j), point(i, j + 1), point(i + 1, j + 1), point(i + 1, j)];
 			let color = color((i * 7 + j * 13 + i * j * 5) % 11 == 0);
 			for t in [[0, 1, 2], [0, 2, 3]] {
-				triangle(out, t.map(|k| m.transform_point3(corner[k] * radius)), t.map(|k| m.transform_vector3(corner[k])), [color; 3]);
+				triangle(
+					out,
+					t.map(|k| m.transform_point3(corner[k] * radius)),
+					t.map(|k| m.transform_vector3(corner[k])),
+					[color; 3],
+				);
 			}
 		}
 	}

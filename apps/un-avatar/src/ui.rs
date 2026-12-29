@@ -81,7 +81,12 @@ impl<'a> Painter<'a> {
 		// 枠の中の枠は、外の枠からはみ出させない。
 		self.clip = Some(prev.map_or(b, |outer| {
 			let (x, y) = (b.x.max(outer.x), b.y.max(outer.y));
-			area(x, y, (b.right().min(outer.right()) - x).max(0.), (b.bottom().min(outer.bottom()) - y).max(0.))
+			area(
+				x,
+				y,
+				(b.right().min(outer.right()) - x).max(0.),
+				(b.bottom().min(outer.bottom()) - y).max(0.),
+			)
 		}));
 		let out = draw(self);
 		self.clip = prev;
@@ -201,7 +206,13 @@ impl<'a> Painter<'a> {
 	fn plate(&mut self, b: Bounds, action: Action, solid: bool) {
 		let p = self.p;
 		let hot = self.is_hot(action);
-		let fill = if self.is_down(action) { p.card_selected } else if hot { p.card_hover } else { p.card_elevated };
+		let fill = if self.is_down(action) {
+			p.card_selected
+		} else if hot {
+			p.card_hover
+		} else {
+			p.card_elevated
+		};
 		self.rect(b, 12., fill, if solid || hot { 0.86 } else { 0.30 }, 0.);
 		self.rect(b, 12., if hot { p.text_secondary } else { p.border }, 0.9, 1.);
 	}
@@ -228,7 +239,14 @@ impl<'a> Painter<'a> {
 			if self.p.is_dark {
 				self.glow(b, 13., 12., gk.face_bottom, 0.20);
 			}
-			self.grad(face, 13., if hot { mix_rgb(gk.face_top, 0xffffff, 0.2) } else { gk.face_top }, gk.face_bottom, 90., 1.);
+			self.grad(
+				face,
+				13.,
+				if hot { mix_rgb(gk.face_top, 0xffffff, 0.2) } else { gk.face_top },
+				gk.face_bottom,
+				90.,
+				1.,
+			);
 			self.text_center(face, 15., true, gk.ink, label);
 		} else {
 			self.plate(b, action, true);
@@ -271,8 +289,7 @@ impl<'a> Painter<'a> {
 			return;
 		}
 		// True 1-call elliptical radial gradients via UNUIT 2.0 `expressive`.
-		let strength = (p.atmo.glow_strength as f32 / 255.)
-			* if p.richness == Richness::UnRich { 0.42 } else { 0.22 };
+		let strength = (p.atmo.glow_strength as f32 / 255.) * if p.richness == Richness::UnRich { 0.42 } else { 0.22 };
 		let glows = [
 			(x + w * 0.16, y + h * 0.06, w * 0.48, h * 0.46, p.atmo.glow_a),
 			(x + w * 0.86, y + h * 0.16, w * 0.44, h * 0.44, p.atmo.glow_b),
@@ -284,12 +301,18 @@ impl<'a> Painter<'a> {
 			}
 		});
 	}
-
 }
 
 /// キーボードで選んでいる操作の枠。
 fn draw_focus(ui: &mut Painter<'_>) {
-	let Some(b) = ui.state.focused.and_then(|f| ui.hits.iter().rev().find(|(a, _)| *a == f)).map(|(_, b)| *b) else { return };
+	let Some(b) = ui
+		.state
+		.focused
+		.and_then(|f| ui.hits.iter().rev().find(|(a, _)| *a == f))
+		.map(|(_, b)| *b)
+	else {
+		return;
+	};
 	let ring = area(b.x - 3., b.y - 3., b.w + 6., b.h + 6.);
 	ui.rect(ring, 14., ui.p.border_focus, 0.96, 2.);
 }
@@ -313,7 +336,10 @@ pub fn render(pixels: &mut [u32], width_px: usize, height_px: usize, scale: f32,
 	};
 
 	let lights = (state.tab == Tab::Home).then(|| {
-		let selected = state.stage_selected().and_then(|id| state.renderers.iter().position(|r| r.id == id)).unwrap_or(0);
+		let selected = state
+			.stage_selected()
+			.and_then(|id| state.renderers.iter().position(|r| r.id == id))
+			.unwrap_or(0);
 		(state.renderers.len(), selected)
 	});
 	let key = Some((width_px, height_px, scale.to_bits(), p, lights));
@@ -351,7 +377,12 @@ pub fn render(pixels: &mut [u32], width_px: usize, height_px: usize, scale: f32,
 	draw_toast(&mut ui, w, h);
 	pages::ask(&mut ui, w, h);
 	draw_focus(&mut ui);
-	FrameOutput { hits: ui.hits, max_scroll, list_rect: ui.list.map(|(r, _)| r.bounds), list_max: ui.list.map_or(0., |(_, max)| max) }
+	FrameOutput {
+		hits: ui.hits,
+		max_scroll,
+		list_rect: ui.list.map(|(r, _)| r.bounds),
+		list_max: ui.list.map_or(0., |(_, max)| max),
+	}
 }
 
 /// 全画面で共通の上部。U.N. Connect と同じ形にそろえてある。

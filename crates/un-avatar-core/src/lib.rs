@@ -83,7 +83,16 @@ pub struct InputDevices {
 
 impl Default for InputDevices {
 	fn default() -> Self {
-		Self { keyboard: false, mouse: false, pointer: PointerShape::Mouse, gamepad: false, opacity: 1., tilt: 20., shuffle: true, over_camera: false }
+		Self {
+			keyboard: false,
+			mouse: false,
+			pointer: PointerShape::Mouse,
+			gamepad: false,
+			opacity: 1.,
+			tilt: 20.,
+			shuffle: true,
+			over_camera: false,
+		}
 	}
 }
 
@@ -300,7 +309,11 @@ impl UnaExpressionRules {
 
 	/// How much of a look by eye bones the weights leave, from 0 to 1. Looks by expressions are held by [`Self::apply`].
 	pub fn look_at_left(&self, weights: &[f32]) -> f32 {
-		let held = weights.iter().zip(&self.rules).zip(&self.kinds).filter(|(_, kind)| **kind != Some(1));
+		let held = weights
+			.iter()
+			.zip(&self.rules)
+			.zip(&self.kinds)
+			.filter(|(_, kind)| **kind != Some(1));
 		let sum: f32 = held
 			.map(|((&weight, rule), _)| {
 				let weight = if rule.is_binary { f32::from(weight > 0.5) } else { weight };
@@ -836,8 +849,8 @@ pub struct UnaRuntimeState {
 	/// Original triangle indices for reversible clothing cuts, keyed by mesh and primitive.
 	#[serde(skip)]
 	pub garment_indices: BTreeMap<(usize, usize), Option<Vec<u32>>>,
-    #[serde(skip)]
-    pub fitting: fitting::RuntimeFit,
+	#[serde(skip)]
+	pub fitting: fitting::RuntimeFit,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub accessory_loops: Vec<UnaAccessoryLoop>,
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

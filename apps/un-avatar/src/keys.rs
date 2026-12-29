@@ -28,13 +28,29 @@ pub enum Target {
 }
 
 /// どのアバターでも出せる粒。
-pub const BURSTS: [(&str, Msg); 4] = [("hearts", Msg::BurstHearts), ("stars", Msg::BurstStars), ("sparkles", Msg::BurstSparkles), ("confetti", Msg::BurstConfetti)];
+pub const BURSTS: [(&str, Msg); 4] = [
+	("hearts", Msg::BurstHearts),
+	("stars", Msg::BurstStars),
+	("sparkles", Msg::BurstSparkles),
+	("confetti", Msg::BurstConfetti),
+];
 
 /// どのアバターでもできる動き。
-pub const MOTIONS: [(&str, Msg); 4] = [("wave", Msg::MotionWave), ("bow", Msg::MotionBow), ("nod", Msg::MotionNod), ("cheer", Msg::MotionCheer)];
+pub const MOTIONS: [(&str, Msg); 4] = [
+	("wave", Msg::MotionWave),
+	("bow", Msg::MotionBow),
+	("nod", Msg::MotionNod),
+	("cheer", Msg::MotionCheer),
+];
 
 /// U.N. Motion が見分ける合図。
-pub const SIGNS: [(&str, Msg); 5] = [("heart", Msg::SignHeart), ("wave", Msg::SignWave), ("clap", Msg::SignClap), ("maru", Msg::SignMaru), ("batsu", Msg::SignBatsu)];
+pub const SIGNS: [(&str, Msg); 5] = [
+	("heart", Msg::SignHeart),
+	("wave", Msg::SignWave),
+	("clap", Msg::SignClap),
+	("maru", Msg::SignMaru),
+	("batsu", Msg::SignBatsu),
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Trigger {
@@ -49,7 +65,10 @@ impl Trigger {
 		match self {
 			Self::Key(key) => key.replace('+', " + "),
 			Self::Midi(channel, note) => format!("MIDI {channel}-{note}"),
-			Self::Sign(name) => SIGNS.iter().find(|(id, _)| id == name).map_or_else(|| name.clone(), |(_, msg)| i18n.tr(*msg).to_string()),
+			Self::Sign(name) => SIGNS
+				.iter()
+				.find(|(id, _)| id == name)
+				.map_or_else(|| name.clone(), |(_, msg)| i18n.tr(*msg).to_string()),
 		}
 	}
 }
@@ -61,8 +80,12 @@ fn text<'a>(t: &'a dyn TableLike, key: &str) -> &'a str {
 fn trigger(t: &dyn TableLike) -> Option<Trigger> {
 	let number = |key: &str| t.get(key).and_then(Item::as_integer).and_then(|n| u8::try_from(n).ok());
 	match text(t, "kind") {
-		"" | "keyboard" => Some(text(t, "binding")).filter(|key| !key.is_empty()).map(|key| Trigger::Key(key.to_string())),
-		"sign" => Some(text(t, "binding")).filter(|name| !name.is_empty()).map(|name| Trigger::Sign(name.to_string())),
+		"" | "keyboard" => Some(text(t, "binding"))
+			.filter(|key| !key.is_empty())
+			.map(|key| Trigger::Key(key.to_string())),
+		"sign" => Some(text(t, "binding"))
+			.filter(|name| !name.is_empty())
+			.map(|name| Trigger::Sign(name.to_string())),
 		_ => Some(Trigger::Midi(number("channel")?, number("note")?)),
 	}
 }
@@ -88,7 +111,11 @@ fn target(path: &[&str], t: &dyn TableLike) -> Option<Target> {
 
 /// 書かれている順の割り当て。
 pub fn all(p: &AvatarProfile) -> Vec<(Target, Trigger)> {
-	let read = |path: &'static [&str]| p.tables(path).into_iter().filter_map(move |t| Some((target(path, t)?, trigger(t)?)));
+	let read = |path: &'static [&str]| {
+		p.tables(path)
+			.into_iter()
+			.filter_map(move |t| Some((target(path, t)?, trigger(t)?)))
+	};
 	read(OUTFITS).chain(read(ACTIONS)).collect()
 }
 
@@ -131,11 +158,28 @@ fn combo(text: &str) -> Option<([bool; 4], String)> {
 	Some((held, key?))
 }
 
-const NAMED: [&str; 14] =
-	["escape", "enter", "space", "tab", "delete", "insert", "home", "end", "pageup", "pagedown", "arrowleft", "arrowright", "arrowup", "arrowdown"];
+const NAMED: [&str; 14] = [
+	"escape",
+	"enter",
+	"space",
+	"tab",
+	"delete",
+	"insert",
+	"home",
+	"end",
+	"pageup",
+	"pagedown",
+	"arrowleft",
+	"arrowright",
+	"arrowup",
+	"arrowdown",
+];
 
 fn is_named(key: &str) -> bool {
-	NAMED.contains(&key) || key.strip_prefix('f').is_some_and(|n| !n.starts_with(['0', '+']) && n.parse::<u8>().is_ok_and(|n| (1..=24).contains(&n)))
+	NAMED.contains(&key)
+		|| key
+			.strip_prefix('f')
+			.is_some_and(|n| !n.starts_with(['0', '+']) && n.parse::<u8>().is_ok_and(|n| (1..=24).contains(&n)))
 }
 
 /// レンダラーが割り当てとして読めるキーか。
@@ -278,11 +322,17 @@ pub enum Refused {
 /// 押したキーを、レンダラーの読む書き方にする。
 pub fn name(code: KeyCode, mods: ModifiersState) -> Result<String, Refused> {
 	use KeyCode as K;
-	if matches!(code, K::ControlLeft | K::ControlRight | K::ShiftLeft | K::ShiftRight | K::AltLeft | K::AltRight | K::SuperLeft | K::SuperRight | K::Fn) {
+	if matches!(
+		code,
+		K::ControlLeft | K::ControlRight | K::ShiftLeft | K::ShiftRight | K::AltLeft | K::AltRight | K::SuperLeft | K::SuperRight | K::Fn
+	) {
 		return Err(Refused::Wait);
 	}
 	let raw = format!("{code:?}");
-	let function = raw.strip_prefix('F').and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| (1..=24).contains(&n));
+	let function = raw
+		.strip_prefix('F')
+		.and_then(|n| n.parse::<u8>().ok())
+		.is_some_and(|n| (1..=24).contains(&n));
 	let key = match raw.strip_prefix("Key").or_else(|| raw.strip_prefix("Digit")) {
 		Some(key) => key.to_string(),
 		None if function => raw,
@@ -295,8 +345,19 @@ pub fn name(code: KeyCode, mods: ModifiersState) -> Result<String, Refused> {
 	if !function && !mods.control_key() && !mods.alt_key() && !mods.super_key() {
 		return Err(Refused::Alone);
 	}
-	let held = [(mods.control_key(), "Ctrl"), (mods.alt_key(), "Alt"), (mods.shift_key(), "Shift"), (mods.super_key(), "Win")];
-	Ok(held.iter().filter(|(on, _)| *on).map(|(_, name)| *name).chain([key.as_str()]).collect::<Vec<_>>().join("+"))
+	let held = [
+		(mods.control_key(), "Ctrl"),
+		(mods.alt_key(), "Alt"),
+		(mods.shift_key(), "Shift"),
+		(mods.super_key(), "Win"),
+	];
+	Ok(held
+		.iter()
+		.filter(|(on, _)| *on)
+		.map(|(_, name)| *name)
+		.chain([key.as_str()])
+		.collect::<Vec<_>>()
+		.join("+"))
 }
 
 #[cfg(test)]
@@ -317,12 +378,25 @@ mod tests {
 	#[test]
 	fn assignments_from_the_older_window_are_read_and_kept() {
 		let p = old();
-		let expected = [(Target::Outfit("".into()), key("F21")), (Target::Outfit("dress".into()), Trigger::Midi(1, 0)), (Target::Face("angry".into()), key("F7"))];
+		let expected = [
+			(Target::Outfit("".into()), key("F21")),
+			(Target::Outfit("dress".into()), Trigger::Midi(1, 0)),
+			(Target::Face("angry".into()), key("F7")),
+		];
 		assert_eq!((all(&p), others(&p)), (expected.to_vec(), 1));
 		let sent = command(&p, false);
-		assert_eq!((sent["wardrobe_bindings"][1]["note"].as_i64(), sent["animator_bindings"][1]["kind"].as_str()), (Some(0), Some("keyboard")));
+		assert_eq!(
+			(
+				sent["wardrobe_bindings"][1]["note"].as_i64(),
+				sent["animator_bindings"][1]["kind"].as_str()
+			),
+			(Some(0), Some("keyboard"))
+		);
 		let quiet = command(&p, true);
-		assert_eq!((quiet["wardrobe_bindings"].clone(), quiet["animator_bindings"].clone()), (json!([]), json!([])));
+		assert_eq!(
+			(quiet["wardrobe_bindings"].clone(), quiet["animator_bindings"].clone()),
+			(json!([]), json!([]))
+		);
 	}
 
 	#[test]
@@ -337,7 +411,14 @@ mod tests {
 	fn a_key_moves_to_what_it_was_last_given_to() {
 		let mut p = old();
 		assign(&mut p, &Target::Face("joy".into()), &key("F21"));
-		assert_eq!(all(&p).iter().filter(|(_, t)| *t == key("F21")).map(|(to, _)| to.clone()).collect::<Vec<_>>(), [Target::Face("joy".into())]);
+		assert_eq!(
+			all(&p)
+				.iter()
+				.filter(|(_, t)| *t == key("F21"))
+				.map(|(to, _)| to.clone())
+				.collect::<Vec<_>>(),
+			[Target::Face("joy".into())]
+		);
 		assign(&mut p, &Target::Outfit("dress".into()), &key("Ctrl+Shift+A"));
 		release(&mut p, &Target::Outfit("dress".into()), &key("shift + control + a"));
 		release(&mut p, &Target::Outfit("dress".into()), &Trigger::Midi(1, 0));
@@ -356,8 +437,18 @@ mod tests {
 	fn a_sign_can_change_the_look_and_throw_particles_at_once() {
 		let mut p = old();
 		let heart = Trigger::Sign("heart".into());
-		let of = |p: &AvatarProfile| all(p).into_iter().filter(|(_, by)| *by == heart).map(|(to, _)| to).collect::<Vec<_>>();
-		let (joy, hearts, stars) = (Target::Face("joy".into()), Target::Burst("hearts".into()), Target::Burst("stars".into()));
+		let of = |p: &AvatarProfile| {
+			all(p)
+				.into_iter()
+				.filter(|(_, by)| *by == heart)
+				.map(|(to, _)| to)
+				.collect::<Vec<_>>()
+		};
+		let (joy, hearts, stars) = (
+			Target::Face("joy".into()),
+			Target::Burst("hearts".into()),
+			Target::Burst("stars".into()),
+		);
 		assign(&mut p, &joy, &heart);
 		assign(&mut p, &stars, &heart);
 		assign(&mut p, &hearts, &heart);
@@ -373,12 +464,26 @@ mod tests {
 		assert_eq!(of(&p), [hearts]);
 		let sent = command(&p, false);
 		let last = sent["animator_bindings"].as_array().unwrap().last().unwrap().clone();
-		assert_eq!((last["action_id"].as_str(), last["kind"].as_str(), last["binding"].as_str()), (Some("burst:hearts"), Some("sign"), Some("heart")));
+		assert_eq!(
+			(last["action_id"].as_str(), last["kind"].as_str(), last["binding"].as_str()),
+			(Some("burst:hearts"), Some("sign"), Some("heart"))
+		);
 	}
 
 	#[test]
 	fn a_close_key_that_would_never_work_is_told_apart() {
-		for good in ["Escape", "esc", "Ctrl+Q", "ctrl + shift + q", "Alt+F4", "F24", "None", "", "Ctrl+/", "Backspace"] {
+		for good in [
+			"Escape",
+			"esc",
+			"Ctrl+Q",
+			"ctrl + shift + q",
+			"Alt+F4",
+			"F24",
+			"None",
+			"",
+			"Ctrl+/",
+			"Backspace",
+		] {
 			assert!(can_close(good), "{good}");
 		}
 		for bad in ["Escpae", "Ctrl", "Ctrl+", "Q+W", "F25", "F0", "Shift+1", "あ", "+"] {
@@ -391,7 +496,16 @@ mod tests {
 	#[test]
 	fn every_key_this_window_gives_is_readable() {
 		let mods = ModifiersState::CONTROL | ModifiersState::SUPER;
-		for code in [KeyCode::KeyZ, KeyCode::Digit0, KeyCode::F1, KeyCode::F24, KeyCode::PageUp, KeyCode::ArrowLeft, KeyCode::Space, KeyCode::Enter] {
+		for code in [
+			KeyCode::KeyZ,
+			KeyCode::Digit0,
+			KeyCode::F1,
+			KeyCode::F24,
+			KeyCode::PageUp,
+			KeyCode::ArrowLeft,
+			KeyCode::Space,
+			KeyCode::Enter,
+		] {
 			assert!(readable(&name(code, mods).unwrap()), "{code:?}");
 		}
 	}
@@ -400,7 +514,10 @@ mod tests {
 	fn letters_need_a_companion_so_typing_still_works() {
 		let none = ModifiersState::empty();
 		assert_eq!(name(KeyCode::F22, none).as_deref(), Ok("F22"));
-		assert_eq!(name(KeyCode::KeyA, ModifiersState::CONTROL | ModifiersState::SHIFT).as_deref(), Ok("Ctrl+Shift+A"));
+		assert_eq!(
+			name(KeyCode::KeyA, ModifiersState::CONTROL | ModifiersState::SHIFT).as_deref(),
+			Ok("Ctrl+Shift+A")
+		);
 		assert_eq!(name(KeyCode::Digit1, ModifiersState::ALT).as_deref(), Ok("Alt+1"));
 		assert_eq!(name(KeyCode::KeyA, ModifiersState::SHIFT), Err(Refused::Alone));
 		assert_eq!(name(KeyCode::ControlLeft, ModifiersState::CONTROL), Err(Refused::Wait));

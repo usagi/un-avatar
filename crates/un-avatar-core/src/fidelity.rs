@@ -114,7 +114,12 @@ impl Tally {
 				.remove(&part)
 				.unwrap_or_default()
 				.into_iter()
-				.map(|((grade, why), (count, names))| Note { grade, why, count, names: names.into_iter().collect() })
+				.map(|((grade, why), (count, names))| Note {
+					grade,
+					why,
+					count,
+					names: names.into_iter().collect(),
+				})
 				.collect(),
 		};
 		parts.into_iter().map(row).collect()
@@ -183,8 +188,16 @@ fn unavatar(json: &Value, avatar: &Value, tally: &mut Tally) {
 	tally.good(Part::Sway, list(avatar, "/dynamics").len());
 	for constraint in list(avatar, "/nodeConstraints") {
 		match text(constraint, "kind") {
-			"parent" | "unity_aim" | "unity_look_at" | "unity_position" | "unity_rotation" | "unity_scale" | "vrchat" => tally.good(Part::Constraints, 1),
-			kind => tally.note(Part::Constraints, Grade::Lost, Why::Kind, &words(kind.trim_start_matches("unity_")), 1),
+			"parent" | "unity_aim" | "unity_look_at" | "unity_position" | "unity_rotation" | "unity_scale" | "vrchat" => {
+				tally.good(Part::Constraints, 1)
+			}
+			kind => tally.note(
+				Part::Constraints,
+				Grade::Lost,
+				Why::Kind,
+				&words(kind.trim_start_matches("unity_")),
+				1,
+			),
 		}
 	}
 	for particles in list(avatar, "/particles") {
@@ -232,7 +245,12 @@ fn words(name: &str) -> String {
 fn modular_avatar(component: &Value, tally: &mut Tally) {
 	let kind = text(component, "shortType");
 	let menu = component.pointer("/fields/Control/type");
-	let two_axes = |v: &Value| v.as_u64().map_or_else(|| matches!(v.as_str(), Some("TwoAxisPuppet" | "FourAxisPuppet")), |n| n == 201 || n == 202);
+	let two_axes = |v: &Value| {
+		v.as_u64().map_or_else(
+			|| matches!(v.as_str(), Some("TwoAxisPuppet" | "FourAxisPuppet")),
+			|n| n == 201 || n == 202,
+		)
+	};
 	if menu.is_some_and(two_axes) {
 		tally.note(Part::Menu, Grade::Lost, Why::TwoAxes, "", 1);
 	}
@@ -242,7 +260,10 @@ fn modular_avatar(component: &Value, tally: &mut Tally) {
 		(_, "resolver" | "approximate" | "runtime_action") => tally.good(Part::ModularAvatar, 1),
 		// 姿が変わる物だけを知らせる。VRChat だけの設定は、なくても見た目は同じ。
 		(
-			"ModularAvatarFloorAdjuster" | "ModularAvatarMergeBlendTree" | "ModularAvatarWorldFixedObject" | "ModularAvatarWorldScaleObject",
+			"ModularAvatarFloorAdjuster"
+			| "ModularAvatarMergeBlendTree"
+			| "ModularAvatarWorldFixedObject"
+			| "ModularAvatarWorldScaleObject",
 			_,
 		) => tally.note(Part::ModularAvatar, Grade::Lost, Why::Kind, &name, 1),
 		_ => {}
@@ -272,7 +293,14 @@ pub fn particle(v: &Value) -> Option<(Grade, Why, &str)> {
 	if shader.contains("Particles/") && !shader.starts_with("Particles/") && short(shader).starts_with("Multiply") {
 		return Some((Grade::Lost, Why::ParticleMultiplies, ""));
 	}
-	let known = ["Particles/", "Legacy Shaders/Particles/", "Mobile/Particles/", "UI/", "Sprites/", "Unlit/"];
+	let known = [
+		"Particles/",
+		"Legacy Shaders/Particles/",
+		"Mobile/Particles/",
+		"UI/",
+		"Sprites/",
+		"Unlit/",
+	];
 	if !shader.is_empty() && !known.iter().any(|k| shader.starts_with(k)) {
 		return Some((Grade::Near, Why::ParticleShader, short(shader)));
 	}
@@ -322,11 +350,19 @@ mod tests {
 	use serde_json::json;
 
 	fn row(f: &Fidelity, part: Part) -> &Row {
-		f.rows.iter().find(|r| r.part == part).unwrap_or_else(|| panic!("{part:?} in {f:?}"))
+		f.rows
+			.iter()
+			.find(|r| r.part == part)
+			.unwrap_or_else(|| panic!("{part:?} in {f:?}"))
 	}
 
 	fn note(grade: Grade, why: Why, count: usize, names: &[&str]) -> Note {
-		Note { grade, why, count, names: names.iter().map(ToString::to_string).collect() }
+		Note {
+			grade,
+			why,
+			count,
+			names: names.iter().map(ToString::to_string).collect(),
+		}
 	}
 
 	#[test]
@@ -354,14 +390,23 @@ mod tests {
 		.unwrap();
 		assert!(!f.old_export);
 		let materials = row(&f, Part::Materials);
-		assert_eq!((materials.good, &materials.notes[..]), (1, &[note(Grade::Near, Why::OtherShader, 2, &["Neon"])][..]));
+		assert_eq!(
+			(materials.good, &materials.notes[..]),
+			(1, &[note(Grade::Near, Why::OtherShader, 2, &["Neon"])][..])
+		);
 		assert_eq!(row(&f, Part::Sway).good, 2);
 		let constraints = row(&f, Part::Constraints);
-		assert_eq!((constraints.good, &constraints.notes[..]), (3, &[note(Grade::Lost, Why::Kind, 1, &["Spring"])][..]));
+		assert_eq!(
+			(constraints.good, &constraints.notes[..]),
+			(3, &[note(Grade::Lost, Why::Kind, 1, &["Spring"])][..])
+		);
 		assert_eq!(row(&f, Part::Contacts).count(Grade::Lost), 1);
 		assert_eq!(row(&f, Part::Menu).notes, [note(Grade::Lost, Why::TwoAxes, 2, &[])]);
 		let modular = row(&f, Part::ModularAvatar);
-		let want = [note(Grade::Near, Why::Still, 1, &["Mesh Cutter"]), note(Grade::Lost, Why::Kind, 2, &["Merge Blend Tree", "World Fixed Object"])];
+		let want = [
+			note(Grade::Near, Why::Still, 1, &["Mesh Cutter"]),
+			note(Grade::Lost, Why::Kind, 2, &["Merge Blend Tree", "World Fixed Object"]),
+		];
 		assert_eq!((modular.good, &modular.notes[..]), (1, &want[..]));
 		assert_eq!(row(&f, Part::Other).notes, [note(Grade::Lost, Why::Kind, 3, &["Audio Source"])]);
 		assert!(f.rows.iter().all(|r| r.part != Part::Particles), "nothing to say about particles");
@@ -380,9 +425,19 @@ mod tests {
 		};
 		let plain = json!({"shader": "Particles/Standard Unlit"});
 		assert_eq!(with(json!({"ShapeModule": {"type": 0}}), plain.clone(), 0, ""), None);
-		assert_eq!(with(json!({"CollisionModule": {"enabled": 1}}), plain.clone(), 4, "Quad").unwrap().1, Why::ParticleCollides);
+		assert_eq!(
+			with(json!({"CollisionModule": {"enabled": 1}}), plain.clone(), 4, "Quad")
+				.unwrap()
+				.1,
+			Why::ParticleCollides
+		);
 		assert_eq!(with(json!({"CollisionModule": {"enabled": 0}}), plain.clone(), 4, "Quad"), None);
-		assert_eq!(with(json!({"CollisionModule": {}, "ShapeModule": {"type": 14.0}}), plain, 0, "").unwrap().1, Why::ParticleFromMesh);
+		assert_eq!(
+			with(json!({"CollisionModule": {}, "ShapeModule": {"type": 14.0}}), plain, 0, "")
+				.unwrap()
+				.1,
+			Why::ParticleFromMesh
+		);
 		let own = with(json!({}), json!({"shader": "Assets/Someone/Shader/Cyber.shader"}), 0, "").unwrap();
 		assert_eq!(own, (Grade::Near, Why::ParticleShader, "Cyber".to_string()));
 	}
@@ -398,14 +453,28 @@ mod tests {
 		.unwrap();
 		assert_eq!(f.made_by, "VRoid Studio");
 		assert_eq!(row(&f, Part::Materials).notes, [note(Grade::Near, Why::Realistic, 1, &[])]);
-		assert_eq!((row(&f, Part::Sway).good, row(&f, Part::Constraints).good, row(&f, Part::Expressions).good), (1, 1, 2));
+		assert_eq!(
+			(
+				row(&f, Part::Sway).good,
+				row(&f, Part::Constraints).good,
+				row(&f, Part::Expressions).good
+			),
+			(1, 1, 2)
+		);
 
 		let f = read(&json!({"extensions": {"VRM": {
 			"materialProperties": [{"shader": "VRM/MToon"}, {"shader": "VRM_USE_GLTFSHADER"}, {"shader": "Shop/Glass"}],
 			"secondaryAnimation": {"boneGroups": [{}, {}]}, "blendShapeMaster": {"blendShapeGroups": [{}]},
 		}}}))
 		.unwrap();
-		assert_eq!((row(&f, Part::Materials).good, row(&f, Part::Materials).count(Grade::Near), row(&f, Part::Sway).good), (1, 2, 2));
+		assert_eq!(
+			(
+				row(&f, Part::Materials).good,
+				row(&f, Part::Materials).count(Grade::Near),
+				row(&f, Part::Sway).good
+			),
+			(1, 2, 2)
+		);
 		assert_eq!(read(&json!({"asset": {}})), None);
 	}
 }

@@ -130,7 +130,10 @@ impl Peers {
 
 /// Only explicit loopback literals in old profiles can safely become local IPC.
 pub fn local_endpoint(address: &str) -> bool {
-	address.trim().parse::<SocketAddr>().is_ok_and(|a| a.ip().is_loopback() && a.port() != 0)
+	address
+		.trim()
+		.parse::<SocketAddr>()
+		.is_ok_and(|a| a.ip().is_loopback() && a.port() != 0)
 }
 
 fn resolve(address: &str) -> Result<SocketAddr, Error> {
@@ -147,11 +150,18 @@ pub fn check(senders: &[Vec<String>], code: &Code, wait: Duration) -> Result<Vec
 		let asked: Vec<_> = senders.iter().map(|sender| scope.spawn(|| check_one(sender, code, wait))).collect();
 		asked
 			.into_iter()
-			.map(|a| a.join().unwrap_or_else(|_| Err(Trouble::Other(std::io::Error::other("the check stopped")))))
+			.map(|a| {
+				a.join()
+					.unwrap_or_else(|_| Err(Trouble::Other(std::io::Error::other("the check stopped"))))
+			})
 			.collect()
 	});
 	if !answers.iter().any(Result::is_ok) {
-		return Err(answers.into_iter().filter_map(Result::err).min_by_key(told).unwrap_or(Trouble::NoAnswer));
+		return Err(answers
+			.into_iter()
+			.filter_map(Result::err)
+			.min_by_key(told)
+			.unwrap_or(Trouble::NoAnswer));
 	}
 	let (joined, silent): (Vec<_>, Vec<_>) = answers.into_iter().zip(senders).partition(|(answer, _)| answer.is_ok());
 	let mut addresses: Vec<String> = joined.into_iter().filter_map(|(answer, _)| answer.ok()).collect();
@@ -179,11 +189,16 @@ fn check_one(addresses: &[String], code: &Code, wait: Duration) -> Result<String
 	let answers: Vec<_> = std::thread::scope(|scope| {
 		let asked: Vec<_> = addresses
 			.iter()
-			.map(|address| scope.spawn(|| lan::check(&pass, resolve(address).map_err(|_| Trouble::NoAnswer)?, wait).map(|()| address.clone())))
+			.map(|address| {
+				scope.spawn(|| lan::check(&pass, resolve(address).map_err(|_| Trouble::NoAnswer)?, wait).map(|()| address.clone()))
+			})
 			.collect();
 		asked
 			.into_iter()
-			.map(|a| a.join().unwrap_or_else(|_| Err(Trouble::Other(std::io::Error::other("the check stopped")))))
+			.map(|a| {
+				a.join()
+					.unwrap_or_else(|_| Err(Trouble::Other(std::io::Error::other("the check stopped"))))
+			})
 			.collect()
 	});
 	answers

@@ -29,7 +29,11 @@ fn is_lean(frame: &UNMotionFrame) -> bool {
 fn scale(frame: &mut UNMotionFrame, by: f32) {
 	let root = frame.body.as_mut().and_then(|b| b.humanoid.as_mut()).and_then(|h| h.root.as_mut());
 	if let Some(at) = root.and_then(|r| r.translation.as_mut()) {
-		*at = Vec3f { x: at.x * by, y: at.y * by, z: at.z * by };
+		*at = Vec3f {
+			x: at.x * by,
+			y: at.y * by,
+			z: at.z * by,
+		};
 	}
 }
 

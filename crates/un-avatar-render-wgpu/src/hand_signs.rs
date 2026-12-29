@@ -117,7 +117,11 @@ impl Hand {
 		self.fingers[0] = thumb.map_or(Bend::Between, |degrees| self.fingers[0].next(degrees, 45., 60.));
 		let bend = [index, middle, ring, little].into_iter().fold(0f32, f32::max);
 		let wide = (side[1] - side[4]).abs().to_degrees();
-		self.spread = if self.spread { bend < 26. && wide > 9. } else { bend < 14. && wide > 15. };
+		self.spread = if self.spread {
+			bend < 26. && wide > 9.
+		} else {
+			bend < 14. && wide > 15.
+		};
 		let sign = self.sign();
 		if sign == self.shown {
 			self.next = None;
@@ -391,7 +395,9 @@ fn edges(list: &Value, states: &[Value]) -> Vec<Edge> {
 			let name = &edge["destinationState"];
 			let mut found = states.iter().enumerate().filter(|(_, s)| s["name"] == *name);
 			// 同じ名前が2つあると、行き先が決まらない。
-			let (Some((to, _)), None) = (found.next(), found.next()) else { continue };
+			let (Some((to, _)), None) = (found.next(), found.next()) else {
+				continue;
+			};
 			Some(to)
 		};
 		let when = edge["conditions"].as_array().into_iter().flatten().filter_map(|c| {
@@ -413,9 +419,16 @@ fn clips<'a>(motion: &'a Value, shares: &[Share], out: &mut Vec<(Vec<Share>, &'a
 		out.push((shares.to_vec(), motion));
 		return;
 	}
-	let Some(name) = motion["blendParameter"].as_str().filter(|_| motion["blendType"] == "Simple1D") else { return };
+	let Some(name) = motion["blendParameter"].as_str().filter(|_| motion["blendType"] == "Simple1D") else {
+		return;
+	};
 	let at = |v: &Value| v["threshold"].as_f64().unwrap_or(0.) as f32;
-	let children: Vec<_> = motion["children"].as_array().into_iter().flatten().filter(|c| c.is_object()).collect();
+	let children: Vec<_> = motion["children"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter(|c| c.is_object())
+		.collect();
 	for child in &children {
 		let own = at(child);
 		let others = || children.iter().map(|c| at(c));
@@ -432,17 +445,31 @@ fn clips<'a>(motion: &'a Value, shares: &[Share], out: &mut Vec<(Vec<Share>, &'a
 
 /// 粒を持つ物と、その親の場所。
 fn emitters(source: &Value, scene: &UnaSceneSnapshot) -> BTreeMap<String, usize> {
-	let ids: BTreeSet<&str> = source["particles"].as_array().into_iter().flatten().filter_map(|p| p["nodeId"].as_str()).collect();
+	let ids: BTreeSet<&str> = source["particles"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter_map(|p| p["nodeId"].as_str())
+		.collect();
 	let parents = super::scene_parent_indices(scene);
 	let mut near = BTreeSet::new();
-	for (i, _) in scene.nodes.iter().enumerate().filter(|(_, n)| n.source_node_id.as_deref().is_some_and(|id| ids.contains(id))) {
+	for (i, _) in scene
+		.nodes
+		.iter()
+		.enumerate()
+		.filter(|(_, n)| n.source_node_id.as_deref().is_some_and(|id| ids.contains(id)))
+	{
 		let mut at = Some(i);
 		while let Some(i) = at.filter(|i| near.insert(*i)) {
 			at = parents.get(i).copied().flatten();
 		}
 	}
 	let mut out = BTreeMap::new();
-	for (i, path) in super::scene_node_paths_by_index(scene).into_iter().enumerate().filter(|(i, _)| near.contains(i)) {
+	for (i, path) in super::scene_node_paths_by_index(scene)
+		.into_iter()
+		.enumerate()
+		.filter(|(i, _)| near.contains(i))
+	{
 		let Some(path) = path else { continue };
 		if let Some((_, short)) = path.split_once('/') {
 			out.entry(short.to_string()).or_insert(i);
@@ -453,16 +480,18 @@ fn emitters(source: &Value, scene: &UnaSceneSnapshot) -> BTreeMap<String, usize>
 }
 
 fn signals(edge: &Edge) -> bool {
-	edge.when.iter().any(|(name, mode, value)| {
-		matches!(name.as_str(), "GestureLeft" | "GestureRight") && !(*value == 0. && mode == "Equals")
-	})
+	edge.when
+		.iter()
+		.any(|(name, mode, value)| matches!(name.as_str(), "GestureLeft" | "GestureRight") && !(*value == 0. && mode == "Equals"))
 }
 
 /// 部品の場所と、その形の素の値。根の名前は、あってもなくても引ける。
 fn shapes(scene: &UnaSceneSnapshot) -> BTreeMap<String, Values> {
 	let mut out: BTreeMap<String, Values> = BTreeMap::new();
 	for (path, node) in super::scene_node_paths_by_index(scene).into_iter().zip(&scene.nodes) {
-		let (Some(path), Some(mesh)) = (path, node.mesh.and_then(|m| scene.meshes.get(m))) else { continue };
+		let (Some(path), Some(mesh)) = (path, node.mesh.and_then(|m| scene.meshes.get(m))) else {
+			continue;
+		};
 		let mut found = Values::new();
 		for primitive in mesh {
 			for (i, name) in primitive.morph_target_names.iter().enumerate().take(primitive.morph_targets.len()) {
@@ -509,7 +538,9 @@ impl<'a> Lids<'a> {
 
 	/// この形もまぶたを動かすか。眉や口だけの顔なら、まばたきは続けてよい。
 	fn follow(&self, key: &str) -> bool {
-		let Some((_, shape)) = key.split_once('\0').filter(|(path, _)| *path == self.path) else { return true };
+		let Some((_, shape)) = key.split_once('\0').filter(|(path, _)| *path == self.path) else {
+			return true;
+		};
 		let own: Vec<_> = self.mesh.iter().map(|p| deltas(p, shape).unwrap_or_default()).collect();
 		// 頬を膨らませる形なども、まぶたを少しだけ動かす。
 		let far = |(i, v, lid): &&(usize, usize, f32)| own[*i].get(*v).is_some_and(|d| Vec3::from(*d).length() > lid * 0.2);
@@ -534,7 +565,11 @@ fn made(layers: &[Layer]) -> Vec<(String, (usize, usize))> {
 	}
 	// `Lunary_smile1` のように、全部に付くアバターの名前は読む邪魔になる。
 	let shared = out.iter().map(|(n, _)| n.as_str()).reduce(|a, b| {
-		let same = a.char_indices().zip(b.chars()).find(|((_, a), b)| a != b).map_or(a.len().min(b.len()), |((i, _), _)| i);
+		let same = a
+			.char_indices()
+			.zip(b.chars())
+			.find(|((_, a), b)| a != b)
+			.map_or(a.len().min(b.len()), |((i, _), _)| i);
 		&a[..same]
 	});
 	let cut = shared.and_then(|s| s.rfind('_')).map_or(0, |i| i + 1);
@@ -551,19 +586,29 @@ impl Face {
 		let source = &doc.unavatar.as_ref()?.source;
 		let animator = &source["animator"];
 		let controllers = animator["controllers"].as_array()?;
-		let wanted = |c: &&Value| c["vrcLayerType"] == "FX" && (c["source"] == "vrcDescriptor" || c["source"] == "modularAvatarMergeAnimator");
+		let wanted =
+			|c: &&Value| c["vrcLayerType"] == "FX" && (c["source"] == "vrcDescriptor" || c["source"] == "modularAvatarMergeAnimator");
 		let mentions = |edges: &Value| {
-			let mut all = edges.as_array().into_iter().flatten().flat_map(|e| e["conditions"].as_array().into_iter().flatten());
+			let mut all = edges
+				.as_array()
+				.into_iter()
+				.flatten()
+				.flat_map(|e| e["conditions"].as_array().into_iter().flatten());
 			all.any(|c| c["parameter"] == "GestureLeft" || c["parameter"] == "GestureRight")
 		};
 		let scene = doc.scene.as_ref()?;
 		let shapes = shapes(scene);
 		let emitters = emitters(source, scene);
 		let blink = &source["faceInputs"]["blink"];
-		let mut blink = (blink["path"].as_str().unwrap_or_default(), blink["shape"].as_str().unwrap_or_default());
+		let mut blink = (
+			blink["path"].as_str().unwrap_or_default(),
+			blink["shape"].as_str().unwrap_or_default(),
+		);
 		if blink.1.is_empty() {
 			let path = source["faceInputs"]["viseme10"]["path"].as_str().unwrap_or_default();
-			let lid = shapes.get(path).and_then(|s| s.keys().find(|n| n.eq_ignore_ascii_case("vrc.blink")));
+			let lid = shapes
+				.get(path)
+				.and_then(|s| s.keys().find(|n| n.eq_ignore_ascii_case("vrc.blink")));
 			blink = lid.map_or(blink, |lid| (path, lid.as_str()));
 		}
 		let mut near_eyes = BTreeMap::new();
@@ -572,7 +617,14 @@ impl Face {
 		let presets = doc.expression_catalog.iter().flat_map(|c| &c.presets).filter(|p| is_lid(&p.name));
 		let mut tracked: BTreeSet<&str> = presets
 			.flat_map(|p| &p.binds)
-			.filter_map(|b| scene.meshes.get(b.mesh_index)?.get(b.primitive_index)?.morph_target_names.get(b.morph_target_index))
+			.filter_map(|b| {
+				scene
+					.meshes
+					.get(b.mesh_index)?
+					.get(b.primitive_index)?
+					.morph_target_names
+					.get(b.morph_target_index)
+			})
 			.map(String::as_str)
 			.collect();
 		tracked.extend(Some(blink.1).filter(|n| !n.is_empty()));
@@ -587,7 +639,9 @@ impl Face {
 				return faces.contains(path);
 			}
 			// 古い書き出しには、顔がどれかの印がない。
-			shapes.get(path).is_some_and(|s| s.keys().any(|n| is_lid(n) || n.to_lowercase().contains("v_aa")))
+			shapes
+				.get(path)
+				.is_some_and(|s| s.keys().any(|n| is_lid(n) || n.to_lowercase().contains("v_aa")))
 		};
 		let mut face = Self {
 			layers: Vec::new(),
@@ -611,9 +665,15 @@ impl Face {
 				for state in list {
 					let mut read = State {
 						name: state["name"].as_str().unwrap_or_default().to_string(),
-						face: [&state["motion"]["name"], &state["name"]].iter().find_map(|n| n.as_str().filter(|n| !n.trim().is_empty())).map(String::from),
+						face: [&state["motion"]["name"], &state["name"]]
+							.iter()
+							.find_map(|n| n.as_str().filter(|n| !n.trim().is_empty()))
+							.map(String::from),
 						dial: state["timeParameter"].as_str().map(String::from),
-						play: state["playCurves"]["seconds"].as_f64().filter(|s| *s > 0.).map(|s| (s as f32, state["playCurves"]["loop"] == true)),
+						play: state["playCurves"]["seconds"]
+							.as_f64()
+							.filter(|s| *s > 0.)
+							.map(|s| (s as f32, state["playCurves"]["loop"] == true)),
 						edges: edges(&state["transitions"], list),
 						holds_eyes: match state["trackingEyes"].as_str() {
 							Some("Animation") => Some(true),
@@ -631,7 +691,10 @@ impl Face {
 						None => clips(&state["motion"], &[], &mut motions),
 					}
 					for (shares, motion) in motions {
-						let mut clip = Clip { shares, curves: Vec::new() };
+						let mut clip = Clip {
+							shares,
+							curves: Vec::new(),
+						};
 						let still = motion["curveBindings"].as_array();
 						for b in timed.or(still).into_iter().flatten().chain(played.into_iter().flatten()) {
 							if let (Some(path), "m_IsActive") = (b["path"].as_str(), b["propertyName"].as_str().unwrap_or_default())
@@ -647,10 +710,17 @@ impl Face {
 								continue;
 							};
 							let path = super::animator_resolve_binding_path(base, path);
-							let Some(natural) = shapes.get(&path).and_then(|s| s.get(shape)) else { continue };
+							let Some(natural) = shapes.get(&path).and_then(|s| s.get(shape)) else {
+								continue;
+							};
 							let samples: Vec<f32> = match b["samples"].as_array() {
 								Some(list) => list.iter().filter_map(Value::as_f64).map(|v| v as f32).collect(),
-								None => b["lastValue"].as_f64().or(b["constantValue"].as_f64()).map(|v| v as f32).into_iter().collect(),
+								None => b["lastValue"]
+									.as_f64()
+									.or(b["constantValue"].as_f64())
+									.map(|v| v as f32)
+									.into_iter()
+									.collect(),
 							};
 							if samples.is_empty() || samples.iter().any(|v| !v.is_finite()) {
 								continue;
@@ -681,7 +751,9 @@ impl Face {
 					weight: layer["defaultWeight"].as_f64().unwrap_or(1.).clamp(0., 1.) as f32,
 					any: edges(&layer["anyStateTransitions"], list),
 					entry: edges(&layer["entryTransitions"], list),
-					start: layer["defaultState"].as_str().and_then(|name| list.iter().position(|s| s["name"] == name)),
+					start: layer["defaultState"]
+						.as_str()
+						.and_then(|name| list.iter().position(|s| s["name"] == name)),
 					states,
 					rest: None,
 					at: None,
@@ -696,7 +768,14 @@ impl Face {
 					})
 				};
 				let own = layer.states.iter().flat_map(|s| &s.edges);
-				let all: Vec<_> = layer.any.iter().chain(&layer.entry).chain(own).filter(|e| signals(e)).filter_map(|e| e.to).collect();
+				let all: Vec<_> = layer
+					.any
+					.iter()
+					.chain(&layer.entry)
+					.chain(own)
+					.filter(|e| signals(e))
+					.filter_map(|e| e.to)
+					.collect();
 				let on_face = all.iter().any(|to| changes(&layer.states[*to]));
 				let lights = all.iter().any(|to| layer.states[*to].sparks.iter().any(|s| s.1));
 				layer.on_face = on_face;
@@ -704,7 +783,10 @@ impl Face {
 					face.layers.push(layer);
 				} else if layer.weight > 0. && on_face {
 					for path in &paths {
-						for (name, natural) in shapes[path].iter().filter(|(name, _)| is_lid(name) || tracked.contains(name.as_str())) {
+						for (name, natural) in shapes[path]
+							.iter()
+							.filter(|(name, _)| is_lid(name) || tracked.contains(name.as_str()))
+						{
 							let key = format!("{path}\0{name}");
 							face.natural.insert(key.clone(), *natural);
 							face.lids.insert(key);
@@ -714,11 +796,12 @@ impl Face {
 						let on_eyes = state.curves().any(|c| {
 							let changes = c.samples.iter().any(|v| (v - c.natural).abs() > 0.01);
 							let look = || eyelids.as_ref().is_none_or(|l| l.follow(&c.key));
-							changes && near_eyes.get(&c.key).copied().unwrap_or_else(|| {
-								let near = look();
-								near_eyes.insert(c.key.clone(), near);
-								near
-							})
+							changes
+								&& near_eyes.get(&c.key).copied().unwrap_or_else(|| {
+									let near = look();
+									near_eyes.insert(c.key.clone(), near);
+									near
+								})
 						});
 						state.on_eyes = on_eyes;
 						state.face = state.face.take().filter(|_| changes(state));
@@ -757,7 +840,13 @@ impl Face {
 				*natural = *now;
 			}
 		}
-		for curve in self.layers.iter_mut().flat_map(|l| &mut l.states).flat_map(|s| &mut s.clips).flat_map(|c| &mut c.curves) {
+		for curve in self
+			.layers
+			.iter_mut()
+			.flat_map(|l| &mut l.states)
+			.flat_map(|s| &mut s.clips)
+			.flat_map(|c| &mut c.curves)
+		{
 			curve.natural = self.natural[&curve.key];
 		}
 	}
@@ -782,7 +871,9 @@ impl Face {
 			let Some(last) = old.next().filter(|l| l.name == layer.name && l.states.len() == layer.states.len()) else {
 				return;
 			};
-			let Some(at) = last.at.filter(|at| layer.states[*at].name == last.states[*at].name) else { continue };
+			let Some(at) = last.at.filter(|at| layer.states[*at].name == last.states[*at].name) else {
+				continue;
+			};
 			(layer.at, layer.from, layer.began, layer.seconds) = (Some(at), last.from, last.began, last.seconds);
 		}
 	}
@@ -934,18 +1025,33 @@ impl HandSigns {
 	}
 
 	/// 合図の表情を重ねる。戻り値の2つ目は、合図の表情が出ているか。
-	pub fn apply<'a>(&'a mut self, now: Instant, params: &Values, chosen: Option<&Values>, base: Option<&'a Values>, sparks: &mut BTreeMap<usize, bool>) -> (Option<&'a Values>, bool) {
+	pub fn apply<'a>(
+		&'a mut self,
+		now: Instant,
+		params: &Values,
+		chosen: Option<&Values>,
+		base: Option<&'a Values>,
+		sparks: &mut BTreeMap<usize, bool>,
+	) -> (Option<&'a Values>, bool) {
 		self.fading = false;
 		sparks.clear();
 		let released = std::mem::take(&mut self.released);
 		let Some(face) = self.face.as_mut() else { return (base, false) };
-		let pick = self.chosen.as_ref().and_then(|name| face.made.iter().find(|(n, _)| n == name)).map(|(_, at)| *at);
+		let pick = self
+			.chosen
+			.as_ref()
+			.and_then(|name| face.made.iter().find(|(n, _)| n == name))
+			.map(|(_, at)| *at);
 		if pick.is_none() && !self.enabled && face.layers.iter().all(|l| l.at == l.rest && !l.moving(now)) {
 			return (base, false);
 		}
 		let inputs = Inputs {
 			// 握りの強さで混ぜる顔は、握り切った形で見せる。
-			hands: if pick.is_some() { [FIST; 2] } else { [self.hands[0].shown, self.hands[1].shown] },
+			hands: if pick.is_some() {
+				[FIST; 2]
+			} else {
+				[self.hands[0].shown, self.hands[1].shown]
+			},
 			params,
 			defaults: &face.defaults,
 		};

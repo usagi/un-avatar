@@ -15,8 +15,11 @@ const REQUEST: &str = "open-request.txt";
 /// The right to be the one app that uses the settings in `dir`; keep it until the app ends.
 /// `None` when another start has it: `page` is handed over and `show` has brought its window up.
 pub fn claim(dir: &Path, page: Option<&Path>, show: impl Fn() -> bool) -> Option<Option<File>> {
-	let file = std::fs::create_dir_all(dir).and_then(|()| File::options().create(true).truncate(false).write(true).open(dir.join("app.lock")));
-	let taken = file.as_ref().is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)));
+	let file =
+		std::fs::create_dir_all(dir).and_then(|()| File::options().create(true).truncate(false).write(true).open(dir.join("app.lock")));
+	let taken = file
+		.as_ref()
+		.is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)));
 	if let Some(page) = page {
 		let _ = std::fs::write(dir.join(REQUEST), page.to_string_lossy().as_bytes());
 	}
@@ -37,7 +40,10 @@ pub fn claim(dir: &Path, page: Option<&Path>, show: impl Fn() -> bool) -> Option
 pub fn take_request(dir: &Path) -> Option<PathBuf> {
 	let file = dir.join(REQUEST);
 	let page = std::fs::read_to_string(&file).ok()?;
-	let fresh = file.metadata().and_then(|m| m.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|age| age < Duration::from_secs(30)));
+	let fresh = file
+		.metadata()
+		.and_then(|m| m.modified())
+		.is_ok_and(|at| at.elapsed().is_ok_and(|age| age < Duration::from_secs(30)));
 	let _ = std::fs::remove_file(&file);
 	fresh.then(|| PathBuf::from(page))
 }

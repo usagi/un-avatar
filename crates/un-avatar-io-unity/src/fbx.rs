@@ -512,7 +512,8 @@ fn convert(node: &ufbx::Node, mesh: &ufbx::Mesh, scale: f64, settings: &ImportSe
 		// Unity leaves out materials that no face uses.
 		if !indices.is_empty() {
 			out.submeshes.push(indices);
-			out.source_materials.push(node.materials.get(slot).map(|m| m.element.name.to_string()).unwrap_or_default());
+			out.source_materials
+				.push(node.materials.get(slot).map(|m| m.element.name.to_string()).unwrap_or_default());
 		}
 	}
 	skin(mesh, scale, settings, &control, &mut out);

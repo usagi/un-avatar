@@ -19,7 +19,11 @@ fn place(extras: &Value, name: &str) -> Option<(&'static str, String, Option<usi
 		Some("a" | "w") => Some(3),
 		Some(_) => return None,
 	};
-	let fields: &[&'static str] = if index.is_some() { &["colorParams", "vectorParams"] } else { &["floatParams"] };
+	let fields: &[&'static str] = if index.is_some() {
+		&["colorParams", "vectorParams"]
+	} else {
+		&["floatParams"]
+	};
 	let field = fields.iter().find(|field| !extras[**field][property].is_null())?;
 	Some((*field, property.to_string(), index))
 }
@@ -56,7 +60,9 @@ pub(super) fn write(material: &UnaMaterialPbr, values: &[(&str, f32)]) -> Option
 	let before = material.unavatar_material.as_ref()?;
 	let mut after = before.clone();
 	for (name, value) in values {
-		let Some((field, property, index)) = place(before, name) else { continue };
+		let Some((field, property, index)) = place(before, name) else {
+			continue;
+		};
 		let slot = &mut after[field][&property];
 		let slot = match index {
 			Some(index) => match slot.get_mut(index) {
@@ -84,10 +90,18 @@ pub(super) fn write(material: &UnaMaterialPbr, values: &[(&str, f32)]) -> Option
 		return None;
 	}
 	let mut out = material.clone();
-	let changed = |name: &str| before["colorParams"][name] != after["colorParams"][name] || before["floatParams"][name] != after["floatParams"][name];
+	let changed =
+		|name: &str| before["colorParams"][name] != after["colorParams"][name] || before["floatParams"][name] != after["floatParams"][name];
 	// lilToon は `_Color` で描く。`_BaseColor` はほかのシェーダーのための写しで、動かしても見た目は変わらない。
-	let toon = unavatar_material_source_is_liltoon(before["family"].as_str().unwrap_or(""), before["sourceShader"].as_str().unwrap_or(""));
-	let main = if !toon && !before["colorParams"]["_BaseColor"].is_null() { "_BaseColor" } else { "_Color" };
+	let toon = unavatar_material_source_is_liltoon(
+		before["family"].as_str().unwrap_or(""),
+		before["sourceShader"].as_str().unwrap_or(""),
+	);
+	let main = if !toon && !before["colorParams"]["_BaseColor"].is_null() {
+		"_BaseColor"
+	} else {
+		"_Color"
+	};
 	if changed(main)
 		&& let Some(color) = unavatar_material_color_param_rgba(&after, main)
 	{

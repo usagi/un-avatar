@@ -108,9 +108,7 @@ pub(super) fn prepare(scene: &UnaSceneSnapshot, source: &mut Value) {
 			// A covered region may still be edited later. Never discard its triangles
 			// when the garment is removable. Keep automatic resets limited to UNA.
 			let explicit = ops.iter().any(|op| {
-				op["type"] == "blendShapeWeight"
-					&& op["name"] == mask["name"]
-					&& operation_target_path(op) == operation_target_path(mask)
+				op["type"] == "blendShapeWeight" && op["name"] == mask["name"] && operation_target_path(op) == operation_target_path(mask)
 			});
 			if generated || explicit {
 				reversible.insert(*index, children.iter().map(|(_, i)| *i).collect::<Vec<_>>());

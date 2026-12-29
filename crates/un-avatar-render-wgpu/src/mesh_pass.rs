@@ -3293,7 +3293,10 @@ fn wardrobe_worker(
 	std::thread::Builder::new().name("una-wardrobe".into()).spawn(move || {
 		// Keep transfers in 16 MiB bands but allow four bands in flight
 		// while the lightweight changing sign is on screen.
-		let pace = UploadPace { wardrobe: true, ..Default::default() };
+		let pace = UploadPace {
+			wardrobe: true,
+			..Default::default()
+		};
 		while let Ok(job) = rx.recv() {
 			let ready = prepare_wardrobe_texture(&job, &device, &queue, &pace, &mut compression);
 			let _ = job.done.send(ready);
@@ -4090,7 +4093,11 @@ impl JoyEyelids {
 		let blink = [find("eyeBlinkLeft")?, find("eyeBlinkRight")?];
 		let smile = [find("Fcl_EYE_Joy_L")?, find("Fcl_EYE_Joy_R")?];
 		let both = positions.get(eyes)?;
-		if blink.iter().chain(&smile).any(|&i| positions.get(i).is_none_or(|p| p.len() != both.len())) {
+		if blink
+			.iter()
+			.chain(&smile)
+			.any(|&i| positions.get(i).is_none_or(|p| p.len() != both.len()))
+		{
 			return None;
 		}
 		// Only mix additive pairs that already move each lid towards closure.
@@ -4168,7 +4175,10 @@ impl ArticulatedJoy {
 	fn apply(&self, weights: &mut [f32]) {
 		let joy = weights[self.all];
 		let speaking = joy > 0. && self.visemes.iter().any(|&i| weights[i] > 0.000001);
-		let blink = self.eyelids.as_ref().map_or([0.; 2], |lids| lids.blink.map(|i| weights[i].clamp(0., 1.)));
+		let blink = self
+			.eyelids
+			.as_ref()
+			.map_or([0.; 2], |lids| lids.blink.map(|i| weights[i].clamp(0., 1.)));
 		let closed = blink[0].max(blink[1]);
 		if joy > 0. && (speaking || closed > 0.) {
 			weights[self.all] = 0.;
@@ -4179,7 +4189,9 @@ impl ArticulatedJoy {
 				weights[self.mouth] = (weights[self.mouth] + joy).min(1.);
 			}
 		}
-		if closed > 0. && let Some(lids) = &self.eyelids {
+		if closed > 0.
+			&& let Some(lids) = &self.eyelids
+		{
 			let smile = weights[self.eyes];
 			weights[self.eyes] = smile * (1. - closed);
 			for (i, amount) in lids.smile.into_iter().zip(blink) {
@@ -4192,9 +4204,20 @@ impl ArticulatedJoy {
 #[test]
 fn joy_eyelids_crossfade_independently_and_leave_the_mouth_to_speech() {
 	let names = [
-		"ALL_Joy", "EYE_Joy", "BRW_Joy", "MTH_Joy", "MTH_A", "MTH_I", "MTH_U", "MTH_E", "MTH_O", "MTH_Close",
-		"EYE_Joy_L", "EYE_Joy_R",
-	].map(|s| format!("Fcl_{s}"));
+		"ALL_Joy",
+		"EYE_Joy",
+		"BRW_Joy",
+		"MTH_Joy",
+		"MTH_A",
+		"MTH_I",
+		"MTH_U",
+		"MTH_E",
+		"MTH_O",
+		"MTH_Close",
+		"EYE_Joy_L",
+		"EYE_Joy_R",
+	]
+	.map(|s| format!("Fcl_{s}"));
 	let mut names = names.to_vec();
 	names.extend(["eyeBlinkLeft".to_string(), "eyeBlinkRight".to_string()]);
 	let mut pos = vec![vec![[0.; 3]]; names.len()];
@@ -4232,8 +4255,19 @@ fn joy_eyelids_crossfade_independently_and_leave_the_mouth_to_speech() {
 
 #[test]
 fn articulated_joy_requires_matching_geometry_and_preserves_upper_face() {
-	let names = ["ALL_Joy", "EYE_Joy", "BRW_Joy", "MTH_Joy", "MTH_A", "MTH_I", "MTH_U", "MTH_E", "MTH_O", "MTH_Close"]
-		.map(|s| format!("Fcl_{s}"));
+	let names = [
+		"ALL_Joy",
+		"EYE_Joy",
+		"BRW_Joy",
+		"MTH_Joy",
+		"MTH_A",
+		"MTH_I",
+		"MTH_U",
+		"MTH_E",
+		"MTH_O",
+		"MTH_Close",
+	]
+	.map(|s| format!("Fcl_{s}"));
 	let mut pos = [6., 1., 2., 3.].map(|x| vec![[x; 3]]);
 	let joy = ArticulatedJoy::detect(&names, &pos).unwrap();
 	let mut idle = [0.45, 0.7, 0.0, 0., 0., 0., 0., 0., 0., 0.];
@@ -5168,7 +5202,16 @@ fn create_source_image_texture(
 		let height = (upload.height >> level).max(1);
 		let row = width * (upload.bytes_per_row / upload.width);
 		let end = offset + (row as usize) * (height as usize);
-		write_texture_level(device, queue, &tex, level, (width, height), (row, height), &upload.data[offset..end], pace);
+		write_texture_level(
+			device,
+			queue,
+			&tex,
+			level,
+			(width, height),
+			(row, height),
+			&upload.data[offset..end],
+			pace,
+		);
 		offset = end;
 	}
 	debug_assert_eq!(offset, upload.data.len());
@@ -5200,7 +5243,16 @@ fn create_payload_image_texture(
 	});
 	for (mip_level, mip) in payload.mips.iter().enumerate() {
 		let layout = texture_mip_copy_layout(payload.kind, mip.width, mip.height);
-		write_texture_level(device, queue, &tex, mip_level as u32, (mip.width, mip.height), layout, &mip.data, pace);
+		write_texture_level(
+			device,
+			queue,
+			&tex,
+			mip_level as u32,
+			(mip.width, mip.height),
+			layout,
+			&mip.data,
+			pace,
+		);
 	}
 	tex
 }
@@ -6161,7 +6213,10 @@ fn storage_bind_group_layout_entry(binding: u32, visibility: wgpu::ShaderStages,
 fn material_receives_shadow(material: &UnaMaterialPbr, alpha_mode: UnaAlphaMode) -> bool {
 	material_untoon_profile(material).is_some_and(|u| {
 		let shadow = &u.shadow;
-		let shade = shadow.receive_factor.max(shadow.second_receive_factor).max(shadow.third_receive_factor);
+		let shade = shadow
+			.receive_factor
+			.max(shadow.second_receive_factor)
+			.max(shadow.third_receive_factor);
 		material_render_queue_number(material, alpha_mode) <= 2500
 			&& u.mtoon.is_none()
 			&& (shadow.enabled_factor > 0.5 && shade > 0.0
@@ -7215,13 +7270,11 @@ fn sample_f32_pixel(pixels: &[u8], pixel_index: usize, channels: usize) -> [f32;
 fn draw_has_outline(d: &MeshDraw, opts: &SceneMeshLoadOpts) -> bool {
 	match opts.avatar_outline.policy {
 		AvatarOutlinePolicy::Override => false,
-		AvatarOutlinePolicy::Authored => {
-			material_untoon_profile(&d.material).is_some_and(|material| {
-				material.outline.enabled_factor > 0.5
-					&& material.outline.width_factor > 0.0
-					&& (matches!(d.alpha_mode, UnaAlphaMode::Opaque | UnaAlphaMode::Mask) || material.mtoon.is_none())
-			})
-		}
+		AvatarOutlinePolicy::Authored => material_untoon_profile(&d.material).is_some_and(|material| {
+			material.outline.enabled_factor > 0.5
+				&& material.outline.width_factor > 0.0
+				&& (matches!(d.alpha_mode, UnaAlphaMode::Opaque | UnaAlphaMode::Mask) || material.mtoon.is_none())
+		}),
 		AvatarOutlinePolicy::Off => false,
 	}
 }
@@ -8020,9 +8073,7 @@ fn material_is_fully_invisible_for_draw(mat: &UnaMaterialPbr, opts: &SceneMeshLo
 	if opts.relax_iris_alpha && iris_like_material_name(mat.name.as_deref()) && mat.base_color_factor[3] <= 0.001 {
 		return false;
 	}
-	!mat.alpha_by_expression
-		&& mat.base_color_factor[3] <= 0.001
-		&& matches!(mat.alpha_mode, UnaAlphaMode::Mask | UnaAlphaMode::Blend)
+	!mat.alpha_by_expression && mat.base_color_factor[3] <= 0.001 && matches!(mat.alpha_mode, UnaAlphaMode::Mask | UnaAlphaMode::Blend)
 }
 
 fn untoon_material_uses_srgb_color_factors(liltoon_like: Option<&UnaLilToonLikeMaterial>) -> bool {
@@ -8975,7 +9026,12 @@ fn mesh_draw_material_gpu_with_profiles(
 	let backlight_shadow_params = liltoon_like
 		.map(|u| {
 			let receives = material_receives_shadow(mat, mat.alpha_mode);
-			[u.backlight.receive_shadow_factor.clamp(0.0, 1.0), f32::from(u8::from(receives)), 0.0, 0.0]
+			[
+				u.backlight.receive_shadow_factor.clamp(0.0, 1.0),
+				f32::from(u8::from(receives)),
+				0.0,
+				0.0,
+			]
 		})
 		.unwrap_or([1.0, 0.0, 0.0, 0.0]);
 	let backlight_color_uv_offset_scale = liltoon_like
@@ -13134,7 +13190,12 @@ impl SceneMeshes {
 		let weight = |values: &[f32], at: usize| values.get(at).copied().unwrap_or(0.0);
 		let (now, before) = (&self.expression_value_scratch, &self.applied_material_weights);
 		let stale = std::mem::take(&mut self.expression_materials_stale);
-		if !stale && self.expression_materials.iter().all(|&(at, _)| weight(now, at) == weight(before, at)) {
+		if !stale
+			&& self
+				.expression_materials
+				.iter()
+				.all(|&(at, _)| weight(now, at) == weight(before, at))
+		{
 			return;
 		}
 		for draw in &self.draws {
@@ -13505,7 +13566,9 @@ impl SceneMeshes {
 		let t_expression0 = Instant::now();
 		self.expression_value_scratch.clear();
 		let mut expression_values_active = false;
-		if (!self.active_morph_draw_indices.is_empty() || !self.expression_materials.is_empty()) && (expr_weights.is_some() || expression_overrides.is_some()) {
+		if (!self.active_morph_draw_indices.is_empty() || !self.expression_materials.is_empty())
+			&& (expr_weights.is_some() || expression_overrides.is_some())
+		{
 			self.expression_value_scratch.extend(self.expression_names.iter().map(|name| {
 				let value = expression_overrides
 					.and_then(|overrides| overrides.get(name).copied())
@@ -18863,7 +18926,10 @@ mod tests {
 			alpha_by_expression: true,
 			..mat.clone()
 		};
-		assert!(!material_is_fully_invisible_for_draw(&shown_by_a_face, &SceneMeshLoadOpts::default()));
+		assert!(!material_is_fully_invisible_for_draw(
+			&shown_by_a_face,
+			&SceneMeshLoadOpts::default()
+		));
 		assert!(!material_is_fully_invisible_for_draw(
 			&mat,
 			&SceneMeshLoadOpts {
@@ -18926,8 +18992,14 @@ mod tests {
 		};
 		let ours = MAT_LILTOON_SOURCE | MAT_FUR_CULL_FRONT | MAT_FUR_CULL_BACK;
 		assert_eq!(flags(UnaLilToonLikeSourceProfile::Liltoon, 0.0) & ours, MAT_LILTOON_SOURCE);
-		assert_eq!(flags(UnaLilToonLikeSourceProfile::LiltoonGem, 1.0) & ours, MAT_LILTOON_SOURCE | MAT_FUR_CULL_FRONT);
-		assert_eq!(flags(UnaLilToonLikeSourceProfile::Liltoon, 2.0) & ours, MAT_LILTOON_SOURCE | MAT_FUR_CULL_BACK);
+		assert_eq!(
+			flags(UnaLilToonLikeSourceProfile::LiltoonGem, 1.0) & ours,
+			MAT_LILTOON_SOURCE | MAT_FUR_CULL_FRONT
+		);
+		assert_eq!(
+			flags(UnaLilToonLikeSourceProfile::Liltoon, 2.0) & ours,
+			MAT_LILTOON_SOURCE | MAT_FUR_CULL_BACK
+		);
 		assert_eq!(flags(UnaLilToonLikeSourceProfile::MtoonConverted, 0.0) & ours, 0);
 	}
 

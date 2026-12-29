@@ -64,7 +64,11 @@ impl Pc {
 	pub fn label(&self) -> Option<String> {
 		let first = self.senders.iter().flatten().next()?;
 		let ip = first.rsplit_once(':').map_or(first.as_str(), |(ip, _)| ip);
-		Some(if self.name.is_empty() { first.clone() } else { format!("{} ({ip})", self.name) })
+		Some(if self.name.is_empty() {
+			first.clone()
+		} else {
+			format!("{} ({ip})", self.name)
+		})
 	}
 }
 

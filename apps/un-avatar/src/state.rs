@@ -1,20 +1,22 @@
 //! 窓の状態と、操作の受け付け。
 
-use crate::backend::{BackendCmd, BackendEvent, Notice, RendererCommand, RendererSnapshot};
-use crate::i18n::{I18n, Msg};
-use crate::icons::BrandArt;
 use crate::archive::{self, Archived};
+use crate::backend::{BackendCmd, BackendEvent, Notice, RendererCommand, RendererSnapshot};
 use crate::dresser::Done;
 use crate::dressing::{Busy, Dressing, PLACES, Recipes, View, load_recipes};
-use crate::sway::{self, SWAY_KNOBS};
-use crate::keys::{self, Refused, Target, Trigger};
-use crate::link::{Link, Secret, Step};
-use crate::knobs::{self, GROUPS, Group, KNOBS, SIZES, Section, live_command};
-use crate::profiles::{AvatarProfile, Lost, Past, SaveError, atomic_write, config_dir, load_all_profiles, missing, parse_host, profiles_dir};
 use crate::history;
-use crate::wardrobe::Source as LookSource;
+use crate::i18n::{I18n, Msg};
+use crate::icons::BrandArt;
+use crate::keys::{self, Refused, Target, Trigger};
+use crate::knobs::{self, GROUPS, Group, KNOBS, SIZES, Section, live_command};
+use crate::link::{Link, Secret, Step};
+use crate::profiles::{
+	AvatarProfile, Lost, Past, SaveError, atomic_write, config_dir, load_all_profiles, missing, parse_host, profiles_dir,
+};
+use crate::stage::{Condition, Dial, Live, Part, Shot, Source, Stage, SwayPart, by_source, face_name, is_avatar_file};
+use crate::sway::{self, SWAY_KNOBS};
 use crate::theme::{AppKeyColor, ResolvedPalette, Richness, ThemePreference};
-use crate::stage::{Part, Source, by_source, Condition, Dial, Live, Shot, Stage, SwayPart, face_name, is_avatar_file};
+use crate::wardrobe::Source as LookSource;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -323,8 +325,16 @@ impl AppSettings {
 	}
 
 	fn load_from(path: &Path) -> Self {
-		let blank = Self { file: Some(path.to_path_buf()), ..Self::default() };
-		let read = |text: &str| text.trim_start_matches('\u{feff}').parse::<toml::Table>().ok().filter(|t| !t.is_empty());
+		let blank = Self {
+			file: Some(path.to_path_buf()),
+			..Self::default()
+		};
+		let read = |text: &str| {
+			text.trim_start_matches('\u{feff}')
+				.parse::<toml::Table>()
+				.ok()
+				.filter(|t| !t.is_empty())
+		};
 		let text = match std::fs::read(path) {
 			Ok(bytes) => String::from_utf8(bytes).ok(),
 			Err(e) if e.kind() == std::io::ErrorKind::NotFound => return blank,
@@ -337,7 +347,11 @@ impl AppSettings {
 		// 読めないまま初めの値で上書きすると、直せたはずの設定まで消える。
 		let unreadable = Some(history::set_aside(path).map_err(|e| e.to_string()));
 		match history::list(path).iter().find_map(|k| read(&k.text().ok()?)) {
-			Some(raw) => Self { unreadable, brought_back: true, ..Self::from_table(raw, blank) },
+			Some(raw) => Self {
+				unreadable,
+				brought_back: true,
+				..Self::from_table(raw, blank)
+			},
 			None => Self { unreadable, ..blank },
 		}
 	}
@@ -368,8 +382,14 @@ impl AppSettings {
 			last_selected_setting_id: s("last_selected_setting_id", ""),
 			window_x: raw.get("window_x").and_then(toml::Value::as_integer).map(|v| v as i32),
 			window_y: raw.get("window_y").and_then(toml::Value::as_integer).map(|v| v as i32),
-			window_w: raw.get("window_w").and_then(toml::Value::as_integer).and_then(|v| u32::try_from(v).ok()),
-			window_h: raw.get("window_h").and_then(toml::Value::as_integer).and_then(|v| u32::try_from(v).ok()),
+			window_w: raw
+				.get("window_w")
+				.and_then(toml::Value::as_integer)
+				.and_then(|v| u32::try_from(v).ok()),
+			window_h: raw
+				.get("window_h")
+				.and_then(toml::Value::as_integer)
+				.and_then(|v| u32::try_from(v).ok()),
 			raw,
 			..blank
 		}
@@ -381,16 +401,33 @@ impl AppSettings {
 		if matches!(self.unreadable, Some(Err(_))) {
 			return;
 		}
-		self.raw.insert("theme_mode".into(), toml::Value::String(self.theme_mode.as_key().to_string()));
-		self.raw.insert("ui_richness".into(), toml::Value::String(self.ui_richness.key().to_string()));
+		self.raw
+			.insert("theme_mode".into(), toml::Value::String(self.theme_mode.as_key().to_string()));
+		self.raw
+			.insert("ui_richness".into(), toml::Value::String(self.ui_richness.key().to_string()));
 		self.raw.insert("locale".into(), toml::Value::String(self.locale.clone()));
-		self.raw.insert("system_tray_enabled".into(), toml::Value::Boolean(self.system_tray_enabled));
-		self.raw.insert("minimize_to_tray".into(), toml::Value::Boolean(self.minimize_to_tray));
-		self.raw.insert("close_to_tray_while_running".into(), toml::Value::Boolean(self.close_to_tray_while_running));
-		self.raw.insert("start_minimized_to_tray".into(), toml::Value::Boolean(self.start_minimized_to_tray));
-		self.raw.insert("stop_all_on_console_exit".into(), toml::Value::Boolean(self.stop_all_on_console_exit));
-		self.raw.insert("auto_launch_selected_on_startup".into(), toml::Value::Boolean(self.auto_launch_selected_on_startup));
-		self.raw.insert("renderer_close_hotkey".into(), toml::Value::String(self.renderer_close_hotkey.clone()));
+		self.raw
+			.insert("system_tray_enabled".into(), toml::Value::Boolean(self.system_tray_enabled));
+		self.raw
+			.insert("minimize_to_tray".into(), toml::Value::Boolean(self.minimize_to_tray));
+		self.raw.insert(
+			"close_to_tray_while_running".into(),
+			toml::Value::Boolean(self.close_to_tray_while_running),
+		);
+		self.raw
+			.insert("start_minimized_to_tray".into(), toml::Value::Boolean(self.start_minimized_to_tray));
+		self.raw.insert(
+			"stop_all_on_console_exit".into(),
+			toml::Value::Boolean(self.stop_all_on_console_exit),
+		);
+		self.raw.insert(
+			"auto_launch_selected_on_startup".into(),
+			toml::Value::Boolean(self.auto_launch_selected_on_startup),
+		);
+		self.raw.insert(
+			"renderer_close_hotkey".into(),
+			toml::Value::String(self.renderer_close_hotkey.clone()),
+		);
 		if !self.last_selected_setting_id.is_empty() {
 			self.raw.insert(
 				"last_selected_setting_id".into(),
@@ -496,16 +533,24 @@ const STEADY_SECS: u64 = 60;
 /// 衣装の絵を持てるアバターの、ID とファイル。
 /// 並べている名前。並んでいない物は、書かれているまま。
 fn name_of(names: &[(Target, String)], target: &Target) -> String {
-	names.iter().find(|(known, _)| known == target).map_or_else(|| format!("{target:?}"), |(_, name)| name.clone())
+	names
+		.iter()
+		.find(|(known, _)| known == target)
+		.map_or_else(|| format!("{target:?}"), |(_, name)| name.clone())
 }
 
 fn look_source(p: &AvatarProfile) -> Option<(String, LookSource)> {
 	let outfits = p.outfits();
 	if !outfits.is_empty() {
-		return Some((p.id.clone(), LookSource::Each(outfits.into_iter().map(|o| (o.id, o.path.into())).collect())));
+		return Some((
+			p.id.clone(),
+			LookSource::Each(outfits.into_iter().map(|o| (o.id, o.path.into())).collect()),
+		));
 	}
 	let model = PathBuf::from(p.model());
-	let dressed = model.extension().is_some_and(|e| e.eq_ignore_ascii_case("unavatar") || e.eq_ignore_ascii_case("unaa"));
+	let dressed = model
+		.extension()
+		.is_some_and(|e| e.eq_ignore_ascii_case("unavatar") || e.eq_ignore_ascii_case("unaa"));
 	let model = p.path.parent().map_or_else(|| model.clone(), |dir| dir.join(&model));
 	(dressed && model.is_file()).then(|| (p.id.clone(), LookSource::One(model)))
 }
@@ -534,25 +579,46 @@ impl AppState {
 			}
 		}
 		if state.settings.unreadable.is_some() {
-			state.say(if state.settings.brought_back { Msg::NoteSettingsBack } else { Msg::NoteSettingsLost });
+			state.say(if state.settings.brought_back {
+				Msg::NoteSettingsBack
+			} else {
+				Msg::NoteSettingsLost
+			});
 		}
 		match state.settings.unreadable.clone() {
 			None => {}
-			Some(Ok(kept)) => state.log(LogLevel::Error, format!("settings.toml could not be read. A copy is kept at {}", kept.display())),
-			Some(Err(error)) => state.log(LogLevel::Error, format!("settings.toml could not be read, so changes are not saved: {error}")),
+			Some(Ok(kept)) => state.log(
+				LogLevel::Error,
+				format!("settings.toml could not be read. A copy is kept at {}", kept.display()),
+			),
+			Some(Err(error)) => state.log(
+				LogLevel::Error,
+				format!("settings.toml could not be read, so changes are not saved: {error}"),
+			),
 		}
-		state.selected_profile = state.profiles.iter().position(|p| p.id == state.settings.last_selected_setting_id).unwrap_or(0);
+		state.selected_profile = state
+			.profiles
+			.iter()
+			.position(|p| p.id == state.settings.last_selected_setting_id)
+			.unwrap_or(0);
 		state.archived = archive::list(&state.archive_dir());
 		match load_recipes(&state.recipes_file()) {
 			Ok(recipes) => state.recipes = recipes,
 			Err(error) => state.log(LogLevel::Error, error),
 		}
-		state.log(LogLevel::Info, format!("Loaded {} avatars from {}", state.profiles.len(), state.profiles_dir.display()));
+		state.log(
+			LogLevel::Info,
+			format!("Loaded {} avatars from {}", state.profiles.len(), state.profiles_dir.display()),
+		);
 		let reasons: Vec<_> = broken.iter().map(|b| format!("{}: {}", b.path.display(), b.reason)).collect();
 		for error in reasons.into_iter().chain(state.i18n.user_dir_errors.clone()) {
 			state.log(LogLevel::Error, error);
 		}
-		let not_kept: Vec<_> = state.profiles.iter_mut().filter_map(|p| Some(format!("{}: no copy was kept: {}", p.path.display(), p.not_kept.take()?))).collect();
+		let not_kept: Vec<_> = state
+			.profiles
+			.iter_mut()
+			.filter_map(|p| Some(format!("{}: no copy was kept: {}", p.path.display(), p.not_kept.take()?)))
+			.collect();
 		for error in not_kept {
 			state.log(LogLevel::Warn, error);
 		}
@@ -626,12 +692,22 @@ impl AppState {
 
 	/// 画面の見本。ファイルもレンダラーも使わない。
 	pub fn preview_sample(tab: Tab, theme: ThemePreference, locale: &str) -> Self {
-		let settings = AppSettings { theme_mode: theme, locale: locale.into(), ..AppSettings::default() };
+		let settings = AppSettings {
+			theme_mode: theme,
+			locale: locale.into(),
+			..AppSettings::default()
+		};
 		let sample = |id: &str, name: &str, video: bool| {
-			let text = format!("title = \"{name}\"\navatar_path = \"models/{id}.vrm\"\n[profile]\nid = \"{id}\"\n[window]\nwidth = 1280\nheight = 720\ntransparent = true\ndecorations = false\n[render_quality]\naa = \"msaa\"\nrender_backend = \"dx12\"\n[motion.unmotion_zenoh]\nenabled = true\n[output.spout2]\nenabled = {video}\nname = \"UN Avatar {name}\"\n[effects.post.bloom]\nenabled = true\n[environment.color]\nlook = \"warm\"\nintensity = 0.6\n[[wardrobe.bindings]]\nkind = \"keyboard\"\nbinding = \"F22\"\nset_id = \"dress\"\n[[wardrobe.bindings]]\nkind = \"midi_note\"\nchannel = 1\nnote = 36\nset_id = \"dress\"\n[[animator.bindings]]\nkind = \"keyboard\"\nbinding = \"Ctrl+Alt+1\"\naction_id = \"face:happy\"\n");
+			let text = format!(
+				"title = \"{name}\"\navatar_path = \"models/{id}.vrm\"\n[profile]\nid = \"{id}\"\n[window]\nwidth = 1280\nheight = 720\ntransparent = true\ndecorations = false\n[render_quality]\naa = \"msaa\"\nrender_backend = \"dx12\"\n[motion.unmotion_zenoh]\nenabled = true\n[output.spout2]\nenabled = {video}\nname = \"UN Avatar {name}\"\n[effects.post.bloom]\nenabled = true\n[environment.color]\nlook = \"warm\"\nintensity = 0.6\n[[wardrobe.bindings]]\nkind = \"keyboard\"\nbinding = \"F22\"\nset_id = \"dress\"\n[[wardrobe.bindings]]\nkind = \"midi_note\"\nchannel = 1\nnote = 36\nset_id = \"dress\"\n[[animator.bindings]]\nkind = \"keyboard\"\nbinding = \"Ctrl+Alt+1\"\naction_id = \"face:happy\"\n"
+			);
 			AvatarProfile::parse(PathBuf::from(format!("{id}.toml")), &text).expect("sample profile")
 		};
-		let profiles = vec![sample("rin", "リン", true), sample("mochi", "モチ", true), sample("yoru", "ヨル", false)];
+		let profiles = vec![
+			sample("rin", "リン", true),
+			sample("mochi", "モチ", true),
+			sample("yoru", "ヨル", false),
+		];
 		let mut state = Self::build(settings, Some(true), true, PathBuf::from("profiles"), profiles);
 		let running = |id: u32, profile: &str, name: &str| RendererSnapshot {
 			id,
@@ -648,24 +724,55 @@ impl AppState {
 			surface_size: Some((1280, 720)),
 			uptime_secs: 1842,
 			live: Live {
-				sway: [("hair", 314, true), ("ears", 34, false), ("cloth", 112, true), ("accessory", 186, true)]
-					.map(|(id, joints, weighted)| SwayPart { id: id.into(), joints, weighted })
-					.into(),
-				outfits: vec![("base".into(), String::new()), ("dress".into(), "夜のドレス".into()), ("casual".into(), "普段着".into())],
+				sway: [
+					("hair", 314, true),
+					("ears", 34, false),
+					("cloth", 112, true),
+					("accessory", 186, true),
+				]
+				.map(|(id, joints, weighted)| SwayPart {
+					id: id.into(),
+					joints,
+					weighted,
+				})
+				.into(),
+				outfits: vec![
+					("base".into(), String::new()),
+					("dress".into(), "夜のドレス".into()),
+					("casual".into(), "普段着".into()),
+				],
 				outfit: Some("base".into()),
 				outfit_base: "base".into(),
 				faces: vec!["happy".into(), "sad".into(), "angry".into()],
 				signs: Some([4, 0]),
 				signs_on: true,
 				motion_signs: true,
-				sources: [(Part::Body, "un-motion-core"), (Part::Face, "un-motion-input-ifacialmocap"), (Part::Hands, "un-motion-core")].map(|(part, from)| Source { part, from: from.into() }).into(),
-				dials: [("前髪の長さ", 0.5, 0.5), ("後ろ髪の長さ", 0.8, 0.5)].map(|(label, value, natural)| Dial { id: label.into(), label: label.into(), folder: String::new(), value, natural }).into(),
+				sources: [
+					(Part::Body, "un-motion-core"),
+					(Part::Face, "un-motion-input-ifacialmocap"),
+					(Part::Hands, "un-motion-core"),
+				]
+				.map(|(part, from)| Source { part, from: from.into() })
+				.into(),
+				dials: [("前髪の長さ", 0.5, 0.5), ("後ろ髪の長さ", 0.8, 0.5)]
+					.map(|(label, value, natural)| Dial {
+						id: label.into(),
+						label: label.into(),
+						folder: String::new(),
+						value,
+						natural,
+					})
+					.into(),
 				..Default::default()
 			},
 		};
 		state.renderers = vec![running(1, "rin", "リン"), running(2, "mochi", "モチ")];
 		state.mics = vec!["マイク (USB Audio)".into(), "Line In".into()];
-		state.archived = vec![Archived { file: PathBuf::new(), id: "old".into(), name: "去年のリン".into() }];
+		state.archived = vec![Archived {
+			file: PathBuf::new(),
+			id: "old".into(),
+			name: "去年のリン".into(),
+		}];
 		state.log(LogLevel::Info, "[R#1] DX12 adapter ready".into());
 		state.log(LogLevel::Warn, "[R#2] Texture fallback applied for 1 cubemap layer".into());
 		state.tab = tab;
@@ -674,12 +781,18 @@ impl AppState {
 	}
 
 	pub fn palette(&self) -> ResolvedPalette {
-		ResolvedPalette::build(self.settings.theme_mode.resolve(self.os_dark), AppKeyColor::UN_AVATAR, self.settings.ui_richness)
+		ResolvedPalette::build(
+			self.settings.theme_mode.resolve(self.os_dark),
+			AppKeyColor::UN_AVATAR,
+			self.settings.ui_richness,
+		)
 	}
 
 	fn archive_dir(&self) -> PathBuf {
 		// 以前の画面と同じ置き場所。
-		self.profiles_dir.parent().map_or_else(|| PathBuf::from("deleted_profiles"), |dir| dir.join("deleted_profiles"))
+		self.profiles_dir
+			.parent()
+			.map_or_else(|| PathBuf::from("deleted_profiles"), |dir| dir.join("deleted_profiles"))
 	}
 
 	pub fn tr(&self, msg: Msg) -> &str {
@@ -721,7 +834,11 @@ impl AppState {
 		if self.logs.len() >= 2000 {
 			self.logs.drain(..200);
 		}
-		self.logs.push(LogEntry { time: clock(), level, text });
+		self.logs.push(LogEntry {
+			time: clock(),
+			level,
+			text,
+		});
 	}
 
 	pub fn current_profile(&self) -> Option<&AvatarProfile> {
@@ -736,13 +853,17 @@ impl AppState {
 
 	/// 保存した内容に、呼び直すまで効かない変更があるか。
 	pub fn wants_recall(&self, index: usize) -> bool {
-		let (Some(r), Some(p)) = (self.running(index), self.profiles.get(index)) else { return false };
+		let (Some(r), Some(p)) = (self.running(index), self.profiles.get(index)) else {
+			return false;
+		};
 		!p.dirty() && self.called_with.get(&r.id).is_some_and(|key| *key != p.needs_recall_key())
 	}
 
 	pub fn avatar_state(&self, index: usize) -> (Dot, String) {
 		let say = |dot, msg| (dot, self.tr(msg).to_string());
-		let Some(p) = self.profiles.get(index) else { return say(Dot::Off, Msg::AvatarWaiting) };
+		let Some(p) = self.profiles.get(index) else {
+			return say(Dot::Off, Msg::AvatarWaiting);
+		};
 		if p.dirty() {
 			return say(Dot::Need, Msg::AvatarUnsaved);
 		}
@@ -770,7 +891,12 @@ impl AppState {
 			return self.settings.renderer_close_hotkey.clone();
 		}
 		if id == FieldId::MixName {
-			return self.dressing.as_ref().and_then(Dressing::mix).map(|m| m.name.clone()).unwrap_or_default();
+			return self
+				.dressing
+				.as_ref()
+				.and_then(Dressing::mix)
+				.map(|m| m.name.clone())
+				.unwrap_or_default();
 		}
 		let Some(p) = self.current_profile() else { return String::new() };
 		match id {
@@ -781,7 +907,10 @@ impl AppState {
 			FieldId::MotionHost => self.link().map(|l| l.address().to_string()).unwrap_or_default(),
 			FieldId::MotionCode => self.link().map(|l| l.code.0).unwrap_or_default(),
 			// 書かれていない時に、レンダラーが使う名前。
-			FieldId::VideoName => Some(p.text(&["output", "spout2", "name"])).filter(|n| !n.is_empty()).unwrap_or("UN Avatar").to_string(),
+			FieldId::VideoName => Some(p.text(&["output", "spout2", "name"]))
+				.filter(|n| !n.is_empty())
+				.unwrap_or("UN Avatar")
+				.to_string(),
 			FieldId::OutfitName(i) => p.outfits().get(i).map(|o| o.name.clone()).unwrap_or_default(),
 			FieldId::CloseHotkey | FieldId::MixName => String::new(),
 		}
@@ -853,15 +982,23 @@ impl AppState {
 			owner: p.id.clone(),
 			name: peer.map(|p| p.name.clone()).unwrap_or_default(),
 			code: Secret(peer.map(|p| p.code.reveal()).unwrap_or_default()),
-			senders: std::iter::once(address.clone()).chain(peer.map(|p| p.more.clone()).unwrap_or_default()).map(|a| vec![a]).collect(),
+			senders: std::iter::once(address.clone())
+				.chain(peer.map(|p| p.more.clone()).unwrap_or_default())
+				.map(|a| vec![a])
+				.collect(),
 			..Default::default()
 		})
 	}
 
 	/// 欄を直したら、前の返事はもう使わない。
 	fn edit_link(&mut self, change: impl FnOnce(&mut Link)) {
-		let Some(owner) = self.current_profile().map(|p| p.id.clone()) else { return };
-		let mut link = self.link().unwrap_or_else(|| Link { owner, ..Default::default() });
+		let Some(owner) = self.current_profile().map(|p| p.id.clone()) else {
+			return;
+		};
+		let mut link = self.link().unwrap_or_else(|| Link {
+			owner,
+			..Default::default()
+		});
 		if link.step != Step::Looking {
 			link.step = Step::Idle;
 		}
@@ -875,7 +1012,9 @@ impl AppState {
 			return self.say(Msg::NoteBadHost);
 		}
 
-		let Some(code) = Code::parse(&link.code.0) else { return self.say(Msg::NoteBadCode) };
+		let Some(code) = Code::parse(&link.code.0) else {
+			return self.say(Msg::NoteBadCode);
+		};
 		let senders = link.senders.clone();
 		self.edit_link(|link| link.step = Step::Checking);
 		self.pending_cmds.push(BackendCmd::CheckLink { senders, code });
@@ -887,7 +1026,9 @@ impl AppState {
 			self.log(LogLevel::Error, format!("Codes of other PCs: {error}"));
 			return self.say(Msg::NoteCodeNotKept);
 		}
-		let Some((host, port)) = parse_host(&address) else { return self.say(Msg::NoteBadHost) };
+		let Some((host, port)) = parse_host(&address) else {
+			return self.say(Msg::NoteBadHost);
+		};
 		self.link = None;
 		self.edit(None, |p| p.set_motion_host(Some((&host, port))));
 		// 同じ相手から受け取っている人は、みな開き直す。
@@ -901,7 +1042,9 @@ impl AppState {
 
 	fn link_checked(&mut self, asked: &[Vec<String>], answer: Result<Vec<String>, Step>) {
 		// 待つ間に直した分や、ほかのアバターの分は、当てはめない。
-		let Some(link) = self.link.as_mut().filter(|l| l.step == Step::Checking && l.senders == asked) else { return };
+		let Some(link) = self.link.as_mut().filter(|l| l.step == Step::Checking && l.senders == asked) else {
+			return;
+		};
 		let mut addresses = match answer {
 			Ok(addresses) if !addresses.is_empty() => addresses,
 			Ok(_) => return,
@@ -923,7 +1066,12 @@ impl AppState {
 		{
 			self.peers = saved;
 		}
-		self.peers.keep(Peer { name, address: address.clone(), more: addresses, code });
+		self.peers.keep(Peer {
+			name,
+			address: address.clone(),
+			more: addresses,
+			code,
+		});
 		self.follow_pc(address);
 	}
 
@@ -950,7 +1098,14 @@ impl AppState {
 
 	fn send_live(&mut self, index: usize, groups: &[Group]) {
 		let Some(id) = self.running(index).map(|r| r.id) else { return };
-		let commands: Vec<_> = groups.iter().map(|g| BackendCmd::Apply { id, group: *g, command: live_command(*g, &self.profiles[index]) }).collect();
+		let commands: Vec<_> = groups
+			.iter()
+			.map(|g| BackendCmd::Apply {
+				id,
+				group: *g,
+				command: live_command(*g, &self.profiles[index]),
+			})
+			.collect();
 		self.pending_cmds.extend(commands);
 	}
 
@@ -995,7 +1150,9 @@ impl AppState {
 
 	/// 舞台の人のダイヤルを回す。
 	fn turn(&mut self, index: usize, next: impl Fn(&Dial, f32) -> f32) {
-		let Some((id, dial)) = self.on_stage().and_then(|r| Some((r.id, r.live.dials.get(index)?.clone()))) else { return };
+		let Some((id, dial)) = self.on_stage().and_then(|r| Some((r.id, r.live.dials.get(index)?.clone()))) else {
+			return;
+		};
 		let (actor, now) = (self.stage.actors.entry(id).or_default(), Instant::now());
 		// 着替えの途中は、どちらの衣装の物か決まらない。
 		if actor.dressing(now).is_some() {
@@ -1004,7 +1161,11 @@ impl AppState {
 		let value = next(&dial, actor.dial(&dial, now)).clamp(0., 1.);
 		actor.turn(&dial.id, value, now);
 		let command = RendererCommand::SetDial { id: dial.id, value };
-		self.pending_cmds.push(BackendCmd::Apply { id, group: Group::Dial, command: command.json() });
+		self.pending_cmds.push(BackendCmd::Apply {
+			id,
+			group: Group::Dial,
+			command: command.json(),
+		});
 	}
 
 	/// 割り当てられる物。舞台にいれば全部、いなければ、もう割り当てのある物だけ。
@@ -1013,10 +1174,19 @@ impl AppState {
 		let mut out: Vec<(Target, String)> = Vec::new();
 		if let Some(r) = self.running(self.selected_profile) {
 			for outfit in &r.live.outfits {
-				let id = if outfit.0 == r.live.outfit_base { String::new() } else { outfit.0.clone() };
+				let id = if outfit.0 == r.live.outfit_base {
+					String::new()
+				} else {
+					outfit.0.clone()
+				};
 				out.push((Target::Outfit(id), self.outfit_name(&p.id, outfit)));
 			}
-			out.extend(r.live.faces.iter().map(|face| (Target::Face(face.clone()), face_name(face, self.i18n.is_japanese()))));
+			out.extend(
+				r.live
+					.faces
+					.iter()
+					.map(|face| (Target::Face(face.clone()), face_name(face, self.i18n.is_japanese()))),
+			);
 		}
 		// ファイルごとの衣装は、舞台に出ていなくても分かっている。
 		for (i, outfit) in p.outfits().into_iter().enumerate() {
@@ -1025,7 +1195,11 @@ impl AppState {
 				out.push((target, outfit.name));
 			}
 		}
-		out.extend(keys::BURSTS.iter().map(|(name, msg)| (Target::Burst((*name).into()), self.tr(*msg).to_string())));
+		out.extend(
+			keys::BURSTS
+				.iter()
+				.map(|(name, msg)| (Target::Burst((*name).into()), self.tr(*msg).to_string())),
+		);
 		if knobs::devices_on(p) {
 			out.push((Target::Pause, self.tr(Msg::DevicesPause).to_string()));
 		}
@@ -1055,11 +1229,20 @@ impl AppState {
 
 	/// 衣装の呼び名。ファイルごとの衣装は、この窓で付けた名前を使う。
 	pub fn outfit_name(&self, profile: &str, (id, told): &(String, String)) -> String {
-		let outfits = self.profiles.iter().find(|p| p.id == profile).map(AvatarProfile::outfits).unwrap_or_default();
+		let outfits = self
+			.profiles
+			.iter()
+			.find(|p| p.id == profile)
+			.map(AvatarProfile::outfits)
+			.unwrap_or_default();
 		if let Some(outfit) = outfits.into_iter().find(|o| o.id == *id) {
 			return outfit.name;
 		}
-		if told.is_empty() { self.tr(Msg::OutfitBase).to_string() } else { told.clone() }
+		if told.is_empty() {
+			self.tr(Msg::OutfitBase).to_string()
+		} else {
+			told.clone()
+		}
 	}
 
 	/// 待つ間は、舞台の全員の割り当てを休ませる。休ませないと、押したキーが窓に届かない。
@@ -1070,7 +1253,11 @@ impl AppState {
 				.renderers
 				.iter()
 				.filter_map(|r| Some((r.id, self.profiles.iter().find(|p| p.id == r.profile_id)?)))
-				.map(|(id, p)| BackendCmd::Apply { id, group: Group::Keys, command: keys::command(p, on) })
+				.map(|(id, p)| BackendCmd::Apply {
+					id,
+					group: Group::Keys,
+					command: keys::command(p, on),
+				})
 				.collect();
 			// 機器を取り合わないよう、先に手放した方が次に開く。
 			let midi = BackendCmd::ListenMidi(on);
@@ -1109,7 +1296,13 @@ impl AppState {
 		let from: Vec<String> = self
 			.current_profile()
 			.filter(|_| !matches!(by, Trigger::Sign(_)))
-			.map(|p| keys::all(p).into_iter().filter(|(to, known)| *to != target && keys::same(known, by)).map(|(to, _)| name_of(&names, &to)).collect())
+			.map(|p| {
+				keys::all(p)
+					.into_iter()
+					.filter(|(to, known)| *to != target && keys::same(known, by))
+					.map(|(to, _)| name_of(&names, &to))
+					.collect()
+			})
 			.unwrap_or_default();
 		if let Some(p) = self.profiles.get_mut(self.selected_profile) {
 			keys::assign(p, &target, by);
@@ -1119,7 +1312,8 @@ impl AppState {
 		self.status_banner = Some(if from.is_empty() {
 			self.i18n.format(Msg::KeysSaved, &[("key", &key)])
 		} else {
-			self.i18n.format(Msg::KeysMoved, &[("key", &key), ("from", &from.join(self.tr(Msg::MovesJoin)))])
+			self.i18n
+				.format(Msg::KeysMoved, &[("key", &key), ("from", &from.join(self.tr(Msg::MovesJoin)))])
 		});
 	}
 
@@ -1146,8 +1340,15 @@ impl AppState {
 				match winner {
 					Some(_) if others.is_empty() => {}
 					Some(winner) => {
-						let others = others.iter().map(|r| r.profile_name.as_str()).collect::<Vec<_>>().join(t.tr(Msg::MovesJoin));
-						out.push(t.format(Msg::KeysShared, &[("key", &shown), ("names", &others), ("winner", &winner.profile_name)]));
+						let others = others
+							.iter()
+							.map(|r| r.profile_name.as_str())
+							.collect::<Vec<_>>()
+							.join(t.tr(Msg::MovesJoin));
+						out.push(t.format(
+							Msg::KeysShared,
+							&[("key", &shown), ("names", &others), ("winner", &winner.profile_name)],
+						));
 					}
 					None => {
 						out.push(t.format(Msg::KeysTaken, &[("key", &shown)]));
@@ -1157,7 +1358,10 @@ impl AppState {
 			}
 			if targets.len() > 1 {
 				let all: Vec<_> = targets.iter().map(|to| name_of(&names, to)).collect();
-				out.push(t.format(Msg::KeysTwice, &[("key", &shown), ("names", &all.join(t.tr(Msg::MovesJoin))), ("first", &all[0])]));
+				out.push(t.format(
+					Msg::KeysTwice,
+					&[("key", &shown), ("names", &all.join(t.tr(Msg::MovesJoin))), ("first", &all[0])],
+				));
 			}
 			if keys::same_key(&key, &self.settings.renderer_close_hotkey) {
 				out.push(t.format(Msg::KeysCloses, &[("key", &shown)]));
@@ -1195,7 +1399,10 @@ impl AppState {
 				if let Some(r) = self.renderers.iter_mut().find(|r| r.profile_id == id) {
 					r.profile_name = name;
 					// 声の設定は、保存したファイルからレンダラーが読む。
-					self.pending_cmds.push(BackendCmd::SendControl { id: r.id, command: RendererCommand::ReloadLipSync });
+					self.pending_cmds.push(BackendCmd::SendControl {
+						id: r.id,
+						command: RendererCommand::ReloadLipSync,
+					});
 				}
 				true
 			}
@@ -1213,11 +1420,17 @@ impl AppState {
 
 	/// 選んでいるアバターの、前の状態を読み直す。
 	fn look_back(&mut self) {
-		self.past = if self.preview_mode { Vec::new() } else { self.current_profile().map(AvatarProfile::past).unwrap_or_default() };
+		self.past = if self.preview_mode {
+			Vec::new()
+		} else {
+			self.current_profile().map(AvatarProfile::past).unwrap_or_default()
+		};
 	}
 
 	fn open_past(&mut self, index: usize) {
-		let (Some(past), Some(p)) = (self.past.get(index), self.profiles.get_mut(self.selected_profile)) else { return };
+		let (Some(past), Some(p)) = (self.past.get(index), self.profiles.get_mut(self.selected_profile)) else {
+			return;
+		};
 		// 保存していない編集は、控えのどこにも残らない。
 		if p.dirty() && !self.past.iter().any(|past| p.shows(past)) {
 			return self.say(Msg::NotePastUnsaved);
@@ -1227,8 +1440,10 @@ impl AppState {
 			return self.say(Msg::NoteReadFailed);
 		}
 		self.about.remove(&p.id);
-		self.pending_cmds.extend(about_source(p).map(|source| BackendCmd::ReadAbout(vec![source])));
-		self.pending_cmds.extend(look_source(p).map(|source| BackendCmd::ReadLooks(vec![source])));
+		self.pending_cmds
+			.extend(about_source(p).map(|source| BackendCmd::ReadAbout(vec![source])));
+		self.pending_cmds
+			.extend(look_source(p).map(|source| BackendCmd::ReadLooks(vec![source])));
 		self.send_live(self.selected_profile, &GROUPS);
 	}
 
@@ -1246,8 +1461,10 @@ impl AppState {
 				if profile.id.is_empty() || self.profiles.iter().any(|p| p.id == profile.id) {
 					profile.id = crate::profiles::free_id(&profile.id, &self.profiles);
 				}
-				self.pending_cmds.extend(about_source(&profile).map(|source| BackendCmd::ReadAbout(vec![source])));
-				self.pending_cmds.extend(look_source(&profile).map(|source| BackendCmd::ReadLooks(vec![source])));
+				self.pending_cmds
+					.extend(about_source(&profile).map(|source| BackendCmd::ReadAbout(vec![source])));
+				self.pending_cmds
+					.extend(look_source(&profile).map(|source| BackendCmd::ReadLooks(vec![source])));
 				self.profiles.push(profile);
 				self.select(self.profiles.len() - 1);
 				true
@@ -1275,7 +1492,11 @@ impl AppState {
 		}
 		self.fitting = None;
 		self.commit_active_field();
-		if self.unsaved() { self.ask = Some(Ask::Exit) } else { self.exit_now = true }
+		if self.unsaved() {
+			self.ask = Some(Ask::Exit)
+		} else {
+			self.exit_now = true
+		}
 	}
 
 	/// 更新のために閉じる。たずねるのは、いつもと同じ。
@@ -1356,7 +1577,10 @@ impl AppState {
 
 	/// 片付けた物のうち、いま一覧にいない物。
 	pub fn can_put_back(&self) -> Vec<&Archived> {
-		self.archived.iter().filter(|a| self.profiles.iter().all(|p| p.id != a.id)).collect()
+		self.archived
+			.iter()
+			.filter(|a| self.profiles.iter().all(|p| p.id != a.id))
+			.collect()
 	}
 
 	/// 控えだけが残っていて、一覧にも片付けた物にもいないアバター。
@@ -1367,18 +1591,25 @@ impl AppState {
 
 	fn put_back(&mut self, index: usize) {
 		if let Some(at) = index.checked_sub(self.can_put_back().len()) {
-			let Some(lost) = self.can_revive().get(at).map(|m| (*m).clone()) else { return };
+			let Some(lost) = self.can_revive().get(at).map(|m| (*m).clone()) else {
+				return;
+			};
 			if self.revive(&lost) {
 				self.missing.retain(|m| m.path != lost.path);
 			}
 			return;
 		}
-		let Some(item) = self.can_put_back().get(index).map(|a| (*a).clone()) else { return };
+		let Some(item) = self.can_put_back().get(index).map(|a| (*a).clone()) else {
+			return;
+		};
 		if self.preview_mode {
 			return;
 		}
-		let restored = archive::restore(&item, &self.profiles_dir)
-			.and_then(|path| std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|text| AvatarProfile::parse(path, &text)));
+		let restored = archive::restore(&item, &self.profiles_dir).and_then(|path| {
+			std::fs::read_to_string(&path)
+				.map_err(|e| e.to_string())
+				.and_then(|text| AvatarProfile::parse(path, &text))
+		});
 		match restored {
 			Ok(mut profile) => {
 				profile.id = item.id;
@@ -1451,7 +1682,9 @@ impl AppState {
 				}
 			}
 			Action::DropKey(index) => {
-				let Some((target, by)) = self.current_profile().and_then(|p| keys::all(p).into_iter().nth(index)) else { return };
+				let Some((target, by)) = self.current_profile().and_then(|p| keys::all(p).into_iter().nth(index)) else {
+					return;
+				};
 				self.edit(Some(Group::Keys), |p| keys::release(p, &target, &by));
 			}
 			Action::DialReset(index) => self.turn(index, |dial, _| dial.natural),
@@ -1534,7 +1767,9 @@ impl AppState {
 			}
 			Action::PickPc(index) => {
 				let Some(link) = self.link().filter(|l| !l.busy()) else { return };
-				let Some(pc) = link.found.as_ref().and_then(|f| f.get(index)) else { return };
+				let Some(pc) = link.found.as_ref().and_then(|f| f.get(index)) else {
+					return;
+				};
 				let (name, senders) = (pc.name.clone(), pc.senders.clone());
 				let known = self.peers.known(&name, &senders.concat()).map(|p| Secret(p.code.reveal()));
 				let ready = known.is_some();
@@ -1591,7 +1826,9 @@ impl AppState {
 					}
 				});
 			}
-			Action::Knob(i) if KNOBS[i].path == knobs::SHUFFLE && self.current_profile().is_some_and(|p| KNOBS[i].on(p)) => self.ask = Some(Ask::Unshuffle),
+			Action::Knob(i) if KNOBS[i].path == knobs::SHUFFLE && self.current_profile().is_some_and(|p| KNOBS[i].on(p)) => {
+				self.ask = Some(Ask::Unshuffle)
+			}
 			Action::Knob(i) => self.edit(KNOBS[i].live, |p| KNOBS[i].toggle(p)),
 			Action::KnobChoice(i, choice) => self.edit(KNOBS[i].live, |p| KNOBS[i].choose(p, choice)),
 			Action::KnobReset(i) if i >= SWAY_SLIDE => {
@@ -1611,12 +1848,17 @@ impl AppState {
 			// つまみは、押した場所と一緒に `slide` で動かす。
 			Action::Slide(_) => {}
 			Action::KeepCamera => {
-				let Some(camera) = self.running(self.selected_profile).and_then(|r| r.live.camera) else { return };
+				let Some(camera) = self.running(self.selected_profile).and_then(|r| r.live.camera) else {
+					return;
+				};
 				let round = |v: f32| (f64::from(v) * 1000.).round() / 1000.;
 				self.edit(None, |p| {
 					let target: toml_edit::Array = camera[..3].iter().map(|v| round(*v)).collect();
 					p.set(&["camera", "target"], target);
-					for (key, value) in ["longitude_deg", "latitude_deg", "radius", "diagonal_fov_deg"].into_iter().zip(&camera[3..]) {
+					for (key, value) in ["longitude_deg", "latitude_deg", "radius", "diagonal_fov_deg"]
+						.into_iter()
+						.zip(&camera[3..])
+					{
 						p.set(&["camera", key], round(*value));
 					}
 				});
@@ -1636,11 +1878,24 @@ impl AppState {
 			Action::TryDevices(id) => self.control(id, RendererCommand::TryInputDevices),
 			Action::ResetPose(id) => self.control(id, RendererCommand::ResetPose),
 			Action::RendererToggleSpout(id) => {
-				let Some((enabled, profile)) = self.renderers.iter().find(|r| r.id == id).map(|r| (!r.spout_enabled, r.profile_id.clone())) else { return };
-				let Some(p) = self.profiles.iter().find(|p| p.id == profile) else { return };
+				let Some((enabled, profile)) = self
+					.renderers
+					.iter()
+					.find(|r| r.id == id)
+					.map(|r| (!r.spout_enabled, r.profile_id.clone()))
+				else {
+					return;
+				};
+				let Some(p) = self.profiles.iter().find(|p| p.id == profile) else {
+					return;
+				};
 				let mut command = live_command(Group::Video, p);
 				command["enabled"] = enabled.into();
-				self.pending_cmds.push(BackendCmd::Apply { id, group: Group::Video, command });
+				self.pending_cmds.push(BackendCmd::Apply {
+					id,
+					group: Group::Video,
+					command,
+				});
 			}
 			Action::SetLogFilter(filter) => {
 				self.log_filter = filter;
@@ -1652,7 +1907,10 @@ impl AppState {
 			}
 			Action::ClearLogs => self.logs.clear(),
 			Action::CopyFidelity => {
-				let found = self.current_profile().and_then(|p| self.about.get(&p.id)).and_then(|a| a.fidelity.as_ref());
+				let found = self
+					.current_profile()
+					.and_then(|p| self.about.get(&p.id))
+					.and_then(|a| a.fidelity.as_ref());
 				self.to_copy = found.map(|f| crate::fidelity::plain(self, f));
 			}
 			Action::OpenProfilesFolder => self.pending_cmds.push(BackendCmd::OpenPath(self.profiles_dir.clone())),
@@ -1661,7 +1919,10 @@ impl AppState {
 				self.save_settings();
 			}
 			Action::SetLocale(index) => {
-				let next = index.checked_sub(1).and_then(|i| self.i18n.available().get(i).cloned()).unwrap_or_else(|| "system".into());
+				let next = index
+					.checked_sub(1)
+					.and_then(|i| self.i18n.available().get(i).cloned())
+					.unwrap_or_else(|| "system".into());
 				self.settings.locale = next.clone();
 				self.i18n.set_preference(next, self.has_ja_font);
 				self.save_settings();
@@ -1683,7 +1944,9 @@ impl AppState {
 			Action::FocusField(id) => self.focus_field(id),
 			Action::SelectActor(id) => self.stage.selected = Some(id),
 			Action::PickFace(choice) => {
-				let Some((id, faces)) = self.on_stage().map(|r| (r.id, r.live.faces.clone())) else { return };
+				let Some((id, faces)) = self.on_stage().map(|r| (r.id, r.live.faces.clone())) else {
+					return;
+				};
 				let name = choice.and_then(|i| faces.get(i).cloned());
 				self.stage.actors.entry(id).or_default().choose_face(name.clone(), Instant::now());
 				self.control(id, RendererCommand::ClearExpressionOverrides);
@@ -1708,7 +1971,9 @@ impl AppState {
 					self.fitting = None;
 					self.hovered = None;
 					self.focused = None;
-				} else if op == crate::fitting::Op::Save && room.status == crate::fitting::Status::Idle && room.error.is_none()
+				} else if op == crate::fitting::Op::Save
+					&& room.status == crate::fitting::Status::Idle
+					&& room.error.is_none()
 					&& let Some(command) = room.request()
 				{
 					let id = room.actor;
@@ -1716,13 +1981,17 @@ impl AppState {
 				}
 			}
 			Action::PickOutfit(i) => {
-				let Some((id, set_id)) = self.on_stage().and_then(|r| Some((r.id, r.live.outfits.get(i)?.0.clone()))) else { return };
+				let Some((id, set_id)) = self.on_stage().and_then(|r| Some((r.id, r.live.outfits.get(i)?.0.clone()))) else {
+					return;
+				};
 				if let Some(set_id) = self.stage.actors.entry(id).or_default().dress(set_id, Instant::now()) {
 					self.control(id, RendererCommand::SetWardrobe { set_id });
 				}
 			}
 			Action::ToggleProp(i) => {
-				let Some((id, prop)) = self.on_stage().and_then(|r| Some((r.id, r.live.props.get(i)?.clone()))) else { return };
+				let Some((id, prop)) = self.on_stage().and_then(|r| Some((r.id, r.live.props.get(i)?.clone()))) else {
+					return;
+				};
 				let actor = self.stage.actors.entry(id).or_default();
 				// 着替えの途中は、どちらの衣装の小物か決まらない。
 				if actor.dressing(Instant::now()).is_some() {
@@ -1743,13 +2012,19 @@ impl AppState {
 			Action::AddOutfits => {
 				let Some(p) = self.current_profile() else { return };
 				let initial_dir = Path::new(p.model()).parent().map(Path::to_path_buf);
-				self.pending_cmds.push(BackendCmd::BrowseOutfits { profile_id: p.id.clone(), initial_dir });
+				self.pending_cmds.push(BackendCmd::BrowseOutfits {
+					profile_id: p.id.clone(),
+					initial_dir,
+				});
 			}
 			Action::AddMotions => {
 				let Some(p) = self.current_profile() else { return };
 				let near = p.motions().last().map_or_else(|| p.model().to_string(), |m| m.path.clone());
 				let initial_dir = Path::new(&near).parent().map(Path::to_path_buf);
-				self.pending_cmds.push(BackendCmd::BrowseMotions { profile_id: p.id.clone(), initial_dir });
+				self.pending_cmds.push(BackendCmd::BrowseMotions {
+					profile_id: p.id.clone(),
+					initial_dir,
+				});
 			}
 			Action::DropMotion(i) => {
 				self.edit(Some(Group::Clips), |p| p.drop_motion(i));
@@ -1758,7 +2033,12 @@ impl AppState {
 			}
 			Action::RepeatMotion(i) => self.edit(Some(Group::Clips), |p| p.repeat_motion(i)),
 			Action::PlayMotion(i) => {
-				let Some((id, motion)) = self.on_stage().and_then(|r| Some((r.id, self.stage_motions(&r.profile_id).get(i)?.0.clone()))) else { return };
+				let Some((id, motion)) = self
+					.on_stage()
+					.and_then(|r| Some((r.id, self.stage_motions(&r.profile_id).get(i)?.0.clone())))
+				else {
+					return;
+				};
 				self.control(id, RendererCommand::PlayMotion { id: Some(motion) });
 			}
 			Action::DropOutfit(i) => {
@@ -1791,10 +2071,16 @@ impl AppState {
 
 	/// 舞台の姿が、次に呼んだ時の姿と違うか。
 	pub fn costume_changed(&self, r: &RendererSnapshot) -> bool {
-		let Some(p) = self.profiles.iter().find(|p| p.id == r.profile_id) else { return false };
+		let Some(p) = self.profiles.iter().find(|p| p.id == r.profile_id) else {
+			return false;
+		};
 		let Some(now) = &r.live.outfit else { return false };
 		let (outfit, props) = p.costume();
-		let kept = if outfit.trim().is_empty() { r.live.outfit_base.as_str() } else { outfit };
+		let kept = if outfit.trim().is_empty() {
+			r.live.outfit_base.as_str()
+		} else {
+			outfit
+		};
 		kept != now || props != r.live.prop_choices
 	}
 
@@ -1805,7 +2091,9 @@ impl AppState {
 		if self.preview_mode {
 			return;
 		}
-		let Some(p) = self.profiles.iter_mut().find(|p| p.id == owner) else { return };
+		let Some(p) = self.profiles.iter_mut().find(|p| p.id == owner) else {
+			return;
+		};
 		let as_called = self.called_with.get(&id).is_none_or(|key| *key == p.needs_recall_key());
 		let result = p.save_only(|p| p.set_costume(&outfit, &props));
 		let key = p.needs_recall_key();
@@ -1829,7 +2117,9 @@ impl AppState {
 	}
 
 	fn browse(&mut self, as_new: bool) {
-		let initial_dir = self.current_profile().and_then(|p| Path::new(p.model()).parent().map(Path::to_path_buf));
+		let initial_dir = self
+			.current_profile()
+			.and_then(|p| Path::new(p.model()).parent().map(Path::to_path_buf));
 		let owner = self.current_profile().filter(|_| !as_new).map(|p| p.id.clone());
 		self.pending_cmds.push(BackendCmd::BrowseModelFile { initial_dir, owner });
 	}
@@ -1853,7 +2143,12 @@ impl AppState {
 	/// 動きの届き先ごとに1行。「体・手: U.N. Motion」。
 	pub fn motion_sources(&self, r: &RendererSnapshot) -> Vec<String> {
 		let t = &self.i18n;
-		let pc = self.profiles.iter().find(|p| p.id == r.profile_id).map(AvatarProfile::motion_host).filter(|host| !host.is_empty());
+		let pc = self
+			.profiles
+			.iter()
+			.find(|p| p.id == r.profile_id)
+			.map(AvatarProfile::motion_host)
+			.filter(|host| !host.is_empty());
 		let line = |(from, parts): (&str, Vec<Part>)| {
 			let part = |part| match part {
 				Part::Body => Msg::MovesBody,
@@ -1862,7 +2157,11 @@ impl AppState {
 				Part::Hands => Msg::MovesHands,
 				Part::Mouth | Part::Other => Msg::MovesMouth,
 			};
-			let parts = parts.into_iter().map(|p| t.tr(part(p))).collect::<Vec<_>>().join(t.tr(Msg::MovesJoin));
+			let parts = parts
+				.into_iter()
+				.map(|p| t.tr(part(p)))
+				.collect::<Vec<_>>()
+				.join(t.tr(Msg::MovesJoin));
 			let mut name = match from {
 				"vmc" => t.tr(Msg::MotionVmc),
 				"un-motion-core" => "U.N. Motion",
@@ -1913,7 +2212,11 @@ impl AppState {
 		if self.preview_mode {
 			return Condition::Good;
 		}
-		let has_source = self.profiles.iter().find(|p| p.id == r.profile_id).is_none_or(|p| p.vmc() || p.unmotion());
+		let has_source = self
+			.profiles
+			.iter()
+			.find(|p| p.id == r.profile_id)
+			.is_none_or(|p| p.vmc() || p.unmotion());
 		match self.stage.actors.get(&r.id) {
 			Some(actor) => actor.condition(&r.scene_state, has_source, Instant::now()),
 			None => Condition::Preparing,
@@ -1924,11 +2227,16 @@ impl AppState {
 	pub fn stage_heading(&self) -> (String, String) {
 		let t = &self.i18n;
 		let say = |msg| t.tr(msg).to_string();
-		let Some(first) = self.renderers.first() else { return (say(Msg::StageTitleEmpty), say(Msg::StageSubEmpty)) };
+		let Some(first) = self.renderers.first() else {
+			return (say(Msg::StageTitleEmpty), say(Msg::StageSubEmpty));
+		};
 		let states: Vec<_> = self.renderers.iter().map(|r| (r, self.condition(r))).collect();
 		let still = states.iter().filter(|(_, c)| *c == Condition::Still).count();
 		if still > 1 {
-			return (t.format(Msg::StageTitleStillMany, &[("count", &still.to_string())]), say(Msg::StageSubAlone));
+			return (
+				t.format(Msg::StageTitleStillMany, &[("count", &still.to_string())]),
+				say(Msg::StageSubAlone),
+			);
 		}
 		// 選んでいる人のことなら、右の欄の「次の一手」と話が合う。
 		let selected = self.stage_selected();
@@ -1950,7 +2258,11 @@ impl AppState {
 		}
 		let title = match states.len() {
 			1 => {
-				let dressing = self.stage.actors.get(&first.id).is_some_and(|a| a.dressing(Instant::now()).is_some());
+				let dressing = self
+					.stage
+					.actors
+					.get(&first.id)
+					.is_some_and(|a| a.dressing(Instant::now()).is_some());
 				let title = match states[0].1 {
 					Condition::Preparing => Msg::StageTitlePreparing,
 					_ if dressing => Msg::StageTitleDressing,
@@ -1978,7 +2290,10 @@ impl AppState {
 			return (t.tr(Msg::AvatarsNone).into(), t.tr(Msg::AvatarsNoneSub).into());
 		}
 		if unsaved > 0 && !self.preview_mode {
-			return (t.format(Msg::AvatarsUnsaved, &[("count", &unsaved.to_string())]), t.tr(Msg::AvatarsUnsavedSub).into());
+			return (
+				t.format(Msg::AvatarsUnsaved, &[("count", &unsaved.to_string())]),
+				t.tr(Msg::AvatarsUnsavedSub).into(),
+			);
 		}
 		let title = t.format(Msg::AvatarsTitle, &[("count", &self.profiles.len().to_string())]);
 		let sub = match self.renderers.len() {
@@ -2000,7 +2315,9 @@ impl AppState {
 	/// 落とされたファイルやフォルダーを受け取る。
 	pub fn receive(&mut self, path: &Path) {
 		if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("vrma")) {
-			let Some(owner) = self.current_profile().map(|p| p.id.clone()) else { return };
+			let Some(owner) = self.current_profile().map(|p| p.id.clone()) else {
+				return;
+			};
 			self.take_motions(&owner, &[path.to_path_buf()]);
 			// 衣装を着せている途中なら、その画面を閉じない。
 			(self.tab, self.section) = (Tab::Avatars, Section::Motion);
@@ -2014,14 +2331,21 @@ impl AppState {
 	}
 
 	fn take_motions(&mut self, owner: &str, files: &[PathBuf]) {
-		let Some(index) = self.profiles.iter().position(|p| p.id == owner) else { return };
+		let Some(index) = self.profiles.iter().position(|p| p.id == owner) else {
+			return;
+		};
 		self.profiles[index].add_motions(files);
 		self.send_live(index, &[Group::Clips]);
 	}
 
 	/// 舞台で選べるポーズと動き。初めからある物と、足したファイル。
 	pub fn stage_motions(&self, profile: &str) -> Vec<(String, String)> {
-		let files = self.profiles.iter().find(|p| p.id == profile).map(AvatarProfile::motions).unwrap_or_default();
+		let files = self
+			.profiles
+			.iter()
+			.find(|p| p.id == profile)
+			.map(AvatarProfile::motions)
+			.unwrap_or_default();
 		let made = keys::MOTIONS.iter().map(|(id, msg)| ((*id).to_string(), self.tr(*msg).to_string()));
 		made.chain(files.into_iter().map(|m| (m.id.clone(), m.name()))).collect()
 	}
@@ -2054,7 +2378,10 @@ impl AppState {
 			Some(Busy::Asking) => false,
 			Some(Busy::Making) => action == Action::DressLeave,
 			// 読み終えると選べる物が変わるので、着せ方はまだ決めさせない。
-			Some(Busy::Reading) => matches!(action, Action::DropPackage(_) | Action::DressLeave | Action::DressView(_) | Action::DressOthers),
+			Some(Busy::Reading) => matches!(
+				action,
+				Action::DropPackage(_) | Action::DressLeave | Action::DressView(_) | Action::DressOthers
+			),
 			_ => true,
 		};
 		if !taken {
@@ -2131,11 +2458,14 @@ impl AppState {
 
 	/// 選んでいるアバターが、ここで着せて作った物か。
 	pub fn can_dress_again(&self) -> bool {
-		self.current_profile().is_some_and(|p| self.recipes.contains_key(Path::new(p.model())))
+		self.current_profile()
+			.is_some_and(|p| self.recipes.contains_key(Path::new(p.model())))
 	}
 
 	fn dress_again(&mut self) {
-		let Some(model) = self.current_profile().map(|p| PathBuf::from(p.model())) else { return };
+		let Some(model) = self.current_profile().map(|p| PathBuf::from(p.model())) else {
+			return;
+		};
 		let Some(recipe) = self.recipes.get(&model) else { return };
 		let mut dressing = Dressing::reopen(recipe, &model);
 		let job = dressing.read();
@@ -2146,12 +2476,15 @@ impl AppState {
 
 	fn stop_dressing(&mut self) {
 		self.dressing = None;
-		self.pending_cmds.push(BackendCmd::Dress(0, crate::dresser::Job::Forget, std::sync::Arc::default()));
+		self.pending_cmds
+			.push(BackendCmd::Dress(0, crate::dresser::Job::Forget, std::sync::Arc::default()));
 		self.set_current_scroll(0.);
 	}
 
 	fn dress_heard(&mut self, turn: u64, done: Done) {
-		let Some(d) = self.dressing.as_mut().filter(|d| d.expects(turn)) else { return };
+		let Some(d) = self.dressing.as_mut().filter(|d| d.expects(turn)) else {
+			return;
+		};
 		match done {
 			Done::Opened(contents) => {
 				let job = d.opened(contents);
@@ -2183,12 +2516,20 @@ impl AppState {
 				self.say(Msg::DressHanded);
 			}
 			Done::Made { path, notes } => {
-				let now = self.profiles.iter().find(|p| Path::new(p.model()) == path).map(|p| p.costume().0.to_string());
+				let now = self
+					.profiles
+					.iter()
+					.find(|p| Path::new(p.model()) == path)
+					.map(|p| p.costume().0.to_string());
 				let outfit = d.first_look(&now.unwrap_or_default());
 				self.recipes.insert(path.clone(), d.recipe());
 				let kept = serde_json::to_string_pretty(&self.recipes).map_err(|e| e.to_string());
 				let file = self.recipes_file();
-				if let Err(error) = kept.and_then(|text| history::keep(&file).map_err(|e| e.to_string()).and_then(|()| atomic_write(&file, &text))) {
+				if let Err(error) = kept.and_then(|text| {
+					history::keep(&file)
+						.map_err(|e| e.to_string())
+						.and_then(|()| atomic_write(&file, &text))
+				}) {
 					self.log(LogLevel::Warn, format!("Dressing: {error}"));
 				}
 				for note in notes {
@@ -2215,7 +2556,11 @@ impl AppState {
 			self.log(LogLevel::Warn, format!("First outfit: {error:?}"));
 		}
 		self.select(index);
-		self.apply(if self.running(index).is_some() { Action::Recall(index) } else { Action::Launch(index) });
+		self.apply(if self.running(index).is_some() {
+			Action::Recall(index)
+		} else {
+			Action::Launch(index)
+		});
 		self.tab = Tab::Home;
 	}
 
@@ -2247,8 +2592,10 @@ impl AppState {
 	/// 保存してある姿のまま呼ぶ。
 	fn call(&mut self, index: usize) {
 		let p = &self.profiles[index];
-		self.pending_cmds.extend(look_source(p).map(|source| BackendCmd::ReadLooks(vec![source])));
-		self.pending_cmds.extend(about_source(p).map(|source| BackendCmd::ReadAbout(vec![source])));
+		self.pending_cmds
+			.extend(look_source(p).map(|source| BackendCmd::ReadLooks(vec![source])));
+		self.pending_cmds
+			.extend(about_source(p).map(|source| BackendCmd::ReadAbout(vec![source])));
 		self.pending_cmds.push(BackendCmd::LaunchRenderer {
 			profile_id: p.id.clone(),
 			profile_name: p.name(),
@@ -2262,7 +2609,8 @@ impl AppState {
 			BackendEvent::FitApplied { id, ticket, ok } => {
 				use crate::fitting::Status;
 				if let Some(room) = &mut self.fitting
-					&& room.actor == id && room.status == Status::Pending(ticket)
+					&& room.actor == id
+					&& room.status == Status::Pending(ticket)
 				{
 					room.applied(ticket, ok, self.pressed.is_some());
 					if room.live {
@@ -2281,7 +2629,10 @@ impl AppState {
 				if let Some(existing) = self.renderers.iter_mut().find(|r| r.id == snap.id) {
 					// 名前は、この窓で変えた物を優先する。
 					let name = std::mem::take(&mut existing.profile_name);
-					*existing = RendererSnapshot { profile_name: name, ..snap };
+					*existing = RendererSnapshot {
+						profile_name: name,
+						..snap
+					};
 				} else {
 					// 呼んだ人を、そのまま選んだ状態にする。
 					self.stage.selected = Some(snap.id);
@@ -2294,12 +2645,15 @@ impl AppState {
 			BackendEvent::Picture { id, slot } => {
 				let picture = slot.lock().ok().and_then(|mut slot| slot.take());
 				// 楽屋へ戻った後に届いた分は使わない。
-				let Some(owner) = self.renderers.iter().find(|r| r.id == id).map(|r| r.profile_id.clone()) else { return };
+				let Some(owner) = self.renderers.iter().find(|r| r.id == id).map(|r| r.profile_id.clone()) else {
+					return;
+				};
 				let Some(picture) = picture else { return };
 				let actor = self.stage.actors.entry(id).or_default();
 				actor.show(picture);
 				if let Some(room) = &mut self.fitting
-					&& room.actor == id && room.status == crate::fitting::Status::Waiting
+					&& room.actor == id
+					&& room.status == crate::fitting::Status::Waiting
 				{
 					room.received();
 				}
@@ -2337,7 +2691,9 @@ impl AppState {
 				Notice::LogsSaved => Msg::NoteLogsSaved,
 			}),
 			BackendEvent::RendererExited { id, code } => {
-				let Some(at) = self.renderers.iter().position(|r| r.id == id) else { return };
+				let Some(at) = self.renderers.iter().position(|r| r.id == id) else {
+					return;
+				};
 				let gone = self.renderers.remove(at);
 				self.called_with.remove(&id);
 				// 自分から降りたのでなければ、黙って消さずに知らせる。しばらく元気だったなら、配信が止まらないよう呼び直す。
@@ -2414,7 +2770,9 @@ impl AppState {
 			BackendEvent::MotionsPicked(owner, files) => self.take_motions(&owner, &files),
 			BackendEvent::Dress { turn, done } => self.dress_heard(turn, done),
 			BackendEvent::ModelFilePicked { path, owner: Some(owner) } => {
-				let Some(p) = self.profiles.iter_mut().find(|p| p.id == owner) else { return };
+				let Some(p) = self.profiles.iter_mut().find(|p| p.id == owner) else {
+					return;
+				};
 				p.set_model(&path);
 				let (id, source) = (p.id.clone(), about_source(p));
 				self.about.remove(&id);
@@ -2551,12 +2909,20 @@ mod tests {
 		for broken in ["", "locale = \"ja", "\0\0\0"] {
 			std::fs::write(&file, broken).unwrap();
 			let mut settings = AppSettings::load_from(&file);
-			assert_eq!((settings.locale.as_str(), settings.window_w, settings.brought_back), ("ja-JP", Some(900), true));
+			assert_eq!(
+				(settings.locale.as_str(), settings.window_w, settings.brought_back),
+				("ja-JP", Some(900), true)
+			);
 			settings.save();
 			assert!(!AppSettings::load_from(&file).brought_back);
 		}
 		// 本物の設定に書いてしまわないよう、読んでいない設定は保存先を持たない。
-		assert!(AppState::preview_sample(Tab::Home, ThemePreference::System, "ja-JP").settings.file.is_none());
+		assert!(
+			AppState::preview_sample(Tab::Home, ThemePreference::System, "ja-JP")
+				.settings
+				.file
+				.is_none()
+		);
 	}
 
 	#[test]
@@ -2604,7 +2970,14 @@ mod tests {
 		// どの確認の文にも、名前や日時がきちんと入る。
 		s.profiles = vec![AvatarProfile::parse("x.toml".into(), "title = \"リン\"").unwrap()];
 		s.profiles[0].set_name("モチ");
-		for ask in [Ask::Exit, Ask::PutAway(0), Ask::Changed(0), Ask::Unshuffle, Ask::Broken(0), Ask::Broken(1)] {
+		for ask in [
+			Ask::Exit,
+			Ask::PutAway(0),
+			Ask::Changed(0),
+			Ask::Unshuffle,
+			Ask::Broken(0),
+			Ask::Broken(1),
+		] {
 			let (_, text, _) = crate::ui::pages::question(&s, ask).unwrap();
 			assert!(!text.contains("%{"), "{ask:?}: {text}");
 		}
@@ -2635,7 +3008,10 @@ mod tests {
 		assert_eq!((s.profiles[0].name().as_str(), s.profiles[2].name().as_str()), ("途中", "c"));
 		// 選んでいる間に別の人へ移っても、頼んだ人のモデルが替わる。
 		let (first, before) = (s.profiles[0].id.clone(), s.profiles[2].model().to_string());
-		s.handle_backend_event(BackendEvent::ModelFilePicked { path: "d.vrm".into(), owner: Some(first) });
+		s.handle_backend_event(BackendEvent::ModelFilePicked {
+			path: "d.vrm".into(),
+			owner: Some(first),
+		});
 		assert_eq!((s.profiles[0].model(), s.profiles[2].model()), ("d.vrm", before.as_str()));
 	}
 
@@ -2643,7 +3019,11 @@ mod tests {
 	fn copied_files_do_not_share_an_id() {
 		let dir = tempfile::tempdir().unwrap();
 		for (file, id) in [("a.toml", "x"), ("b.toml", "x"), ("いち.toml", ""), ("に.toml", "")] {
-			std::fs::write(dir.path().join(file), format!("avatar_path = \"a.vrm\"\n[profile]\nid = \"{id}\"\n")).unwrap();
+			std::fs::write(
+				dir.path().join(file),
+				format!("avatar_path = \"a.vrm\"\n[profile]\nid = \"{id}\"\n"),
+			)
+			.unwrap();
 		}
 		let found = load_all_profiles(dir.path()).0;
 		let ids: std::collections::BTreeSet<_> = found.iter().map(|p| p.id.as_str()).collect();
@@ -2680,7 +3060,9 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let mut s = on_disk(dir.path());
 		s.preview_mode = false;
-		let mut on = AppState::preview_sample(Tab::Home, ThemePreference::System, "ja-JP").renderers.remove(0);
+		let mut on = AppState::preview_sample(Tab::Home, ThemePreference::System, "ja-JP")
+			.renderers
+			.remove(0);
 		on.profile_id = s.profiles[0].id.clone();
 		s.handle_backend_event(BackendEvent::RendererUpdate(on));
 		let at = |path: &[&str]| KNOBS.iter().position(|k| k.path == path).unwrap();
@@ -2699,7 +3081,9 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let mut s = on_disk(dir.path());
 		s.preview_mode = false;
-		let mut on = AppState::preview_sample(Tab::Home, ThemePreference::System, "ja-JP").renderers.remove(0);
+		let mut on = AppState::preview_sample(Tab::Home, ThemePreference::System, "ja-JP")
+			.renderers
+			.remove(0);
 		on.profile_id = s.profiles[1].id.clone();
 		s.handle_backend_event(BackendEvent::RendererUpdate(on));
 		s.pending_cmds.clear();
@@ -2720,7 +3104,10 @@ mod tests {
 			id: i as u32 + 1,
 			profile_id: s.profiles[i].id.clone(),
 			profile_name: s.profiles[i].name(),
-			live: Live { taken_keys: taken.iter().map(|k| (*k).into()).collect(), ..Default::default() },
+			live: Live {
+				taken_keys: taken.iter().map(|k| (*k).into()).collect(),
+				..Default::default()
+			},
 			..Default::default()
 		};
 		s.selected_profile = 0;
@@ -2729,12 +3116,20 @@ mod tests {
 		// 移した時は、どこから外れたかを言う。
 		s.listening = Some(stars.clone());
 		s.heard(&key("f7"));
-		assert_eq!(s.status_banner.as_deref(), Some("f7 に割り当てました。「ハート」からは外しました。"));
+		assert_eq!(
+			s.status_banner.as_deref(),
+			Some("f7 に割り当てました。「ハート」からは外しました。")
+		);
 		// 舞台に2人いて、同じキー。
 		keys::assign(&mut s.profiles[1], &hearts, &key("F7"));
 		s.renderers = vec![on(&s, 0, &["f7"]), on(&s, 1, &[])];
 		let other = s.profiles[1].name();
-		assert_eq!(s.key_troubles(), [format!("f7 は舞台にいる {other} にも割り当てられています。現在は {other} だけが反応します。")]);
+		assert_eq!(
+			s.key_troubles(),
+			[format!(
+				"f7 は舞台にいる {other} にも割り当てられています。現在は {other} だけが反応します。"
+			)]
+		);
 		s.renderers = vec![on(&s, 0, &["f7"])];
 		assert!(s.key_troubles()[0].contains("Windows またはほかのアプリが使用中です"));
 		s.renderers = vec![on(&s, 0, &[])];
@@ -2747,7 +3142,13 @@ mod tests {
 		s.settings.renderer_close_hotkey = "None".into();
 		s.profiles[0] = AvatarProfile::parse(dir.path().join("c.toml"), text).unwrap();
 		let told = s.key_troubles();
-		assert!(told.len() == 2 && told[0].contains("（ハート・星）") && told[0].contains("「ハート」だけ") && told[1].contains("Hyper + Q を認識できません"), "{told:?}");
+		assert!(
+			told.len() == 2
+				&& told[0].contains("（ハート・星）")
+				&& told[0].contains("「ハート」だけ")
+				&& told[1].contains("Hyper + Q を認識できません"),
+			"{told:?}"
+		);
 	}
 
 	#[test]
@@ -2768,13 +3169,38 @@ mod tests {
 		let mut s = on_disk(dir.path());
 		s.peers_file = dir.path().join("peers.json");
 		let of = |part, from: &str| Source { part, from: from.into() };
-		let sources = vec![of(Part::Body, "un-motion-core"), of(Part::Face, "vmc"), of(Part::Hands, "un-motion-core"), of(Part::Other, "x")];
-		let r = RendererSnapshot { id: 1, profile_id: s.profiles[0].id.clone(), live: Live { sources, ..Default::default() }, ..Default::default() };
+		let sources = vec![
+			of(Part::Body, "un-motion-core"),
+			of(Part::Face, "vmc"),
+			of(Part::Hands, "un-motion-core"),
+			of(Part::Other, "x"),
+		];
+		let r = RendererSnapshot {
+			id: 1,
+			profile_id: s.profiles[0].id.clone(),
+			live: Live {
+				sources,
+				..Default::default()
+			},
+			..Default::default()
+		};
 		assert_eq!(s.motion_sources(&r), ["体・手: U.N. Motion", "顔: ほかのアプリ（VMC）"]);
 		s.apply(Action::TryDevices(1));
-		assert!(matches!(s.pending_cmds.pop(), Some(BackendCmd::SendControl { id: 1, command: RendererCommand::TryInputDevices })));
+		assert!(matches!(
+			s.pending_cmds.pop(),
+			Some(BackendCmd::SendControl {
+				id: 1,
+				command: RendererCommand::TryInputDevices
+			})
+		));
 		s.apply(Action::ResetPose(1));
-		assert!(matches!(s.pending_cmds[..], [BackendCmd::SendControl { id: 1, command: RendererCommand::ResetPose }]));
+		assert!(matches!(
+			s.pending_cmds[..],
+			[BackendCmd::SendControl {
+				id: 1,
+				command: RendererCommand::ResetPose
+			}]
+		));
 	}
 
 	#[test]
@@ -2784,9 +3210,18 @@ mod tests {
 		let id = s.profiles[0].id.clone();
 		for (uptime_secs, code, called) in [(5, Some(1), false), (600, Some(0), false), (600, Some(1), true), (600, None, true)] {
 			s.pending_cmds.clear();
-			s.renderers = vec![RendererSnapshot { id: 1, profile_id: id.clone(), uptime_secs, ..Default::default() }];
+			s.renderers = vec![RendererSnapshot {
+				id: 1,
+				profile_id: id.clone(),
+				uptime_secs,
+				..Default::default()
+			}];
 			s.handle_backend_event(BackendEvent::RendererExited { id: 1, code });
-			assert_eq!(s.pending_cmds.iter().any(|c| matches!(c, BackendCmd::LaunchRenderer { .. })), called, "{uptime_secs} {code:?}");
+			assert_eq!(
+				s.pending_cmds.iter().any(|c| matches!(c, BackendCmd::LaunchRenderer { .. })),
+				called,
+				"{uptime_secs} {code:?}"
+			);
 		}
 	}
 
@@ -2814,16 +3249,28 @@ mod tests {
 		assert!(!format!("{:?}{:?}", s.pending_cmds, s.link).contains("ABCD"));
 
 		let asked = vec![vec!["192.0.2.10:47447".to_string()]];
-		s.handle_backend_event(BackendEvent::LinkChecked { asked: asked.clone(), answer: Err(Step::Refused) });
-		assert_eq!((s.link().unwrap().step, s.profiles[0].motion_host()), (Step::Refused, String::new()));
+		s.handle_backend_event(BackendEvent::LinkChecked {
+			asked: asked.clone(),
+			answer: Err(Step::Refused),
+		});
+		assert_eq!(
+			(s.link().unwrap().step, s.profiles[0].motion_host()),
+			(Step::Refused, String::new())
+		);
 
 		s.apply(Action::JoinPc);
 		type_in(&mut s, FieldId::MotionCode, "0000-1111-2222");
-		s.handle_backend_event(BackendEvent::LinkChecked { asked: asked.clone(), answer: Ok(asked[0].clone()) });
+		s.handle_backend_event(BackendEvent::LinkChecked {
+			asked: asked.clone(),
+			answer: Ok(asked[0].clone()),
+		});
 		assert!(s.profiles[0].motion_host().is_empty(), "an answer for an older code must not count");
 
 		s.apply(Action::JoinPc);
-		s.handle_backend_event(BackendEvent::LinkChecked { asked: asked.clone(), answer: Ok(asked[0].clone()) });
+		s.handle_backend_event(BackendEvent::LinkChecked {
+			asked: asked.clone(),
+			answer: Ok(asked[0].clone()),
+		});
 		assert_eq!(s.profiles[0].motion_host(), asked[0][0]);
 		assert_eq!(Peers::load(&s.peers_file).unwrap(), s.peers);
 		assert_eq!(s.field_value(FieldId::MotionCode), "0000-1111-2222");
@@ -2840,25 +3287,45 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let mut s = on_disk(dir.path());
 		let code = Code::parse("ABCD-EFGH-JKMN").unwrap();
-		s.peers.keep(Peer { name: "STUDIO".into(), address: "192.0.2.10:47447".into(), more: Vec::new(), code: code.clone() });
+		s.peers.keep(Peer {
+			name: "STUDIO".into(),
+			address: "192.0.2.10:47447".into(),
+			more: Vec::new(),
+			code: code.clone(),
+		});
 		s.apply(Action::MotionFrom(true));
 		s.apply(Action::FindPcs);
 		assert!(matches!(s.pending_cmds.last(), Some(BackendCmd::FindPcs)));
-		let sender = |name: &str, at: &str| un_avatar_zenoh::lan::Found { name: Some(name.into()), addresses: vec![at.parse().unwrap()] };
+		let sender = |name: &str, at: &str| un_avatar_zenoh::lan::Found {
+			name: Some(name.into()),
+			addresses: vec![at.parse().unwrap()],
+		};
 		// 入力が2つの U.N. Motion は、同じ名前で2つ見つかる。
-		let found = crate::link::gather(vec![sender("LAPTOP", "192.0.2.5:47447"), sender("STUDIO", "192.0.2.99:47448"), sender("STUDIO", "192.0.2.99:47447")]);
+		let found = crate::link::gather(vec![
+			sender("LAPTOP", "192.0.2.5:47447"),
+			sender("STUDIO", "192.0.2.99:47448"),
+			sender("STUDIO", "192.0.2.99:47447"),
+		]);
 		assert_eq!(found.len(), 2);
 		s.handle_backend_event(BackendEvent::PcsFound(Some(found)));
 		s.pending_cmds.clear();
 		s.apply(Action::PickPc(0));
 		assert!(s.pending_cmds.is_empty() && s.field_value(FieldId::MotionCode).is_empty());
 		s.apply(Action::PickPc(1));
-		assert!(matches!(&s.pending_cmds[..], [BackendCmd::CheckLink { senders, code: sent }] if senders.concat() == ["192.0.2.99:47447", "192.0.2.99:47448"] && *sent == code));
+		assert!(
+			matches!(&s.pending_cmds[..], [BackendCmd::CheckLink { senders, code: sent }] if senders.concat() == ["192.0.2.99:47447", "192.0.2.99:47448"] && *sent == code)
+		);
 		s.peers_file = dir.path().join("peers.json");
 		let senders = s.link().unwrap().senders;
-		s.handle_backend_event(BackendEvent::LinkChecked { asked: senders.clone(), answer: Ok(senders.concat()) });
+		s.handle_backend_event(BackendEvent::LinkChecked {
+			asked: senders.clone(),
+			answer: Ok(senders.concat()),
+		});
 		let kept = Peers::load(&s.peers_file).unwrap();
-		assert_eq!((s.profiles[0].motion_host(), &kept.at("192.0.2.99:47447").unwrap().more), (senders[0][0].clone(), &senders[1]));
+		assert_eq!(
+			(s.profiles[0].motion_host(), &kept.at("192.0.2.99:47447").unwrap().more),
+			(senders[0][0].clone(), &senders[1])
+		);
 	}
 
 	#[test]
