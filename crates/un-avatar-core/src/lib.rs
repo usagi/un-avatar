@@ -833,6 +833,9 @@ pub struct UnaAccessoryLoop {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UnaRuntimeState {
+	/// Original triangle indices for reversible clothing cuts, keyed by mesh and primitive.
+	#[serde(skip)]
+	pub garment_indices: BTreeMap<(usize, usize), Option<Vec<u32>>>,
     #[serde(skip)]
     pub fitting: fitting::RuntimeFit,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]

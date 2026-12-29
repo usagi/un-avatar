@@ -8612,22 +8612,26 @@ fn collect_modular_avatar_vertex_filter_delete_groups(
 
 fn modular_avatar_blend_shape_filter_mask(primitive: &UnaMeshBuffers, shapes: &[String], threshold: f32) -> Vec<bool> {
 	let mut mask = vec![false; primitive.positions.len()];
-	let threshold_sq = threshold * threshold;
 	for shape in shapes {
-		let Some(shape_index) = primitive.morph_target_names.iter().position(|name| name == shape) else {
-			continue;
-		};
-		let Some(target) = primitive.morph_targets.get(shape_index) else {
-			continue;
-		};
-		for (index, delta) in target.position_deltas.iter().enumerate().take(mask.len()) {
-			let len_sq = delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
-			if len_sq > threshold_sq {
-				mask[index] = true;
-			}
-		}
+		mark_shape_vertices(primitive, shape, threshold, &mut mask);
 	}
 	mask
+}
+
+fn mark_shape_vertices(primitive: &UnaMeshBuffers, shape: &str, threshold: f32, mask: &mut [bool]) {
+	let threshold_sq = threshold * threshold;
+	let Some(shape_index) = primitive.morph_target_names.iter().position(|name| name == shape) else {
+		return;
+	};
+	let Some(target) = primitive.morph_targets.get(shape_index) else {
+		return;
+	};
+	for (index, delta) in target.position_deltas.iter().enumerate().take(mask.len()) {
+		let len_sq = delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
+		if len_sq > threshold_sq {
+			mask[index] = true;
+		}
+	}
 }
 
 fn modular_avatar_axis_filter_mask(primitive: &UnaMeshBuffers, center: [f32; 3], axis: [f32; 3]) -> Vec<bool> {
@@ -9563,6 +9567,7 @@ pub fn apply_unavatar_wardrobe_set(document: &mut UnaDocument, set_id: &str) -> 
 	document.runtime_model_mut().set_active_asset_groups(active_asset_groups);
 	animator_toggle::apply(document);
 	apply_unavatar_props(document);
+	refresh_garment_cuts(document);
 	report.active_asset_groups = document.runtime_model().active_asset_groups().to_vec();
 	let step_started = Instant::now();
 	refresh_wardrobe_apply_report_scoped_assets(document, &mut report);
@@ -9617,11 +9622,67 @@ fn apply_unavatar_base_wardrobe(scene: &mut UnaSceneSnapshot, unavatar: &UnaUnav
 
 mod dress_visibility;
 
+/// Restore only the index buffers affected by the previous outfit. The baseline
+/// already includes permanent cuts. No vertices or morph targets are discarded.
+fn refresh_garment_cuts(document: &mut UnaDocument) {
+	let Some(scene) = document.scene.as_mut() else { return };
+	let original = &mut document.runtime_state.garment_indices;
+	for ((mesh, part), indices) in std::mem::take(original) {
+		if let Some(p) = scene.meshes.get_mut(mesh).and_then(|m| m.get_mut(part)) {
+			p.indices = indices;
+		}
+	}
+	let Some(u) = document.unavatar.as_ref() else { return };
+	let Some(components) = u.source.pointer("/modularAvatar/components").and_then(Value::as_array) else { return };
+	let mut active = components
+		.iter()
+		.filter(|c| c.get(dress_visibility::GARMENTS).is_some() && !dress_visibility::removed(scene, c))
+		.peekable();
+	if active.peek().is_none() {
+		return;
+	}
+	let ids = scene_node_ids(scene);
+	let registry = unavatar_node_registry_paths(Some(u));
+	let paths = scene_node_paths(scene);
+	let normalized = scene_node_normalized_paths(scene);
+	let resolve = |r: &Value| modular_avatar_reference_index(r, &ids, &registry, &paths, &normalized);
+	let mut cuts = BTreeMap::<usize, Vec<(String, f32)>>::new();
+	for c in active {
+		if !modular_avatar_component_target_ref(c).and_then(resolve).is_some_and(|i| scene.effective_node_visible(i)) {
+			continue;
+		}
+		let threshold = modular_avatar_component_f32(c, &["Threshold", "threshold", "m_threshold"]).unwrap_or(0.01);
+		for shape in c.pointer("/fields/Shapes").and_then(Value::as_array).into_iter().flatten() {
+			if shape["ChangeType"] != "Delete" {
+				continue;
+			}
+			let Some(node) = modular_avatar_shape_object_ref(shape).and_then(resolve) else { continue };
+			let Some(name) = modular_avatar_shape_name(shape) else { continue };
+			cuts.entry(node).or_default().push((name, threshold));
+		}
+	}
+	for (node, shapes) in cuts {
+		let Some(mesh) = ensure_unique_mesh_for_node(scene, node) else { continue };
+		for (part, p) in scene.meshes[mesh].iter_mut().enumerate() {
+			let mut mask = vec![false; p.positions.len()];
+			for (name, threshold) in &shapes {
+				mark_shape_vertices(p, name, *threshold, &mut mask);
+			}
+			if mask.iter().any(|&v| v) {
+				let indices = p.indices.clone();
+				if filter_mesh_primitive_triangles_by_vertex_mask(p, &mask) > 0 {
+					original.insert((mesh, part), indices);
+				}
+			}
+		}
+	}
+}
+
 /// もう消した所を、形を縮めて隠し直さないための印。
 const CUT_MARK: &str = "UN_cut";
 
 /// 初めの姿で見えている物の Shape Changer が消す所を、メッシュから取り除く。
-/// 隠れている物の分は残し、それを着た時に形を縮めて隠す。
+/// 着脱できる服の分は残し、衣装が決まってから refresh_garment_cuts で面を出し入れする。
 fn cut_shapes_of_visible_changers(scene: &mut UnaSceneSnapshot, unavatar: &mut UnaUnavatarExtension, report: &mut ImportReport) {
 	let node_ids = scene_node_ids(scene);
 	let registry_paths = unavatar_node_registry_paths(Some(unavatar));
@@ -13605,6 +13666,7 @@ impl AvatarImporter for GltfImporter {
 		accessory_loop::initialize(&mut document);
 		animator_toggle::initialize(&mut document);
 		animator_toggle::apply(&mut document);
+		refresh_garment_cuts(&mut document);
 		Ok(ImportResult { document, report })
 	}
 }
@@ -23533,9 +23595,13 @@ mod tests {
 		apply_unavatar_base_wardrobe(scene, u, &mut report);
 		cut_shapes_of_visible_changers(scene, u, &mut report);
 		assert_eq!(scene.meshes[0][0].indices.as_deref(), Some(&[0, 1, 2][..]));
-		for (id, w) in [("dress:replacement", 0.), ("base", 1.), ("dress:replacement", 0.)] {
+		refresh_garment_cuts(&mut doc);
+		assert_eq!(doc.scene.as_ref().unwrap().meshes[0][0].indices.as_deref(), Some(&[][..]));
+		for (id, w) in [("dress:replacement", 0.), ("base", 1.), ("base", 1.), ("dress:replacement", 0.)] {
 			apply_unavatar_wardrobe_set(&mut doc, id).unwrap();
 			assert_eq!(blend_shape_weight(doc.scene.as_ref().unwrap(), 1, "Big"), Some(w));
+			let expected: &[u32] = if id == "base" { &[] } else { &[0, 1, 2] };
+			assert_eq!(doc.scene.as_ref().unwrap().meshes[0][0].indices.as_deref(), Some(expected));
 		}
 	}
 

@@ -41,7 +41,7 @@ alt = { ja = "U.N. Avatar アイコン", en = "U.N. Avatar icon" }
 [[media]]
 role = "screenshot"
 path = "docs/images/manual-home.png"
-sha256 = "1e68b192fc4f03ecdc633878ed5c921761739df189f185147c2c1ccc9458ce5b"
+sha256 = "0ecc62cd2a47a6714611b2a5b5f45995257179e4b8a3c69d11dde2cad43153dd"
 credit = "Copyright (c) USAGI.NETWORK / U.N. Avatar Contributors. Dr.USAGI 2027, Nocturne Regalia. Outfit thumbnail: Field Drape by CYCR (Cyber Critter)"
 license = "U.N. Avatar permits UNPM to retrieve, cache and display scaled copies and the official USAGI.NETWORK website to reproduce and scale this image."
 usage = ["unpm-cache-display-resize", "official-web-republish-resize"]
