@@ -2,6 +2,16 @@
 
 U.N. Avatar の配布物に同梱する第三者コンポーネント、および互換性検証のために参照する第三者プロジェクトのライセンス表示をまとめる。リリースパッケージでは、この文書または同等内容を `LICENSES/` に含める。
 
+## Optional video playback / 動画再生用の任意ツール
+
+FFmpeg is a separate executable, not part of the U.N. Avatar package or its MIT license.
+On Windows x64 the user may opt in to a direct download from [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-11-30-12-45).
+The selected build ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-9.1 reports GNU LGPL v3 or later.
+Its original LICENSE.txt is stored next to ffmpeg.exe. See [FFmpeg](https://ffmpeg.org/legal.html) and [build sources](https://github.com/FFmpeg-Builds/FFmpeg-Builds).
+A user-supplied executable may have different terms.
+
+FFmpeg は UNA の配布物には含まれません。Windows x64 の動画再生用に利用者が取得を選んだ場合、上記の配布元から直接取得します。専用版のライセンスは GNU LGPL v3 以降で、原文は実行ファイルと同じフォルダーに保存します。利用者が別途用意した版はその版の条件に従います。
+
 ## Reference Implementations
 
 U.N. Avatar の toon rendering / UNToon / Wardrobe 実装は Rust / wgpu / WGSL / Unity Exporter で独立実装する。ただし、互換性検証、shader behavior、avatar assembly behavior の理解、必要な範囲での移植にあたり、次の MIT licensed project を参考実装として扱う。

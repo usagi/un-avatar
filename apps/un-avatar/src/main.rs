@@ -145,6 +145,58 @@ fn save_rgb_png(path: &Path, pixels: &[u32], width: usize, height: usize) -> Res
 	Ok(())
 }
 
+/// Replay two transparent Renderer captures through the actual stage without loading a profile.
+#[test]
+fn release_stage_replay() {
+	let Some(dir) = std::env::var_os("UNA_RELEASE_STAGE").map(PathBuf::from) else { return };
+	let looks: Vec<_> = ["base", "dress"].into_iter().map(|id| {
+		let rgba = image::open(dir.join(format!("{id}.png"))).unwrap().to_rgba8();
+		// Match PreviewImage::crop in the Renderer. A full transparent canvas would lift the feet off the stage.
+		let canvas = rgba.dimensions();
+		let (mut left, mut top) = canvas;
+		let (mut right, mut bottom) = (0, 0);
+		for (x, y, _) in rgba.enumerate_pixels().filter(|(_, _, p)| p[3] > 3) {
+			left = left.min(x);
+			top = top.min(y);
+			right = right.max(x + 1);
+			bottom = bottom.max(y + 1);
+		}
+		assert!(right > left && bottom > top, "empty Renderer capture: {id}");
+		let size = (right - left, bottom - top);
+		let rgba = image::imageops::crop_imm(&rgba, left, top, size.0, size.1).to_image().into_raw();
+		let picture = picture::Picture { canvas, origin: (left, top), size, rgba };
+		wardrobe::Look { id: id.into(), picture, worn: true }
+	}).collect();
+	let mut fonts = load_font_set().unwrap();
+	let (w, h) = (1440, 960);
+	let mut buf = vec![0u32; w * h];
+	for (locale, lang) in [("ja-JP", "ja"), ("en-US", "en")] {
+		for look in &looks {
+			let mut s = AppState::preview_sample(Tab::Home, ThemePreference::AnnularEclipse, locale);
+			s.profiles.truncate(1);
+			s.profiles[0].set_name("Dr.USAGI");
+			s.profiles[0].set(&["avatar_path"], "models/stage.unavatar");
+			s.renderers.truncate(1);
+			let r = &mut s.renderers[0];
+			r.profile_name = "Dr.USAGI".into();
+			r.live.outfits = vec![("base".into(), String::new()), ("dress".into(), "Field Drape".into())];
+			r.live.outfit = Some(look.id.clone());
+			r.live.dials.clear();
+			r.live.faces.clear();
+			s.stage.looks.insert(r.profile_id.clone(), looks.clone());
+			s.stage.actors.entry(r.id).or_default().show(look.picture.clone());
+			ui::render(&mut buf, w, h, 1.0, &mut fonts, &s);
+			save_rgb_png(&dir.join(format!("stage-{}-{lang}.png", look.id)), &buf, w, h).unwrap();
+			if look.id == "base" {
+				s.tab = Tab::Avatars;
+				s.section = knobs::Section::Look;
+				ui::render(&mut buf, w, h, 1.0, &mut fonts, &s);
+				save_rgb_png(&dir.join(format!("look-{lang}.png")), &buf, w, h).unwrap();
+			}
+		}
+	}
+}
+
 /// 画面の見本を画像にする。説明書や見た目の確認に使う。
 fn render_screens(out_dir: &Path, shots: &[(&str, Tab, ThemePreference, &str, fn(&mut AppState))]) -> Result<(), String> {
 	let mut fonts = load_font_set()?;

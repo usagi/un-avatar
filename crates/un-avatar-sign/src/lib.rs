@@ -6,6 +6,8 @@ use std::{
 	sync::Arc,
 	time::Duration,
 };
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod decoder;
 mod video;
 pub use video::available;
 

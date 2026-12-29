@@ -6864,6 +6864,9 @@ name = "un-avatar-sign"
 version = "3.0.0-beta.2"
 dependencies = [
  "image",
+ "sha2",
+ "tempfile",
+ "zip 2.4.2",
 ]
 
 [[package]]

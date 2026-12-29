@@ -5,6 +5,14 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+install = ["dep:tempfile", "dep:zip"]
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+sha2 = "0.10"
+tempfile = { version = "3.27", optional = true }
+zip = { version = "2", default-features = false, features = ["deflate"], optional = true }
+
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png","gif","webp"] }
 

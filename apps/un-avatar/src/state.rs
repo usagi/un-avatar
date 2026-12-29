@@ -1566,7 +1566,11 @@ impl AppState {
 			}
 			Action::PickSign => {
 				if let Some(p) = self.current_profile() {
-					self.pending_cmds.push(BackendCmd::BrowseSign(p.id.clone()));
+					self.pending_cmds.push(BackendCmd::BrowseSign {
+						owner: p.id.clone(),
+						prompt: self.tr(Msg::FxInstall).into(),
+						progress: self.tr(Msg::FxDownload).into(),
+					});
 				}
 			}
 			Action::WaitSign => self.edit(Some(Group::WardrobeFx), |p| {
@@ -2375,7 +2379,15 @@ impl AppState {
 					p.add_outfits(&files);
 				}
 			}
+			BackendEvent::DecoderReady => {
+				if self.status_banner.as_deref() == Some(self.tr(Msg::FxDownload)) {
+					self.status_banner = None;
+				}
+			}
 			BackendEvent::MissingDecoder(owner) => {
+				if self.status_banner.as_deref() == Some(self.tr(Msg::FxDownload)) {
+					self.status_banner = None;
+				}
 				if self.current_profile().is_some_and(|p| p.id == owner) {
 					self.say(Msg::FxDecoder);
 				}

@@ -54,6 +54,7 @@ pub enum BackendEvent {
 	MotionsPicked(String, Vec<PathBuf>),
 	SignPicked(String, Option<(String, bool, bool)>),
 	MissingDecoder(String),
+	DecoderReady,
 	/// 着付け係の返事。何番目の頼みの分か。
 	Dress { turn: u64, done: crate::dresser::Done },
 	/// 舞台に立つ1人の、いまの姿が届いた。
@@ -158,7 +159,11 @@ pub enum BackendCmd {
 		initial_dir: Option<PathBuf>,
 	},
 	/// ポーズやダンスの `.vrma` を選んでもらう。
-	BrowseSign(String),
+	BrowseSign {
+		owner: String,
+		prompt: String,
+		progress: String,
+	},
 	BrowseMotions {
 		profile_id: String,
 		initial_dir: Option<PathBuf>,
@@ -1045,7 +1050,7 @@ fn run_backend(rx: mpsc::Receiver<BackendCmd>, proxy: EventLoopProxy<AppEvent>) 
 					}
 				});
 			}
-			Ok(BackendCmd::BrowseSign(owner)) => {
+			Ok(BackendCmd::BrowseSign { owner, prompt, progress }) => {
 				let reply = proxy.clone();
 				std::thread::spawn(move || {
 					if let Some(path) = rfd::FileDialog::new()
@@ -1060,8 +1065,30 @@ fn run_backend(rx: mpsc::Receiver<BackendCmd>, proxy: EventLoopProxy<AppEvent>) 
 							.is_some_and(|e| e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("webm"))
 							&& !un_avatar_sign::available()
 						{
-							emit(&reply, BackendEvent::MissingDecoder(owner));
-							return;
+							#[cfg(all(windows, target_arch = "x86_64"))]
+							{
+								let answer = rfd::MessageDialog::new()
+									.set_title("U.N. Avatar · FFmpeg")
+									.set_description(prompt)
+									.set_buttons(rfd::MessageButtons::OkCancel)
+									.show();
+								if answer != rfd::MessageDialogResult::Ok {
+									return;
+								}
+								emit(&reply, BackendEvent::Toast(progress));
+								if let Err(e) = un_avatar_sign::decoder::install() {
+									eprintln!("FFmpeg setup: {e}");
+									emit(&reply, BackendEvent::MissingDecoder(owner));
+									return;
+								}
+								emit(&reply, BackendEvent::DecoderReady);
+							}
+							#[cfg(not(all(windows, target_arch = "x86_64")))]
+							{
+								let _ = (prompt, progress);
+								emit(&reply, BackendEvent::MissingDecoder(owner));
+								return;
+							}
 						}
 						let valid = un_avatar_sign::load(&path, false, 100)
 							.ok()

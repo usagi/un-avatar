@@ -6,6 +6,10 @@ use std::{
 };
 
 fn program() -> Option<std::path::PathBuf> {
+	#[cfg(all(windows, target_arch = "x86_64"))]
+	if let Some(path) = crate::decoder::installed() {
+		return Some(path);
+	}
 	let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
 	std::env::split_paths(&std::env::var_os("PATH")?)
 		.filter(|p| p.is_absolute())
@@ -15,8 +19,8 @@ fn program() -> Option<std::path::PathBuf> {
 pub fn available() -> bool {
 	program().is_some()
 }
-fn run(path: &Path, ext: &str, audio: bool, cap: usize) -> Result<Vec<u8>, String> {
-	let mut cmd = Command::new(program().ok_or("FFmpeg not found")?);
+fn run(program: &Path, path: &Path, ext: &str, audio: bool, cap: usize) -> Result<Vec<u8>, String> {
+	let mut cmd = Command::new(program);
 	#[cfg(windows)]
 	{
 		use std::os::windows::process::CommandExt;
@@ -98,7 +102,8 @@ fn run(path: &Path, ext: &str, audio: bool, cap: usize) -> Result<Vec<u8>, Strin
 }
 pub(super) fn decode(clip: &mut Clip, path: &Path, ext: &str) -> Result<(), String> {
 	const SIZE: usize = 320 * 320 * 4;
-	let frames = run(path, ext, false, SIZE * 240)?;
+	let program = program().ok_or("FFmpeg not found")?;
+	let frames = run(&program, path, ext, false, SIZE * 240)?;
 	if frames.is_empty() || frames.len() % SIZE != 0 {
 		return Err("invalid video".into());
 	}
@@ -109,7 +114,7 @@ pub(super) fn decode(clip: &mut Clip, path: &Path, ext: &str) -> Result<(), Stri
 		)?;
 	}
 	drop(frames);
-	let pcm = run(path, ext, true, 48000 * 8 * 10)?;
+	let pcm = run(&program, path, ext, true, 48000 * 8 * 10)?;
 	clip.audio = Arc::new(
 		pcm.chunks_exact(4)
 			.map(|b| f32::from_le_bytes(b.try_into().unwrap()).clamp(-1., 1.))
