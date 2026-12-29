@@ -210,6 +210,96 @@ impl Space {
 	}
 }
 
+/// Test both directions on each axis. An open sole or a nearby surface alone
+/// must not score like a point surrounded by footwear.
+fn enclosure(p: Vec3, triangles: &[[Vec3; 3]]) -> u32 {
+	let mut mask = 0u8;
+	for &[a, b, c] in triangles {
+		let e = b - a;
+		let f = c - a;
+		let n = e.cross(f);
+		let u = (p - a).cross(f);
+		let v = e.cross(p - a);
+		for axis in 0..3 {
+			let det = n[axis];
+			if det.abs() < 1e-10 {
+				continue;
+			}
+			let (s, t) = (u[axis] / det, v[axis] / det);
+			if s >= 0. && t >= 0. && s + t <= 1. {
+				let distance = n.dot(a - p) / det;
+				if distance.abs() < 0.16 {
+					mask |= 1 << (2 * axis + usize::from(distance > 0.));
+				}
+			}
+		}
+		if mask == 63 {
+			break;
+		}
+	}
+	mask.count_ones()
+}
+
+/// Only consider local changes of pose. A collapse of the foot would also
+/// improve containment, but leaves holes at the opening of the shoe.
+fn fit_foot<'a>(mesh: &'a Mesh, points: &[Vec3], transform: Mat4, feet: &[usize], triangles: &[[Vec3; 3]]) -> Option<&'a str> {
+	if feet.len() < 32 || triangles.is_empty() {
+		return None;
+	}
+	let score = |delta: &[Vec3]| {
+		let samples = feet.iter().step_by(feet.len().div_ceil(128));
+		let count = samples.len();
+		samples
+			.map(|&i| {
+				enclosure(
+					points[i] + delta.get(i).map_or(Vec3::ZERO, |d| transform.transform_vector3(*d)),
+					triangles,
+				)
+			})
+			.sum::<u32>() as f32
+			/ (6 * count) as f32
+	};
+	let baseline = score(&[]);
+	if baseline > 0.75 {
+		return None;
+	}
+	let mut best = baseline + 0.20;
+	let mut result = None;
+	for shape in &mesh.shapes {
+		let ds = &shape.positions;
+		if ds.len() != points.len() {
+			continue;
+		}
+		let energy = |i: usize| ds[i].length_squared();
+		let local = feet.iter().map(|&i| energy(i)).sum::<f32>();
+		if local < 0.000025 * feet.len() as f32 || local < 0.9 * (0..ds.len()).map(energy).sum::<f32>() {
+			continue;
+		}
+		let mut before = 0.;
+		let mut after = 0.;
+		for tri in mesh.submeshes.iter().flat_map(|s| s.chunks_exact(3)) {
+			let [i, j, k] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+			if [i, j, k].iter().any(|&i| i >= points.len() || energy(i) < 1e-6) {
+				continue;
+			}
+			let area = |a: Vec3, b: Vec3, c: Vec3| (b - a).cross(c - a).length();
+			before += area(points[i], points[j], points[k]);
+			let at = |v| points[v] + transform.transform_vector3(ds[v]);
+			after += area(at(i), at(j), at(k));
+		}
+		if before <= 0. || !(0.8..=1.2).contains(&(after / before)) {
+			continue;
+		}
+		let value = score(ds);
+
+		if value > best && value >= 0.75 {
+			best = value;
+			result = Some(shape.name.as_str());
+		}
+	}
+	result
+}
+
 /// How much of a mesh is in each region, adding up to at most 1.
 type Spread = HashMap<String, f32>;
 
@@ -318,6 +408,7 @@ pub fn plan(library: &mut Library, avatar: &str, outfits: &[&str], mixes: &[Set]
 	let face = payload::descriptor(&scene).and_then(|c| scene.node(c, c.body.get("VisemeSkinnedMesh")));
 	let (mut parts, mut spreads, mut all, mut moved) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
 	// Where the parts are, and the skin of each region.
+	let mut feet = Vec::new();
 	let (mut spots, mut skin) = (Vec::new(), HashMap::<String, Vec<Vec3>>::new());
 	for c in scene.components.iter().filter(|c| c.node < base && seen(c)) {
 		let name = scene.nodes[c.node].name.clone();
@@ -346,11 +437,18 @@ pub fn plan(library: &mut Library, avatar: &str, outfits: &[&str], mixes: &[Set]
 			&& let Some(mesh) = mesh_of(&scene, c).and_then(|k| meshes.get(&k))
 		{
 			let nodes = bone_nodes(&scene, c, mesh);
-			for (p, (j, w)) in at.iter().zip(mesh.joints.iter().zip(&mesh.weights)) {
+			let mut foot = Vec::new();
+			for (i, (p, (j, w))) in at.iter().zip(mesh.joints.iter().zip(&mesh.weights)).enumerate() {
 				let most = (1..4).fold(0, |m, i| if w[i] > w[m] { i } else { m });
 				if let Some(r) = nodes.get(j[most] as usize).copied().flatten().and_then(|n| place[n].clone()) {
+					if r == "Foot" {
+						foot.push(i);
+					}
 					skin.entry(r).or_default().push(*p);
 				}
+			}
+			if foot.len() >= 32 && !mesh.shapes.is_empty() {
+				feet.push((c, mesh, spots.len(), foot));
 			}
 		}
 		spots.push(at);
@@ -380,7 +478,13 @@ pub fn plan(library: &mut Library, avatar: &str, outfits: &[&str], mixes: &[Set]
 		let mut places = shares.into_iter().filter(|(_, share)| *share >= 0.25).collect::<Vec<_>>();
 		places.sort_by(|a, b| b.1.total_cmp(&a.1));
 		let name = scene.nodes[c.node].name.clone();
-		brought.push((o, path.clone(), kind(&name), points(c)));
+		brought.push((
+			o,
+			path.clone(),
+			kind(&name),
+			points(c),
+			mesh_of(&scene, c).and_then(|k| meshes.get(&k)),
+		));
 		pieces[o].push(Piece {
 			path,
 			name,
@@ -399,13 +503,31 @@ pub fn plan(library: &mut Library, avatar: &str, outfits: &[&str], mixes: &[Set]
 			.filter(|(o, path, ..)| set.outfits.contains(o) && !set.off.iter().any(|(p, off)| p == o && off == path));
 		let (mut space, mut kinds) = (Space::default(), Vec::new());
 		let mut each = set.outfits.iter().map(|o| (*o, Space::default())).collect::<BTreeMap<_, _>>();
-		for (o, _, kind, points) in worn {
+		let mut triangles = Vec::new();
+		let ceiling = feet
+			.iter()
+			.flat_map(|(_, _, i, vs)| vs.iter().map(|&v| spots[*i][v].y))
+			.fold(f32::NEG_INFINITY, f32::max)
+			+ 0.05;
+		for (o, _, kind, points, mesh) in worn {
 			kinds.push(*kind);
 			if let Some(own) = each.get_mut(o) {
 				points.iter().for_each(|p| own.add(*p));
 			}
 			if matches!(kind, Kind::Clothes | Kind::Underwear) {
 				points.iter().for_each(|p| space.add(*p));
+				if let Some(mesh) = mesh
+					&& !feet.is_empty()
+				{
+					for t in mesh.submeshes.iter().flat_map(|s| s.chunks_exact(3)) {
+						if let (Some(&a), Some(&b), Some(&c)) =
+							(points.get(t[0] as usize), points.get(t[1] as usize), points.get(t[2] as usize))
+							&& a.y.min(b.y).min(c.y) < ceiling
+						{
+							triangles.push([a, b, c]);
+						}
+					}
+				}
 			}
 		}
 		let covered = skin.iter().filter(|(_, points)| space.share(points.iter()) >= 0.4);
@@ -468,6 +590,24 @@ pub fn plan(library: &mut Library, avatar: &str, outfits: &[&str], mixes: &[Set]
 				.map(|(node, name)| (scene.path(*node), name.clone()))
 				.collect();
 		}
+		for (c, mesh, idx, vertices) in &feet {
+			let path = scene.path(c.node);
+			// Replacing a combined leg/foot mask can expose toes. Never retain
+			// the entire mask just to fit shoes: it can also remove the knee.
+			let released = all.iter().zip(&moved).any(|(shape, regions)| {
+				shape.path == path
+					&& regions.get("Foot").is_some_and(|v| *v >= SOME && *v <= 1.0 - SOME)
+					&& set.shapes.iter().any(|(p, k, v)| *p == path && *k == shape.name && *v == 0.)
+			});
+			if !released {
+				continue;
+			}
+			if let Some(key) = fit_foot(mesh, &spots[*idx], world[c.node], vertices, &triangles)
+				&& !set.shapes.iter().any(|(p, k, _)| *p == path && k == key)
+			{
+				set.shapes.push((path, key.to_owned(), 100.));
+			}
+		}
 		sets.push(set);
 	}
 	Ok(Plan {
@@ -483,6 +623,44 @@ pub fn plan(library: &mut Library, avatar: &str, outfits: &[&str], mixes: &[Set]
 #[cfg(test)]
 mod tests {
 	use super::*;
+	#[test]
+	fn foot_pose_must_improve_coverage_without_collapsing_the_surface() {
+		let mut shell = Vec::new();
+		for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+			let u = Vec3::new(axis.y, axis.z, axis.x);
+			let v = axis.cross(u);
+			for sign in [-1., 1.] {
+				let origin = axis * sign * 0.03;
+				shell.push([origin - 0.1 * (u + v), origin + 0.1 * (u - v), origin + 0.1 * v]);
+			}
+		}
+		let patch = [Vec3::ZERO, Vec3::X * 0.01, Vec3::Z * 0.01];
+		let points: Vec<_> = patch.into_iter().cycle().take(36).map(|p| p + Vec3::Y * 0.06).collect();
+		let mut mesh = Mesh::default();
+		mesh.submeshes.push((0..36).collect());
+		let feet = (0..36).collect::<Vec<_>>();
+		mesh.shapes.push(crate::fbx::Shape {
+			name: "A".into(),
+			positions: points.iter().map(|p| -*p).collect(),
+			..Default::default()
+		});
+		assert_eq!(fit_foot(&mesh, &points, Mat4::IDENTITY, &feet, &shell), None);
+		mesh.shapes.push(crate::fbx::Shape {
+			name: "B".into(),
+			positions: vec![-Vec3::Y * 0.06; 36],
+			..Default::default()
+		});
+		assert_eq!(fit_foot(&mesh, &points, Mat4::IDENTITY, &feet, &shell), Some("B"));
+		assert_eq!(fit_foot(&mesh, &points, Mat4::IDENTITY, &feet, &[]), None);
+	}
+	#[test]
+	fn enclosure_needs_opposing_surfaces() {
+		let panel = [Vec3::new(-0.1, -0.1, 0.03), Vec3::new(0.1, -0.1, 0.03), Vec3::new(0., 0.1, 0.03)];
+		assert_eq!(enclosure(Vec3::ZERO, &[panel, panel]), 1);
+		assert_eq!(enclosure(Vec3::ZERO, &[panel, panel.map(|v| -v)]), 2);
+		assert_eq!(enclosure(Vec3::X, &[panel]), 0);
+		assert_eq!(enclosure(Vec3::ZERO, &[[Vec3::ZERO; 3]]), 0);
+	}
 
 	/// A prefab with one renderer. An outfit also has an object that changes the body, away from what it is for.
 	fn prefab(part: &str, changes: Option<&str>) -> String {

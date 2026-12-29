@@ -312,7 +312,7 @@ impl Dressing {
 		for (guid, set) in self.worn.iter().zip(&plan.sets[1..]) {
 			self.picks.entry(guid.clone()).or_insert_with(|| Pick {
 				hide: set.hide.iter().cloned().collect(),
-				reset: set.shapes.iter().map(|(path, name, _)| (path.clone(), name.clone())).collect(),
+				reset: set.shapes.iter().filter(|s| s.2 == 0.).map(|(path, name, _)| (path.clone(), name.clone())).collect(),
 				// 何も脱がせない物は、服ではなく小物。
 				always: set.hide.is_empty(),
 			});
@@ -464,7 +464,7 @@ impl Dressing {
 		for (path, on) in &mix.hide {
 			if *on { hide.insert(path.clone()) } else { hide.remove(path) };
 		}
-		let mut reset: BTreeSet<_> = set.shapes.iter().map(|(path, name, _)| (path.clone(), name.clone())).collect();
+		let mut reset: BTreeSet<_> = set.shapes.iter().filter(|s| s.2 == 0.).map(|(path, name, _)| (path.clone(), name.clone())).collect();
 		for (path, name, on) in &mix.reset {
 			let key = (path.clone(), name.clone());
 			if *on { reset.insert(key) } else { reset.remove(&key) };
@@ -535,13 +535,27 @@ impl Dressing {
 	fn sets(&self) -> Vec<Set> {
 		let always = |i: &usize| self.picks.get(&self.worn[*i]).is_some_and(|p| p.always);
 		let (kept, own): (Vec<_>, Vec<_>) = (0..self.worn.len()).partition(always);
+		// A suggested pose accompanies the planned resets, never a manually changed fit.
+		let fitted = |index: usize, reset: BTreeSet<(String, String)>| {
+			let plan = self.plan.as_ref().and_then(|p| p.sets.get(index));
+			let mut shapes = Vec::new();
+			if let Some(set) = plan {
+				for (path, key, value) in &set.shapes {
+					if *value > 0. && set.shapes.iter().filter(|s| &s.0 == path && s.2 == 0.).all(|s| reset.contains(&(path.clone(), s.1.clone()))) {
+						shapes.push((path.clone(), key.clone(), *value));
+					}
+				}
+			}
+			shapes.extend(reset.into_iter().map(|(path, name)| (path, name, 0.)));
+			shapes
+		};
 		let set = |name: String, extra: Option<usize>| {
 			let mut outfits: Vec<_> = kept.iter().copied().chain(extra).collect();
 			outfits.sort_unstable();
 			let picks = || outfits.iter().filter_map(|o| self.picks.get(&self.worn[*o]));
 			let hide: BTreeSet<_> = picks().flat_map(|p| &p.hide).cloned().collect();
 			let reset: BTreeSet<_> = picks().flat_map(|p| &p.reset).cloned().collect();
-			Set { name, hide: hide.into_iter().collect(), shapes: reset.into_iter().map(|(path, name)| (path, name, 0.)).collect(), outfits, ..Set::default() }
+			Set { name, hide: hide.into_iter().collect(), shapes: fitted(extra.map_or(0, |i| i + 1), reset), outfits, ..Set::default() }
 		};
 		let title = |i: usize| self.outfit(&self.worn[i]).map(Item::title).unwrap_or_default();
 		let mut out = vec![set("base".into(), None)];
@@ -557,7 +571,7 @@ impl Dressing {
 		for (i, mix) in self.mixes.iter().enumerate() {
 			let pick = self.mix_pick(i).unwrap_or_default();
 			let still = self.plan.as_ref().and_then(|p| p.sets.get(1 + self.worn.len() + i)).map(|s| s.still.clone());
-			let shapes = pick.reset.into_iter().map(|(path, name)| (path, name, 0.)).collect();
+			let shapes = fitted(1 + self.worn.len() + i, pick.reset);
 			let name = apart(&out, mix.name.clone());
 			out.push(Set { name, hide: pick.hide.into_iter().collect(), shapes, still: still.unwrap_or_default(), ..self.mixed(mix) });
 		}
@@ -669,6 +683,20 @@ mod tests {
 
 	fn worn(d: &Dressing, place: Place) -> Vec<(usize, bool)> {
 		d.at_place(d.mix().unwrap(), place)
+	}
+
+	#[test]
+	fn pose_suggestions_survive_single_and_mixed_dressing() {
+		let mut d = Dressing::sample();
+		let mut plan = d.plan.take().unwrap();
+		d.picks.clear();
+		let pose = ("Body".to_owned(), "Pose".to_owned(), 100.);
+		for i in [1,4] { plan.sets[i].shapes.push(pose.clone()); }
+		d.planned(plan);
+		assert!(d.sets()[1].shapes.contains(&pose));
+		assert!(d.sets().last().unwrap().shapes.contains(&pose));
+		d.picks.get_mut(&d.worn[0]).unwrap().reset.clear();
+		assert!(!d.sets()[1].shapes.contains(&pose));
 	}
 
 	#[test]
