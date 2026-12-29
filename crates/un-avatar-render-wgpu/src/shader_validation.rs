@@ -18,6 +18,7 @@ mod tests {
 			"startup_progress_overlay.wgsl",
 			include_str!("../shaders/startup_progress_overlay.wgsl"),
 		);
+		validate_wgsl("wardrobe_fx.wgsl", include_str!("../shaders/wardrobe_fx.wgsl"));
 		validate_wgsl("wardrobe_billboard.wgsl", include_str!("../shaders/wardrobe_billboard.wgsl"));
 		validate_wgsl("contact_shadow.wgsl", include_str!("../shaders/contact_shadow.wgsl"));
 		validate_wgsl("avatar_outline.wgsl", include_str!("../shaders/avatar_outline.wgsl"));

@@ -58,6 +58,12 @@ Add more with **Add an avatar** or **Duplicate**, then call them from **Backstag
 - If it does not open and reports a missing VCRUNTIME140.dll, install the [Visual C++ Redistributable (x64)](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) from Microsoft.
 
 ### Outfits
+
+- Under **Avatars → Basics → Outfit changes**, choose Dissolve (default), Wipe, Crossfade, Slide or No entrance or exit. Your choice takes effect on the next change. Press **Save** to keep it for the next session.
+- **Choose an image or video** replaces the hanger. Keep the file in place. If it cannot be read, the default sign appears. **Use the default** leaves your file intact.
+- PNG, APNG, GIF and WebP support up to 4096 pixels per side and 16 MiB. MP4 and WebM support up to 64 MiB and require a separate FFmpeg installation. Add ffmpeg to PATH and restart the app. Videos play at 24 fps.
+- Use up to 10 seconds for videos and animations, with at most 300 frames for animated images. **Wait for one full play before returning** waits for both the first cycle and the outfit. Only the visuals repeat if changing takes longer.
+- Videos with audio start at 100% volume. Set **Video volume** to 0% to mute. In OBS, capture Renderer application audio separately from the Spout image.
 - The outfits chosen in **Avatars → Dress an avatar** are listed here. For an avatar you changed in Unity, register outfits in **Wardrobe** in the U.N. Avatar Exporter and export it.
 - To add or remove outfits later, press **Avatars → Basics → Change outfits**. You can also [mix pieces of different outfits](vrc-avatar.en.md#take-the-top-and-the-shoes-from-different-outfits) there.
 - Pictures start empty, or as the samples made during export. Once worn, an outfit shows how it looked on stage.

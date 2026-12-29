@@ -31,6 +31,7 @@ pub enum Group {
 	Speed,
 	Window,
 	Video,
+	WardrobeFx,
 	Receive,
 	Walk,
 	Signs,
@@ -277,6 +278,28 @@ pub fn video_on(p: &AvatarProfile) -> bool {
 }
 
 /// いまの設定を、動いているレンダラーに伝える命令。
+pub const FX_STYLE: &[&str] = &["wardrobe", "transition", "effect"];
+pub const FX_WAIT: &[&str] = &["wardrobe", "transition", "wait_for_sign"];
+pub const FX_VOLUME: &[&str] = &["wardrobe", "transition", "sign_volume"];
+pub const FX_ANIM: &[&str] = &["wardrobe", "transition", "sign_animated"];
+pub const FX_AUDIO: &[&str] = &["wardrobe", "transition", "sign_audio"];
+pub const FX_SIGN: &[&str] = &["wardrobe", "transition", "sign_png"];
+pub const FX_CHOICES: [(&str, Msg); 5] = [
+	("dissolve", Msg::FxDissolve),
+	("wipe", Msg::FxWipe),
+	("fade", Msg::FxFade),
+	("pan", Msg::FxPan),
+	("none", Msg::FxNone),
+];
+
+pub fn wardrobe_style(p: &AvatarProfile) -> &'static str {
+	FX_CHOICES
+		.iter()
+		.find(|(id, _)| *id == p.text(FX_STYLE))
+		.unwrap_or(&FX_CHOICES[0])
+		.0
+}
+
 pub fn live_command(group: Group, p: &AvatarProfile) -> Json {
 	let number = |path: &[&str]| knob_at(path).number(p);
 	let on = |path: &[&str]| knob_at(path).on(p);
@@ -327,6 +350,9 @@ pub fn live_command(group: Group, p: &AvatarProfile) -> Json {
 			"always_on_top": on(&["window", "always_on_top"]),
 			"input_passthrough": on(&["window", "input_passthrough"]),
 		}),
+		Group::WardrobeFx => {
+			json!({"command":"set_wardrobe_effect", "effect":wardrobe_style(p), "sign_png":p.text(FX_SIGN),"wait_for_sign":p.flag(FX_WAIT).unwrap_or(false),"sign_volume":p.number(FX_VOLUME).unwrap_or(100.).clamp(0.,100.) as u8})
+		}
 		Group::Video => {
 			let (w, h) = video_size(p);
 			let side = |key: &str, fallback: u32| p.number(&["output", "spout2", key]).map_or(fallback, |n| n as u32);
@@ -358,8 +384,25 @@ pub fn live_command(group: Group, p: &AvatarProfile) -> Json {
 	}
 }
 
-pub const GROUPS: [Group; 17] = [
-	Group::Color, Group::Light, Group::Bloom, Group::Shadow, Group::Outline, Group::Arm, Group::Speed, Group::Window, Group::Video, Group::Receive, Group::Walk, Group::Signs, Group::Idle, Group::Clips, Group::Sway, Group::Keys, Group::Devices,
+pub const GROUPS: [Group; 18] = [
+	Group::Color,
+	Group::Light,
+	Group::Bloom,
+	Group::Shadow,
+	Group::Outline,
+	Group::Arm,
+	Group::Speed,
+	Group::Window,
+	Group::Video,
+	Group::WardrobeFx,
+	Group::Receive,
+	Group::Walk,
+	Group::Signs,
+	Group::Idle,
+	Group::Clips,
+	Group::Sway,
+	Group::Keys,
+	Group::Devices,
 ];
 
 #[cfg(test)]

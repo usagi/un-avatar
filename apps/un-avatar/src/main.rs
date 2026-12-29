@@ -235,6 +235,22 @@ fn render_preview_screenshots(out_dir: &Path) -> Result<(), String> {
 		("stage-annular.png", Tab::Home, Annular, "ja-JP", |_| {}),
 		("stage-empty-sun.png", Tab::Home, Sun, "ja-JP", |s| s.renderers.clear()),
 		("avatar-basic.png", Tab::Avatars, Annular, "ja-JP", |_| {}),
+		("avatar-sign.png", Tab::Avatars, Annular, "ja-JP", |s| {
+			let p=&mut s.profiles[s.selected_profile];
+            p.set(knobs::FX_SIGN,"Channel.webm");
+            p.set(knobs::FX_ANIM,true);
+            p.set(knobs::FX_AUDIO,true);
+            p.set(knobs::FX_WAIT,true);
+            s.set_current_scroll(240.);
+		}),
+		("avatar-sign-en.png", Tab::Avatars, Lunar, "en-US", |s| {
+			let p=&mut s.profiles[s.selected_profile];
+            p.set(knobs::FX_SIGN,"Channel.webm");
+            p.set(knobs::FX_ANIM,true);
+            p.set(knobs::FX_AUDIO,true);
+            p.set(knobs::FX_WAIT,true);
+            s.set_current_scroll(240.);
+		}),
 		("avatar-motion.png", Tab::Avatars, Lunar, "ja-JP", |s| s.section = Section::Motion),
 		("avatar-link-legacy.png", Tab::Avatars, Annular, "ja-JP", |s| {
 			s.section = Section::Motion;

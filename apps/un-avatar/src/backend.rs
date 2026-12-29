@@ -52,6 +52,8 @@ pub enum BackendEvent {
 	OutfitsPicked(String, Vec<PathBuf>),
 	/// ポーズやダンスのファイル。選んだ時のアバターの ID と一緒に返す。
 	MotionsPicked(String, Vec<PathBuf>),
+	SignPicked(String, Option<(String, bool, bool)>),
+	MissingDecoder(String),
 	/// 着付け係の返事。何番目の頼みの分か。
 	Dress { turn: u64, done: crate::dresser::Done },
 	/// 舞台に立つ1人の、いまの姿が届いた。
@@ -156,6 +158,7 @@ pub enum BackendCmd {
 		initial_dir: Option<PathBuf>,
 	},
 	/// ポーズやダンスの `.vrma` を選んでもらう。
+	BrowseSign(String),
 	BrowseMotions {
 		profile_id: String,
 		initial_dir: Option<PathBuf>,
@@ -477,6 +480,25 @@ pub(crate) fn find_renderer_exe() -> Option<PathBuf> {
 		cwd.join("target/debug").join(exe_name),
 	];
 	candidates.into_iter().find(|p| p.is_file())
+}
+
+#[cfg(test)]
+fn valid_sign(path: &Path) -> bool {
+	un_avatar_sign::load(path, false, 100).is_ok()
+}
+
+#[test]
+fn wardrobe_sign_rejects_invalid_or_fully_transparent_images() {
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("sign.png");
+	std::fs::write(&path, b"not a PNG").unwrap();
+	assert!(!valid_sign(&path));
+	let mut img = image::RgbaImage::new(20, 10);
+	img.save(&path).unwrap();
+	assert!(!valid_sign(&path));
+	img.put_pixel(2, 3, image::Rgba([255, 180, 60, 255]));
+	img.save(&path).unwrap();
+	assert!(valid_sign(&path));
 }
 
 fn find_spout_dir(renderer_exe: &Path) -> Option<PathBuf> {
@@ -1020,6 +1042,31 @@ fn run_backend(rx: mpsc::Receiver<BackendCmd>, proxy: EventLoopProxy<AppEvent>) 
 					}
 					if let Some(files) = dlg.pick_files() {
 						emit(&p_pick, BackendEvent::OutfitsPicked(profile_id, files));
+					}
+				});
+			}
+			Ok(BackendCmd::BrowseSign(owner)) => {
+				let reply = proxy.clone();
+				std::thread::spawn(move || {
+					if let Some(path) = rfd::FileDialog::new()
+						.add_filter(
+							"PNG / APNG / GIF / WebP / MP4 / WebM",
+							&["png", "apng", "gif", "webp", "mp4", "webm"],
+						)
+						.pick_file()
+					{
+						if path
+							.extension()
+							.is_some_and(|e| e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("webm"))
+							&& !un_avatar_sign::available()
+						{
+							emit(&reply, BackendEvent::MissingDecoder(owner));
+							return;
+						}
+						let valid = un_avatar_sign::load(&path, false, 100)
+							.ok()
+							.map(|clip| (path.to_string_lossy().into_owned(), clip.animated(), !clip.audio.is_empty()));
+						emit(&reply, BackendEvent::SignPicked(owner, valid));
 					}
 				});
 			}

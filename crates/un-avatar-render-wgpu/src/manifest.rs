@@ -95,6 +95,10 @@ pub(crate) struct OutfitModelManifest {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "snake_case")]
 pub(crate) struct WardrobeTransitionManifest {
+	pub effect: crate::wardrobe_fx::Style,
+	pub sign_png: String,
+	pub wait_for_sign: bool,
+	pub sign_volume: Option<u8>,
 	pub billboard_anchor: Option<String>,
 	pub billboard_y_offset_mm: Option<f32>,
 }
@@ -180,6 +184,11 @@ fn normalize_wardrobe_billboard_anchor(value: &str) -> Option<String> {
 
 impl WardrobeTransitionManifest {
 	fn apply_to(self, opts: &mut AvatarWindowOptions) {
+		opts.wardrobe_effect = self.effect;
+		opts.wardrobe_sign = crate::wardrobe_fx::load_sign(&self.sign_png, self.wait_for_sign, self.sign_volume).unwrap_or_else(|err| {
+			eprintln!("un-avatar-renderer: wardrobe media unavailable, using animated sign: {err}");
+			None
+		});
 		if let Some(anchor) = self.billboard_anchor.as_deref().and_then(normalize_wardrobe_billboard_anchor) {
 			opts.wardrobe_billboard_anchor = anchor;
 		}
@@ -1653,6 +1662,24 @@ subscriptions = [
 		);
 		assert_eq!(opts.unmotion_zenoh.subscriptions[1].id, "face/main");
 		assert_eq!(opts.unmotion_zenoh.subscriptions[1].address(), None);
+	}
+
+	#[test]
+	fn wardrobe_defaults_and_missing_png_preserve_the_selected_effect() {
+		let mut opts = AvatarWindowOptions::default();
+		assert_eq!(opts.wardrobe_effect, crate::WardrobeEffect::Dissolve);
+		for (style, expected) in [
+			("dissolve", crate::WardrobeEffect::Dissolve),
+			("wipe", crate::WardrobeEffect::Wipe),
+			("fade", crate::WardrobeEffect::Fade),
+			("pan", crate::WardrobeEffect::Pan),
+			("none", crate::WardrobeEffect::None),
+		] {
+			let raw = format!("[wardrobe.transition]\neffect = '{style}'\nsign_png = 'missing.png'\n");
+			toml::from_str::<RendererManifest>(&raw).unwrap().apply_to(&mut opts);
+			assert_eq!(opts.wardrobe_effect, expected);
+			assert!(opts.wardrobe_sign.is_none());
+		}
 	}
 
 	#[test]

@@ -4409,6 +4409,18 @@ impl MotionRetargetRuntime {
 	}
 }
 
+pub(crate) struct WardrobeBuild {
+	document: Arc<RwLock<UnaDocument>>,
+	revision: u64,
+	task: std::thread::JoinHandle<Result<(RuntimePhysicsBuild, Option<un_avatar_io_gltf::UnavatarProps>), String>>,
+}
+
+impl WardrobeBuild {
+	pub(crate) fn ready(&self) -> bool {
+		self.task.is_finished()
+	}
+}
+
 struct RuntimePhysicsBuild {
 	dynamics_sim: Option<DynamicsSimulator>,
 	debug_bone_colliders: Vec<BoneColliderPrimitive>,
@@ -6307,7 +6319,7 @@ pub(crate) fn warmup_gpu_scene_startup(opts: &AvatarWindowOptions, purpose: GpuS
 		pipeline_cache,
 		behind_live: false,
 	};
-	let prepared = context.prepare_document_scene(document, &options, |progress| {
+	let prepared = context.prepare_document_scene(document, &options, false, |progress| {
 		eprintln!(
 			"un-avatar-renderer: {label} progress phase={} {}/{} {} ({:.1}ms)",
 			progress.phase,
@@ -8114,6 +8126,7 @@ pub(crate) struct GpuState {
 	startup_progress_overlay_buffer: wgpu::Buffer,
 	startup_progress_overlay_bind_group: wgpu::BindGroup,
 	wardrobe_transition_scene: WardrobeTransitionScene,
+	wardrobe_fx: Option<crate::wardrobe_fx::Pass>,
 	contact_shadow_resources: Option<ContactShadowResources>,
 	/// 描く先の1画素の標本の数と、それに合うパイプライン。
 	contact_shadow_pipeline: Option<(u32, wgpu::RenderPipeline)>,
@@ -8275,6 +8288,7 @@ const WARDROBE_TRANSITION_INITIAL_IMAGE_UPLOAD_BUDGET_BYTES: u64 = 32 * 1024 * 1
 const WARDROBE_TRANSITION_MIN_IMAGE_UPLOAD_BUDGET_BYTES: u64 = 8 * 1024 * 1024;
 const WARDROBE_TRANSITION_MAX_IMAGE_UPLOAD_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
 const WARDROBE_TRANSITION_MESH_UPLOAD_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
+const WARDROBE_TRANSITION_IMAGE_RELEASES_PER_FRAME: usize = 4;
 const WARDROBE_TRANSITION_CUBE_LOADS_PER_FRAME: usize = 1;
 const WARDROBE_TRANSITION_DRAW_RESOURCES_PER_FRAME: usize = 4;
 const WARDROBE_TRANSITION_CUBE_WORK_BYTES: u64 = 64 * 1024 * 1024;
@@ -8616,6 +8630,8 @@ impl GpuState {
 
 		let (gw, gh) = Self::buffer_dims(width, height, &spout_opts);
 
+		// Compile the wardrobe compositor before the first on-air wardrobe change.
+		let wardrobe_fx = Some(crate::wardrobe_fx::Pass::new(&device, &queue, gw, gh, format));
 		let mut gpu = Self {
 			surface,
 			device,
@@ -8643,6 +8659,7 @@ impl GpuState {
 			startup_progress_overlay_buffer,
 			startup_progress_overlay_bind_group,
 			wardrobe_transition_scene,
+			wardrobe_fx,
 			contact_shadow_resources: None,
 			contact_shadow_pipeline,
 			document: None,
@@ -9232,7 +9249,13 @@ impl GpuState {
 			} else {
 				std::mem::take(&mut pending.image_load_indices)
 			};
-			let image_unload_indices = std::mem::take(&mut pending.image_unload_indices);
+			// Releasing many large GPU allocations in one frame can block the
+			// changing sign longer than uploading the replacement. Drain during upload.
+			let image_unload_indices = if defer_heavy_loads {
+				drain_index_budget(&mut pending.image_unload_indices, WARDROBE_TRANSITION_IMAGE_RELEASES_PER_FRAME)
+			} else {
+				std::mem::take(&mut pending.image_unload_indices)
+			};
 			let cube_load_indices = if defer_heavy_loads {
 				drain_index_budget(&mut pending.cube_load_indices, WARDROBE_TRANSITION_CUBE_LOADS_PER_FRAME)
 			} else {
@@ -9576,6 +9599,11 @@ impl GpuState {
 			self.runtime_bone_collider_config,
 			&self.runtime_dynamics_physics,
 		);
+		drop(doc);
+		self.install_physics(physics);
+	}
+
+	fn install_physics(&mut self, physics: RuntimePhysicsBuild) {
 		self.bone_collider_count = physics.stats.count;
 		self.bone_collider_source = physics.stats.source;
 		self.bone_collider_vertex_buffer = None;
@@ -11755,6 +11783,56 @@ impl GpuState {
 		Ok(())
 	}
 
+	// The billboard has its own camera and resources. While it is on screen
+	// the worker can update the document in place without copying mesh data.
+	pub(crate) fn start_wardrobe_build(&self, set_id: String, need_props: bool) -> Result<WardrobeBuild, String> {
+		let document = self.document.clone().ok_or("document is not attached")?;
+		let shared = document.clone();
+		let rest = self.rest_nodes.clone();
+		let revision = self.document_revision.load(Ordering::Acquire);
+		let enabled = self.runtime_dynamics_enabled;
+		let colliders = self.runtime_bone_collider_config;
+		let settings = self.runtime_dynamics_physics.clone();
+		let task = std::thread::Builder::new()
+			.name("una-wardrobe-scene".into())
+			.spawn(move || {
+				let mut doc = shared.write().map_err(|_| "document: RwLock poisoned")?;
+				crate::model_loader::apply_required_wardrobe_set(&mut doc, &set_id)?;
+				if let (Some(rest), Some(runtime)) = (rest, doc.runtime_scene_and_dynamics_mut()) {
+					reset_runtime_dynamics_nodes_to_rest(runtime.scene, runtime.dynamics.as_readonly(), &rest);
+				}
+				let physics = build_runtime_physics_for_document(&doc, enabled, colliders, &settings);
+				let props = need_props.then(|| un_avatar_io_gltf::unavatar_props(&doc));
+				Ok((physics, props))
+			})
+			.map_err(|e| e.to_string())?;
+		Ok(WardrobeBuild { document, revision, task })
+	}
+
+	pub(crate) fn finish_wardrobe_build(
+		&mut self,
+		build: WardrobeBuild,
+	) -> Result<Option<(u64, un_avatar_io_gltf::UnavatarProps)>, String> {
+		let (physics, mut props) = build.task.join().map_err(|_| "wardrobe worker panicked")??;
+		if !self.document.as_ref().is_some_and(|doc| Arc::ptr_eq(doc, &build.document)) {
+			return Err("wardrobe document was replaced".into());
+		}
+		self.visibility_playback.clear();
+		self.status_visibility = None;
+		if self.document_revision.load(Ordering::Acquire) == build.revision {
+			self.install_physics(physics);
+		} else {
+			props = None;
+			self.rebuild_runtime_dynamics();
+		}
+		self.invalidate_applied_document_state();
+		Ok(props.map(|props| (build.revision.wrapping_add(1), props)))
+	}
+
+	pub(crate) fn matches_revision(&self, revision: u64) -> bool {
+		self.document_revision.load(Ordering::Acquire) == revision
+	}
+
 	pub(crate) fn apply_wardrobe_set(&mut self, set_id: &str) -> Result<(), String> {
 		let Some(doc_arc) = self.document.as_ref() else {
 			return Err("document is not attached".to_string());
@@ -12251,6 +12329,7 @@ impl GpuSceneBuildContext {
 		self,
 		document: Arc<UnaDocument>,
 		options: &DocumentAttachOptions,
+		progressive: bool,
 		mut progress: impl FnMut(SceneMeshBuildProgress),
 	) -> Result<PreparedDocumentScene, String> {
 		let prepare_start = Instant::now();
@@ -12340,6 +12419,7 @@ impl GpuSceneBuildContext {
 				options.texture_compression_etc2_supported,
 				options.processed_texture_cache,
 				gpu_texture_compression_enabled,
+				progressive && !behind_live,
 				behind_live.then(UploadPace::default),
 				&mut progress,
 			)?;
@@ -13155,6 +13235,7 @@ impl GpuState {
 		clear_color: wgpu::Color,
 		wall_since_last: Duration,
 		frame_role: RenderedFrameRole,
+		effect: Option<([f32; 4], &crate::wardrobe_fx::Sign, std::time::Duration)>,
 		window_output_enabled: bool,
 	) -> Option<FrameTimings> {
 		let t_cpu0 = Instant::now();
@@ -13430,6 +13511,15 @@ impl GpuState {
 			|| expression_overrides_changed;
 		let mut world_scratch_current = false;
 		let t_draw_state0 = Instant::now();
+		if draw_scene
+			&& let Some(sm) = self.scene_meshes.as_mut()
+			&& sm.has_startup_details()
+			&& let Some(doc) = self.document.as_ref()
+			&& let Ok(doc) = doc.try_read()
+			&& let Some(scene) = doc.runtime_model().scene()
+		{
+			sm.advance_details(&self.device, &self.queue, scene);
+		}
 		if draw_scene && scene_pose_may_change {
 			world_scratch_current = self.refresh_scene_draw_state(Some(document_revision), wardrobe_transition_only);
 			if world_scratch_current {
@@ -13496,6 +13586,26 @@ impl GpuState {
 		#[cfg(not(windows))]
 		let final_target_view = swap_view.as_ref().expect("surface view is available for window output");
 
+		let output = final_target_view;
+		if effect.is_some()
+			&& self
+				.wardrobe_fx
+				.as_ref()
+				.is_none_or(|p| p.dims != (gw, gh, output.texture().format()))
+		{
+			self.wardrobe_fx = Some(crate::wardrobe_fx::Pass::new(
+				&self.device,
+				&self.queue,
+				gw,
+				gh,
+				output.texture().format(),
+			));
+		}
+		if let (Some(pass), Some((_, sign, media_time))) = (&mut self.wardrobe_fx, effect) {
+			pass.set_sign(&self.device, &self.queue, sign, media_time);
+		}
+		let fx = self.wardrobe_fx.as_ref().zip(effect.map(|(params, _, _)| params));
+		let final_target_view = fx.map_or(output, |(pass, _)| &pass.source);
 		let mut main_resolve_target: Option<&wgpu::TextureView> = None;
 		let (main_color, main_depth): (&wgpu::TextureView, &wgpu::TextureView) = if use_post {
 			let post = self.post_process.as_ref().expect("post target is initialized");
@@ -13514,7 +13624,7 @@ impl GpuState {
 			#[cfg(windows)]
 			{
 				let sp = self.spout.as_ref().unwrap();
-				(sp.color_view(), sp.depth_view())
+				(final_target_view, sp.depth_view())
 			}
 			#[cfg(not(windows))]
 			{
@@ -13522,7 +13632,7 @@ impl GpuState {
 			}
 		} else {
 			(
-				swap_view.as_ref().expect("surface view is available for window output"),
+				final_target_view,
 				&self.depth_view,
 			)
 		};
@@ -13653,7 +13763,9 @@ impl GpuState {
 				}
 			}
 			self.draw_particles(&mut pass);
-			if let Some(billboard) = frame_role.wardrobe_transition_billboard() {
+			if fx.is_none()
+				&& let Some(billboard) = frame_role.wardrobe_transition_billboard()
+			{
 				self.draw_wardrobe_billboard(&mut pass, billboard);
 			}
 			if let Some(progress_overlay) = frame_role.startup_overlay() {
@@ -13712,7 +13824,9 @@ impl GpuState {
 				}
 			}
 			self.draw_particles(&mut pass);
-			if let Some(billboard) = frame_role.wardrobe_transition_billboard() {
+			if fx.is_none()
+				&& let Some(billboard) = frame_role.wardrobe_transition_billboard()
+			{
 				self.draw_wardrobe_billboard(&mut pass, billboard);
 			}
 			if let Some(progress_overlay) = frame_role.startup_overlay() {
@@ -13803,6 +13917,9 @@ impl GpuState {
 			}
 		}
 
+		if let Some((pass, params)) = fx {
+			pass.encode(&self.queue, &mut encoder, output, params);
+		}
 		let t_before_submit = Instant::now();
 		self.queue.submit(std::iter::once(encoder.finish()));
 		let command_encode_ms = (t_before_submit - t_encode0).as_secs_f32() * 1000.0;

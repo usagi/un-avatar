@@ -160,6 +160,11 @@ pub enum Action {
 	ToggleVoice,
 	PickMic(usize),
 	PickSize(usize),
+	PickWardrobeFx(usize),
+	PickSign,
+	ResetSign,
+	WaitSign,
+	SignVolume(u8),
 	Knob(usize),
 	KnobChoice(usize, usize),
 	Slide(usize),
@@ -1554,6 +1559,21 @@ impl AppState {
 					None => p.remove(&["lip_sync", "device"]),
 				});
 			}
+			Action::PickWardrobeFx(i) => {
+				if let Some(&(style, _)) = knobs::FX_CHOICES.get(i) {
+					self.edit(Some(Group::WardrobeFx), |p| p.set(knobs::FX_STYLE, style));
+				}
+			}
+			Action::PickSign => {
+				if let Some(p) = self.current_profile() {
+					self.pending_cmds.push(BackendCmd::BrowseSign(p.id.clone()));
+				}
+			}
+			Action::WaitSign => self.edit(Some(Group::WardrobeFx), |p| {
+				p.set(knobs::FX_WAIT, !p.flag(knobs::FX_WAIT).unwrap_or(false))
+			}),
+			Action::SignVolume(v) => self.edit(Some(Group::WardrobeFx), |p| p.set(knobs::FX_VOLUME, i64::from(v))),
+			Action::ResetSign => self.edit(Some(Group::WardrobeFx), |p| p.set(knobs::FX_SIGN, "")),
 			Action::PickSize(index) => {
 				let (w, h) = SIZES[index];
 				self.edit(None, |p| {
@@ -2355,6 +2375,24 @@ impl AppState {
 					p.add_outfits(&files);
 				}
 			}
+			BackendEvent::MissingDecoder(owner) => {
+				if self.current_profile().is_some_and(|p| p.id == owner) {
+					self.say(Msg::FxDecoder);
+				}
+			}
+			BackendEvent::SignPicked(owner, path) => {
+				if self.current_profile().is_some_and(|p| p.id == owner) {
+					if let Some((path, animated, audio)) = path {
+						self.edit(Some(Group::WardrobeFx), |p| {
+							p.set(knobs::FX_SIGN, path);
+							p.set(knobs::FX_ANIM, animated);
+							p.set(knobs::FX_AUDIO, audio);
+						});
+					} else {
+						self.say(Msg::FxError);
+					}
+				}
+			}
 			BackendEvent::MotionsPicked(owner, files) => self.take_motions(&owner, &files),
 			BackendEvent::Dress { turn, done } => self.dress_heard(turn, done),
 			BackendEvent::ModelFilePicked { path, owner: Some(owner) } => {
@@ -2408,6 +2446,47 @@ mod tests {
 		state.profiles = load_all_profiles(dir).0;
 		state.renderers.clear();
 		state
+	}
+
+	#[test]
+	fn wardrobe_effect_is_per_avatar_and_survives_save_reset_and_revert() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut s = on_disk(dir.path());
+		let owner = s.profiles[0].id.clone();
+		assert_eq!(live_command(Group::WardrobeFx, &s.profiles[0])["effect"], "dissolve");
+		assert!(!s.profiles[0].dirty());
+		s.apply(Action::PickWardrobeFx(1));
+		s.handle_backend_event(BackendEvent::SignPicked(
+			owner.clone(),
+			Some(("C:/stage/うさぎ.png".into(), false, false)),
+		));
+		s.profiles[0].save(false).unwrap();
+		let saved = load_all_profiles(dir.path()).0;
+		assert_eq!(saved[0].text(knobs::FX_SIGN), "C:/stage/うさぎ.png");
+		assert_eq!(knobs::wardrobe_style(&saved[0]), "wipe");
+		s.apply(Action::ResetSign);
+		assert_eq!(live_command(Group::WardrobeFx, &s.profiles[0])["sign_png"], "");
+		s.apply(Action::Revert);
+		assert_eq!(s.profiles[0].text(knobs::FX_SIGN), "C:/stage/うさぎ.png");
+		s.apply(Action::SelectAvatar(1));
+		s.handle_backend_event(BackendEvent::SignPicked(owner, Some(("C:/other.png".into(), false, false))));
+		assert!(!s.profiles[1].dirty());
+	}
+
+	#[test]
+	fn sign_media_settings_round_trip() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut s = on_disk(dir.path());
+		let owner = s.profiles[0].id.clone();
+		s.handle_backend_event(BackendEvent::SignPicked(owner, Some(("C:/studio/intro.webm".into(), true, true))));
+		s.apply(Action::WaitSign);
+		s.apply(Action::SignVolume(25));
+		s.profiles[0].save(false).unwrap();
+		let saved = load_all_profiles(dir.path()).0;
+		let cmd = live_command(Group::WardrobeFx, &saved[0]);
+		assert_eq!(cmd["wait_for_sign"], true);
+		assert_eq!(cmd["sign_volume"], 25);
+		assert_eq!(saved[0].flag(knobs::FX_AUDIO), Some(true));
 	}
 
 	#[test]

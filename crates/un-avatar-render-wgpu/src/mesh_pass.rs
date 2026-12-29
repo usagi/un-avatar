@@ -1977,9 +1977,35 @@ fn material_texture_indices(material: &UnaMaterialPbr) -> Vec<usize> {
 	sorted_unique_indices(indices)
 }
 
+fn startup_material_flags(materials: &[UnaMaterialPbr], count: usize) -> (Vec<bool>, Vec<bool>) {
+	let mut colors = vec![false; count];
+	let mut normals = vec![false; count];
+	let mut required = Vec::new();
+	for mat in materials {
+		if let Some(i) = mat.base_color_texture_index.and_then(|i| colors.get_mut(i)) {
+			*i = true;
+		}
+		if let Some(i) = mat.normal_texture_index.and_then(|i| normals.get_mut(i)) {
+			*i = true;
+		}
+		collect_material_images(mat, &mut required, false);
+	}
+	for i in required {
+		if let Some(n) = normals.get_mut(i) {
+			*n = false;
+		}
+	}
+	(colors, normals)
+}
+
 fn collect_material_texture_indices(material: &UnaMaterialPbr, indices: &mut Vec<usize>) {
+	collect_material_images(material, indices, true)
+}
+fn collect_material_images(material: &UnaMaterialPbr, indices: &mut Vec<usize>, include_normal: bool) {
 	push_texture_index(indices, material.base_color_texture_index);
-	push_texture_index(indices, material.normal_texture_index);
+	if include_normal {
+		push_texture_index(indices, material.normal_texture_index);
+	}
 	push_texture_index(indices, material.occlusion_texture_index);
 	push_texture_index(indices, material.emissive_texture_index);
 	if let Some(liltoon) = material_untoon_profile(material) {
@@ -3256,10 +3282,13 @@ struct WardrobeJob {
 
 // The worker only owns immutable input and detached GPU resources. The slot
 // installs the result on the render thread. Unloading drops the return path.
-fn wardrobe_worker(device: wgpu::Device, queue: wgpu::Queue) -> std::io::Result<std::sync::mpsc::SyncSender<WardrobeJob>> {
+fn wardrobe_worker(
+	device: wgpu::Device,
+	queue: wgpu::Queue,
+	mut compression: Option<GpuTextureCompressionContext>,
+) -> std::io::Result<std::sync::mpsc::SyncSender<WardrobeJob>> {
 	let (tx, rx) = std::sync::mpsc::sync_channel::<WardrobeJob>(2);
 	std::thread::Builder::new().name("una-wardrobe".into()).spawn(move || {
-		let mut compression = None;
 		// Keep transfers in 16 MiB bands but allow four bands in flight
 		// while the lightweight changing sign is on screen.
 		let pace = UploadPace { wardrobe: true, ..Default::default() };
@@ -3497,14 +3526,7 @@ fn build_lazy_scene_cube_texture_upload(
 ) -> Option<(CubeUpload, CubeUploadCacheEvent)> {
 	let image = scene.images.get(lazy.image_index)?;
 	let source_metadata = scene.image_sources.get(lazy.image_index).and_then(Option::as_ref);
-	let decoded_source;
-	let upload_image = if let Some(decoded) = source_metadata.and_then(decode_encoded_source_image) {
-		decoded_source = decoded;
-		&decoded_source
-	} else {
-		image
-	};
-	cube_upload_from_image(upload_image, source_metadata, lazy.processed_texture_cache)
+	cube_upload_from_image(image, source_metadata, lazy.processed_texture_cache)
 }
 
 pub(crate) fn decode_encoded_source_image(source: &UnaImageSourceMetadata) -> Option<UnaImageRgba> {
@@ -3657,6 +3679,7 @@ pub(crate) struct SceneMeshes {
 	audio_link_frame_params: [f32; 4],
 	texture_views: SceneTextureViews,
 	image_texture_slots: Vec<SceneImageTextureSlot>,
+	startup_details: Vec<usize>,
 	wardrobe_worker: Option<std::sync::mpsc::SyncSender<WardrobeJob>>,
 	cube_texture_slots: Vec<Option<SceneCubeTextureSlot>>,
 	#[allow(dead_code)]
@@ -6601,7 +6624,7 @@ fn cube_cache_hash_update(mut hash: u64, bytes: &[u8]) -> u64 {
 }
 
 fn cube_texture_cache_key(
-	image: &UnaImageRgba,
+	(width, height): (u32, u32),
 	source: &UnaImageSourceMetadata,
 	layout: CubeSourceLayout,
 	face_size: u32,
@@ -6610,8 +6633,8 @@ fn cube_texture_cache_key(
 	let mut hash = CUBE_CACHE_FNV64_OFFSET;
 	hash = cube_cache_hash_update(hash, b"un-avatar-cube-texture-cache");
 	hash = cube_cache_hash_update(hash, &CUBE_TEXTURE_CACHE_VERSION.to_le_bytes());
-	hash = cube_cache_hash_update(hash, &image.width.to_le_bytes());
-	hash = cube_cache_hash_update(hash, &image.height.to_le_bytes());
+	hash = cube_cache_hash_update(hash, &width.to_le_bytes());
+	hash = cube_cache_hash_update(hash, &height.to_le_bytes());
 	hash = cube_cache_hash_update(hash, &face_size.to_le_bytes());
 	hash = cube_cache_hash_update(hash, &[layout.cache_tag(), u8::from(srgb)]);
 	hash = cube_cache_hash_update(hash, &source.byte_length.to_le_bytes());
@@ -6842,12 +6865,21 @@ fn cube_upload_from_image(
 	source: Option<&UnaImageSourceMetadata>,
 	cache_enabled: bool,
 ) -> Option<(CubeUpload, CubeUploadCacheEvent)> {
+	// Older documents can defer the image without recording its size.
+	let early = if is_deferred_scene_image_placeholder(image)
+		&& !source.is_some_and(|s| s.width.unwrap_or_default() > 0 && s.height.unwrap_or_default() > 0)
+	{
+		Some(decode_encoded_source_image(source?)?)
+	} else {
+		None
+	};
+	let image = early.as_ref().unwrap_or(image);
 	let (layout, face_size) = cube_source_layout(image, source)?;
 	let srgb = texture_source_is_srgb(source);
 	let cache_lookup = cache_enabled
 		.then(|| {
 			let source = source?;
-			let key = cube_texture_cache_key(image, source, layout, face_size, srgb);
+			let key = cube_texture_cache_key(scene_image_source_dimensions(image, Some(source)), source, layout, face_size, srgb);
 			let path = cube_texture_cache_path(key)?;
 			Some((key, path))
 		})
@@ -6864,8 +6896,26 @@ fn cube_upload_from_image(
 			));
 		}
 	}
-	let mut base_rgba = Vec::with_capacity(face_size as usize * face_size as usize * 6);
-	for face in 0..6 {
+	// A cached cubemap already contains all six converted faces. Decode
+	// only on a miss, and never publish pixels under mismatched dimensions.
+	let decoded = if early.is_none() {
+		source.and_then(decode_encoded_source_image)
+	} else {
+		None
+	};
+	let image = if let Some(ref pixels) = decoded {
+		if (pixels.width, pixels.height) != scene_image_source_dimensions(image, source) {
+			return None;
+		}
+		pixels
+	} else if is_deferred_scene_image_placeholder(image) {
+		return None;
+	} else {
+		image
+	};
+	let face_pixels = face_size as usize * face_size as usize;
+	let mut base_rgba = vec![[0.0; 4]; face_pixels * 6];
+	let fill = |face: u32, pixels: &mut [[f32; 4]]| {
 		for y in 0..face_size {
 			for x in 0..face_size {
 				let u = (((x as f32 + 0.5) / face_size as f32) * 2.0) - 1.0;
@@ -6879,10 +6929,19 @@ fn cube_upload_from_image(
 					| CubeSourceLayout::HorizontalCross
 					| CubeSourceLayout::VerticalCross => sample_packed_cube_face(image, layout, face, u, v, srgb),
 				};
-				base_rgba.push(rgba);
+				pixels[y as usize * face_size as usize + x as usize] = rgba;
 			}
 		}
-	}
+	};
+	std::thread::scope(|scope| {
+		for (face, pixels) in base_rgba.chunks_exact_mut(face_pixels).enumerate() {
+			if face_size >= 256 && face < 5 {
+				scope.spawn(move || fill(face as u32, pixels));
+			} else {
+				fill(face as u32, pixels);
+			}
+		}
+	});
 	let upload = CubeUpload {
 		face_size,
 		mips: build_cube_mips_rgba16f(face_size, base_rgba),
@@ -10497,6 +10556,7 @@ impl SceneMeshes {
 		texture_compression_etc2_supported: bool,
 		processed_texture_cache: bool,
 		gpu_texture_compression_enabled: bool,
+		progressive: bool,
 		pace: Option<UploadPace>,
 		mut progress: impl FnMut(SceneMeshBuildProgress),
 	) -> Result<Self, String> {
@@ -10880,7 +10940,7 @@ impl SceneMeshes {
 		let texture_prepare_start = Instant::now();
 		let mut texture_prepare_summary = TexturePrepareSummary::default();
 		let workers = (std::thread::available_parallelism().map_or(1, usize::from) / 4).clamp(1, 3);
-		let lazy_input = |index: usize| {
+		let eligible = |index: usize| {
 			let im = &scene.images[index];
 			let metadata = scene.image_sources.get(index)?.as_ref()?;
 			if !asset_residency.image_resident(index)
@@ -10894,6 +10954,50 @@ impl SceneMeshes {
 			}
 			let (w, h) = scene_image_source_dimensions(im, Some(metadata));
 			Some((index, metadata, w, h, texture_roles.get(index).copied().unwrap_or_default()))
+		};
+		// Never postpone opacity, masks or shared maps. A neutral tangent
+		// normal is a valid stand-in until the real surface detail arrives.
+		let mut order: Vec<_> = (0..scene.images.len()).collect();
+		let mut startup_details = Vec::new();
+		if progressive {
+			let (colors, normals) = startup_material_flags(&scene.materials, order.len());
+			for (i, normal) in normals.into_iter().enumerate() {
+				if normal
+					&& let Some((_, source, _, _, TextureRole::Normal)) = eligible(i)
+					&& source.width.unwrap_or_default() > 0
+					&& source.height.unwrap_or_default() > 0
+					&& !prewarm_scene_texture_cache_ready(
+						scene,
+						i,
+						TextureRole::Normal,
+						texture_max_dimension,
+						texture_compression,
+						texture_compression_advanced,
+						texture_compression_bc_supported,
+						mipmap_filter,
+						processed_texture_cache,
+					) {
+					startup_details.push(i);
+				}
+			}
+			// Keep warm starts in file order. Schedule cube work while the first
+			// face and eye maps are decoding on the CPU.
+			if !startup_details.is_empty() {
+				order.sort_by_key(|&i| match texture_roles.get(i) {
+					_ if texture_source_is_cube(scene.image_sources.get(i).and_then(Option::as_ref)) => 0,
+					Some(TextureRole::Face | TextureRole::Eyes) => 1,
+					_ if colors[i] => 2,
+					_ => 3,
+				});
+				eprintln!("Streaming {} surface maps after first appearance", startup_details.len());
+			}
+		}
+		let lazy_input = |i| {
+			if startup_details.binary_search(&i).is_ok() {
+				None
+			} else {
+				eligible(i)
+			}
 		};
 		let prepare = |(index, source, w, h, role): (usize, &UnaImageSourceMetadata, u32, u32, TextureRole)| {
 			let result = prepare_encoded_image(
@@ -10911,12 +11015,25 @@ impl SceneMeshes {
 			(index, result)
 		};
 		// Slide the CPU window forward as soon as one image is consumed. The
-		// render thread keeps the original upload order without a batch barrier.
+		// render thread follows the selected upload order without a batch barrier.
 		std::thread::scope(|scope| -> Result<(), String> {
 			let mut pending = std::collections::VecDeque::new();
 			let mut queued_pixels = 0u64;
-			let mut upcoming = (0..scene.images.len()).filter_map(&lazy_input).peekable();
-			for (image_index, im) in scene.images.iter().enumerate() {
+			let mut upcoming = order.iter().copied().filter_map(&lazy_input).peekable();
+			for &image_index in &order {
+				while pending.len() < workers {
+					let Some(&input) = upcoming.peek() else { break };
+					let count = u64::from(input.2) * u64::from(input.3);
+					if !pending.is_empty() && queued_pixels.saturating_add(count) > 48 * 1024 * 1024 {
+						break;
+					}
+					upcoming.next();
+					queued_pixels += count;
+					let prepare = &prepare;
+					pending.push_back((count, scope.spawn(move || prepare(input))));
+				}
+
+				let im = &scene.images[image_index];
 				let image_prepare_start = Instant::now();
 				let mut image_prepare_timings = TextureImagePrepareTimings::default();
 				let role = texture_roles.get(image_index).copied().unwrap_or_default();
@@ -10925,6 +11042,8 @@ impl SceneMeshes {
 				let cube_resident =
 					asset_residency.image_resident(image_index) && initial_active_texture_indices.binary_search(&image_index).is_ok();
 				image_texture_residency.push(image_resident);
+				let detail = startup_details.binary_search(&image_index).is_ok();
+				let image_resident = image_resident && !detail;
 				cube_texture_residency
 					.push(cube_resident && texture_source_is_cube(scene.image_sources.get(image_index).and_then(Option::as_ref)));
 				let source_metadata = scene.image_sources.get(image_index).and_then(Option::as_ref);
@@ -11089,17 +11208,6 @@ impl SceneMeshes {
 					image_prepare_timings.source += source_upload_start.elapsed();
 				}
 				if lazy_input(image_index).is_some() {
-					while pending.len() < workers {
-						let Some(&input) = upcoming.peek() else { break };
-						let count = u64::from(input.2) * u64::from(input.3);
-						if !pending.is_empty() && queued_pixels.saturating_add(count) > 48 * 1024 * 1024 {
-							break;
-						}
-						upcoming.next();
-						queued_pixels += count;
-						let prepare = &prepare;
-						pending.push_back((count, scope.spawn(move || prepare(input))));
-					}
 					let (count, task) = pending.pop_front().expect("resident texture");
 					queued_pixels -= count;
 					let (index, result) = task.join().map_err(|_| format!("Texture {image_index} preparation failed"))?;
@@ -11342,7 +11450,11 @@ impl SceneMeshes {
 						total_steps,
 						format!("Deferring lazy texture {}/{} ({role:?})", image_index + 1, scene.images.len()),
 					);
-					image_views.push(transparent_black_view.clone());
+					image_views.push(if detail {
+						neutral_normal_view.clone()
+					} else {
+						transparent_black_view.clone()
+					});
 					image_texture_slots.push(SceneImageTextureSlot::new(SceneImageTextureUpload::Lazy(
 						SceneImageTextureLazyUpload {
 							image_index,
@@ -11643,6 +11755,19 @@ impl SceneMeshes {
 			Ok(())
 		})?;
 		texture_prepare_summary.log(texture_prepare_start.elapsed());
+		// Restore source indices before constructing material bindings.
+		for i in 0..order.len() {
+			while order[i] != i {
+				let j = order[i];
+				order.swap(i, j);
+				image_views.swap(i, j);
+				cube_image_views.swap(i, j);
+				image_texture_slots.swap(i, j);
+				cube_texture_slots.swap(i, j);
+				image_texture_residency.swap(i, j);
+				cube_texture_residency.swap(i, j);
+			}
+		}
 
 		assert_eq!(
 			image_views.len(),
@@ -12475,6 +12600,7 @@ impl SceneMeshes {
 			cube_texture_residency,
 			material_slot_residency,
 			lazy_gpu_texture_compression: gpu_texture_compression,
+			startup_details,
 			wardrobe_worker: None,
 			texture_summary,
 			runtime_requirements: draw_state.runtime_requirements,
@@ -13880,6 +14006,31 @@ impl SceneMeshes {
 		promote_residency_indices(&mut self.cube_texture_residency, cube_texture_indices)
 	}
 
+	pub(crate) fn has_startup_details(&self) -> bool {
+		!self.startup_details.is_empty()
+	}
+	pub(crate) fn advance_details(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &UnaSceneSnapshot) {
+		let mut pending = std::mem::take(&mut self.startup_details);
+		pending.retain(|&i| self.image_texture_residency[i] && self.image_texture_slots[i].view.is_none());
+		if let Some(&index) = pending.first() {
+			self.queue_wardrobe_textures(device, queue, scene, &pending[..1]);
+			let (loaded, _, _, _, deferred) = self.apply_image_texture_view_residency(device, queue, scene, &[index], &[], &[], &[], true);
+			if deferred.is_empty() {
+				pending.remove(0);
+				if loaded > 0 {
+					for i in 0..self.draws.len() {
+						if self.draws[i].active() && self.draws[i].texture_indices.contains(&index) {
+							self.rebuild_draw_material_bind_groups(device, i);
+						}
+					}
+				}
+			}
+		}
+		if pending.is_empty() {
+			eprintln!("Surface streaming finished");
+		}
+		self.startup_details = pending;
+	}
 	pub(crate) fn queue_wardrobe_textures(
 		&mut self,
 		device: &wgpu::Device,
@@ -13909,7 +14060,7 @@ impl SceneMeshes {
 				continue;
 			}
 			if self.wardrobe_worker.is_none() {
-				match wardrobe_worker(device.clone(), queue.clone()) {
+				match wardrobe_worker(device.clone(), queue.clone(), self.lazy_gpu_texture_compression.take()) {
 					Ok(worker) => self.wardrobe_worker = Some(worker),
 					Err(e) => {
 						eprintln!("wardrobe worker unavailable: {e}");
@@ -14557,6 +14708,25 @@ mod tests {
 		assert_eq!(summary.deferred_image_mip_bytes, 32);
 		assert_eq!(summary.source_bytes, 192);
 		assert_eq!(summary.resized_count, 1);
+	}
+
+	#[test]
+	fn startup_keeps_normals_shared_with_other_material_channels() {
+		let materials = [
+			UnaMaterialPbr {
+				normal_texture_index: Some(1),
+				base_color_texture_index: Some(3),
+				..Default::default()
+			},
+			UnaMaterialPbr {
+				normal_texture_index: Some(0),
+				occlusion_texture_index: Some(1),
+				..Default::default()
+			},
+		];
+		let (colors, details) = super::startup_material_flags(&materials, 4);
+		assert_eq!(colors, [false, false, false, true]);
+		assert_eq!(details, [true, false, false, false]);
 	}
 
 	#[test]
@@ -15305,6 +15475,34 @@ mod tests {
 			cube_source_layout(&image, Some(&cube_source)),
 			Some((CubeSourceLayout::VerticalCross, 256))
 		);
+	}
+
+	#[test]
+	fn cube_key_matches_before_and_after_source_decode() {
+		let meta = UnaImageSourceMetadata {
+			texture_shape: Some("TextureCube".into()),
+			width: Some(8),
+			height: Some(4),
+			..empty_source_metadata()
+		};
+		let mut image = UnaImageRgba {
+			width: 0,
+			height: 0,
+			pixel_format: un_avatar_core::UnaImagePixelFormat::R8G8B8A8,
+			pixels: Vec::new(),
+		};
+		let key = |image: &UnaImageRgba| {
+			let (layout, size) = cube_source_layout(image, Some(&meta)).unwrap();
+			super::cube_texture_cache_key(super::scene_image_source_dimensions(image, Some(&meta)), &meta, layout, size, false)
+		};
+		let deferred = key(&image);
+		image.width = 8;
+		image.height = 4;
+		image.pixels = vec![255; 128];
+		assert_eq!(deferred, key(&image));
+		image.width = 16;
+		image.height = 8;
+		assert_ne!(deferred, key(&image));
 	}
 
 	#[test]

@@ -764,7 +764,14 @@ fn resize_rgba_pic_scale(
 	let dst_height = dst_height.max(1) as usize;
 	let src_store = ImageStore::<u8, 4>::from_slice(rgba, width, height).expect("normalized rgba source dimensions");
 	let mut dst_store = ImageStoreMut::<u8, 4>::alloc(dst_width, dst_height);
-	let scaler = Scaler::new(filter).set_threading_policy(ThreadingPolicy::Adaptive);
+	// Images overlap. Limit nested parallelism on large levels, retaining
+	// the adaptive kernel on small levels (Single rounds edges differently).
+	let policy = if dst_width.saturating_mul(dst_height) >= 5 * 256 * 256 && thread::available_parallelism().is_ok_and(|n| n.get() > 4) {
+		ThreadingPolicy::Fixed(4)
+	} else {
+		ThreadingPolicy::Adaptive
+	};
+	let scaler = Scaler::new(filter).set_threading_policy(policy);
 	let plan = scaler
 		.plan_rgba_resampling(
 			ImageSize::new(width, height),
@@ -863,31 +870,19 @@ fn build_rgba_mips_from_base(
 	mipmap_filter: TextureMipmapFilter,
 	alpha_weighted_rgb: bool,
 ) -> Vec<(u32, u32, Vec<u8>)> {
+	let mut mips = mip_tail(&mip_data, width, height, mipmap_filter, alpha_weighted_rgb);
+	mips.insert(0, (width.max(1), height.max(1), mip_data));
+	mips
+}
+
+fn mip_tail(base: &[u8], width: u32, height: u32, filter: TextureMipmapFilter, weighted: bool) -> Vec<(u32, u32, Vec<u8>)> {
 	let mut mips = Vec::with_capacity(mip_level_count(width, height) as usize);
-	let mut mip_width = width.max(1);
-	let mut mip_height = height.max(1);
-	let mut mip_data = mip_data;
-	loop {
-		let next_mip = if mip_width == 1 && mip_height == 1 {
-			None
-		} else {
-			Some(downsample_rgba_mip(
-				&mip_data,
-				mip_width,
-				mip_height,
-				mipmap_filter,
-				alpha_weighted_rgb,
-			))
-		};
-		mips.push((mip_width, mip_height, mip_data));
-		match next_mip {
-			Some((next_width, next_height, next_data)) => {
-				mip_width = next_width;
-				mip_height = next_height;
-				mip_data = next_data;
-			}
-			None => break,
-		}
+	let (mut w, mut h) = (width.max(1), height.max(1));
+	while w > 1 || h > 1 {
+		let src = mips.last().map_or(base, |level: &(u32, u32, Vec<u8>)| level.2.as_slice());
+		let level = downsample_rgba_mip(src, w, h, filter, weighted);
+		(w, h) = (level.0, level.1);
+		mips.push(level);
 	}
 	mips
 }
@@ -1179,7 +1174,12 @@ fn read_processed_texture_cache(path: &Path, key: u64) -> Option<(ProcessedTextu
 	(remaining == 0).then_some((ProcessedTexture { width, height, mips }, read_bytes))
 }
 
+#[cfg(test)]
 fn write_processed_texture_cache(path: &Path, key: u64, texture: &ProcessedTexture) -> bool {
+	write_texture_levels(path, key, texture, None)
+}
+
+fn write_texture_levels(path: &Path, key: u64, texture: &ProcessedTexture, mut packed_base: Option<Vec<u8>>) -> bool {
 	write_cache_file(path, |writer| {
 		writer.write_all(PACKED_TEXTURE_MAGIC)?;
 		write_u64_le(writer, key)?;
@@ -1190,7 +1190,9 @@ fn write_processed_texture_cache(path: &Path, key: u64, texture: &ProcessedTextu
 			write_u32_le(writer, *width)?;
 			write_u32_le(writer, *height)?;
 			// A raw block is unambiguous: its length matches the RGBA dimensions.
-			let packed = (data.len() >= 4096).then(|| lz4_flex::block::compress(data));
+			let packed = packed_base
+				.take()
+				.or_else(|| (data.len() >= 4096).then(|| lz4_flex::block::compress(data)));
 			let bytes = packed.as_ref().filter(|v| v.len() < data.len()).unwrap_or(data);
 			write_u64_le(writer, bytes.len() as u64)?;
 			writer.write_all(bytes)?;
@@ -1271,6 +1273,18 @@ fn process_pixels(
 	role: TextureRole,
 	mipmap_filter: TextureMipmapFilter,
 ) -> ProcessedTexture {
+	process_and_cache(rgba, width, height, max_dimension, role, mipmap_filter, None).0
+}
+
+fn process_and_cache(
+	rgba: Cow<'_, [u8]>,
+	width: u32,
+	height: u32,
+	max_dimension: Option<u32>,
+	role: TextureRole,
+	mipmap_filter: TextureMipmapFilter,
+	cache: Option<(&Path, u64)>,
+) -> (ProcessedTexture, bool) {
 	let src_width = width.max(1);
 	let src_height = height.max(1);
 	let base = alpha_safe_rgba_base(rgba, src_width, src_height, role);
@@ -1280,17 +1294,33 @@ fn process_pixels(
 		}
 		_ => (src_width, src_height, base),
 	};
+	// Only the base is large enough to justify a worker. Borrow its pixels
+	// until both consumers finish, then publish all levels atomically.
+	let mut packed_base = None;
 	let mips = if texture_role_uses_mips(role) {
-		let alpha_weighted_rgb = texture_role_needs_alpha_weighted_rgb_mips(role, &rgba);
-		let mut mips = build_rgba_mips_from_base(rgba, width, height, mipmap_filter, alpha_weighted_rgb);
+		let weighted = texture_role_needs_alpha_weighted_rgb_mips(role, &rgba);
+		let mut levels = if cache.is_some() && rgba.len() >= 4 << 20 {
+			let mut tail = thread::scope(|scope| {
+				let block = scope.spawn(|| lz4_flex::block::compress(&rgba));
+				let tail = mip_tail(&rgba, width, height, mipmap_filter, weighted);
+				packed_base = Some(block.join().expect("base texture compression"));
+				tail
+			});
+			tail.insert(0, (width, height, rgba));
+			tail
+		} else {
+			build_rgba_mips_from_base(rgba, width, height, mipmap_filter, weighted)
+		};
 		if role == TextureRole::Normal {
-			renormalize_normal_mips(&mut mips);
+			renormalize_normal_mips(&mut levels);
 		}
-		mips
+		levels
 	} else {
 		vec![(width, height, rgba)]
 	};
-	ProcessedTexture { width, height, mips }
+	let texture = ProcessedTexture { width, height, mips };
+	let written = cache.is_some_and(|(path, key)| write_texture_levels(path, key, &texture, packed_base));
+	(texture, written)
 }
 
 pub(crate) fn load_or_build_processed_texture(
@@ -1342,8 +1372,7 @@ pub(crate) fn load_or_build_processed_texture_with_rgba<'a>(
 	}
 	let read_elapsed = read_started.elapsed();
 	let rgba = rgba()?;
-	let texture = process_pixels(rgba, width, height, max_dimension, role, mipmap_filter);
-	let write = write_processed_texture_cache(&path, key, &texture);
+	let (texture, write) = process_and_cache(rgba, width, height, max_dimension, role, mipmap_filter, Some((&path, key)));
 	Some((
 		texture,
 		TextureCacheEvent {
@@ -2616,6 +2645,31 @@ mod tests {
 			(1, 1, vec![10, 20, 30, 255])
 		);
 		fs::remove_file(path).unwrap();
+	}
+
+	#[test]
+	fn concurrent_base_packing_preserves_all_mips() {
+		let path = std::env::temp_dir().join(format!("una-mips-parallel-{}.utxc", std::process::id()));
+		let mut pixels = vec![255; 1024 * 1024 * 4];
+		for (i, p) in pixels.chunks_exact_mut(4).enumerate() {
+			p[1] = (i / 1024) as u8;
+			p[2] = i as u8;
+		}
+		let expected = build_processed_texture(&pixels, 1024, 1024, None, TextureRole::GenericColor, TextureMipmapFilter::Mitchell);
+		let (actual, written) = process_and_cache(
+			Cow::Owned(pixels),
+			1024,
+			1024,
+			None,
+			TextureRole::GenericColor,
+			TextureMipmapFilter::Mitchell,
+			Some((&path, 234)),
+		);
+		assert!(written);
+		let (cached, _) = read_processed_texture_cache(&path, 234).unwrap();
+		fs::remove_file(path).unwrap();
+		assert_eq!(expected.mips, actual.mips);
+		assert_eq!(cached.mips, actual.mips);
 	}
 
 	#[test]

@@ -6,6 +6,9 @@ mod camera;
 mod debug_dump;
 mod debug_log;
 mod gpu;
+mod wardrobe_audio;
+mod wardrobe_fx;
+pub use wardrobe_fx::Style as WardrobeEffect;
 mod liltoon_features;
 mod manifest;
 mod mesh_pass;
@@ -132,6 +135,7 @@ const RENDERER_CONTROL_CAPABILITIES: &[&str] = &[
 	"set_preview",
 	"set_camera_shot",
 	"set_wardrobe",
+	"set_wardrobe_effect",
 	"refresh_fit",
 	"activate_action",
 	"set_parameter",
@@ -530,6 +534,7 @@ struct ActiveAnimatorTransition {
 enum WardrobeTransitionPhase {
 	Exit,
 	BillboardPrimed,
+	Preparing,
 	Applying,
 	BillboardHold,
 	Enter,
@@ -554,9 +559,14 @@ struct OutfitLoad {
 }
 
 struct WardrobeTransitionState {
+	build: Option<gpu::WardrobeBuild>,
+	prepared_props: Option<(u64, un_avatar_io_gltf::UnavatarProps)>,
 	// A live output cuts directly to the changing sign. Moving the camera
 	// off stage would deliver fully transparent frames to the compositor.
 	live_cut: bool,
+	effect: Option<wardrobe_fx::Style>,
+	sign: wardrobe_fx::Sign,
+	audio: Option<wardrobe_audio::Voice>,
 	set_id: String,
 	/// ファイルごと着替える時の、読み込みの済んだ衣装。
 	outfit: Option<Box<PreparedDocumentScene>>,
@@ -718,6 +728,11 @@ enum RendererControlEvent {
 	SetInputBindings {
 		wardrobe_bindings: Vec<WardrobeProfileBindingControl>,
 		animator_bindings: Vec<AnimatorProfileBindingControl>,
+		result: CommandResultSlot,
+	},
+	SetWardrobeEffect {
+		effect: WardrobeEffect,
+		sign: wardrobe_fx::Sign,
 		result: CommandResultSlot,
 	},
 	SetWardrobeTransition {
@@ -993,6 +1008,15 @@ enum RendererControlCommand {
 		#[serde(default)]
 		animator_bindings: Vec<AnimatorProfileBindingControl>,
 	},
+	SetWardrobeEffect {
+		effect: WardrobeEffect,
+		#[serde(default)]
+		sign_png: String,
+		#[serde(default)]
+		wait_for_sign: bool,
+		#[serde(default)]
+		sign_volume: Option<u8>,
+	},
 	SetWardrobeTransition {
 		#[serde(default, alias = "billboardAnchor")]
 		billboard_anchor: String,
@@ -1262,7 +1286,9 @@ impl RendererControlCommand {
 			Self::SetDynamicsEnabled { .. } => unreachable!("SetDynamicsEnabled は runtime_control_response で個別に処理する"),
 			Self::SetAnimatorProfile { .. } => unreachable!("SetAnimatorProfile は runtime_control_response で個別に処理する"),
 			Self::SetInputBindings { .. } => unreachable!("SetInputBindings は runtime_control_response で個別に処理する"),
-			Self::SetWardrobeTransition { .. } => unreachable!("SetWardrobeTransition は runtime_control_response で個別に処理する"),
+			Self::SetWardrobeEffect { .. } | Self::SetWardrobeTransition { .. } => {
+				unreachable!("SetWardrobeTransition は runtime_control_response で個別に処理する")
+			}
 			Self::DumpSceneNodes { .. } => unreachable!("DumpSceneNodes は runtime_control_response で個別に処理する"),
 			Self::DumpRuntimeState { .. } => unreachable!("DumpRuntimeState は runtime_control_response で個別に処理する"),
 			Self::SetExpressionOverride { name, weight } => RendererControlEvent::SetExpressionOverride { name, weight },
@@ -3487,7 +3513,7 @@ impl AvatarApp {
 				let started = Instant::now();
 				let load = || {
 					let document = model_loader::load_document(&path, None, &action_ids, &action_values, contacts, defer_images)?;
-					context.prepare_document_scene(document, &options, |_| {}).map(Box::new)
+					context.prepare_document_scene(document, &options, false, |_| {}).map(Box::new)
 				};
 				let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load))
 					.unwrap_or_else(|_| Err("outfit load panicked".to_string()))
@@ -3609,9 +3635,15 @@ impl AvatarApp {
 			self.opts.wardrobe_billboard_y_offset_m,
 		);
 		let now = Instant::now();
-		let live_cut = self.opts.spout.enabled;
+		let effect = (self.opts.wardrobe_effect != WardrobeEffect::Legacy).then_some(self.opts.wardrobe_effect);
+		let live_cut = effect == Some(WardrobeEffect::None) || (effect.is_none() && self.opts.spout.enabled);
 		self.wardrobe_transition = Some(WardrobeTransitionState {
+			build: None,
+			prepared_props: None,
 			live_cut,
+			effect,
+			sign: self.opts.wardrobe_sign.clone(),
+			audio: None,
 			set_id,
 			outfit,
 			result,
@@ -3626,7 +3658,7 @@ impl AvatarApp {
 			billboard_started_at: live_cut.then_some(now),
 			started_at: now,
 		});
-		if live_cut {
+		if live_cut || effect.is_some() {
 			self.request_redraw();
 			return;
 		}
@@ -3642,13 +3674,36 @@ impl AvatarApp {
 	}
 
 	fn update_wardrobe_transition_before_frame(&mut self, now: Instant) {
+		if let Some(t) = self.wardrobe_transition.as_mut()
+			&& t.build.as_ref().is_some_and(gpu::WardrobeBuild::ready)
+			&& let Some(build) = t.build.take()
+		{
+			t.phase = WardrobeTransitionPhase::Applying;
+			t.phase_started_at = now;
+			let outcome = self
+				.gpu
+				.as_mut()
+				.ok_or_else(|| "renderer is not initialized".to_string())
+				.and_then(|gpu| gpu.finish_wardrobe_build(build));
+			match outcome {
+				Ok(props) => t.prepared_props = props,
+				Err(error) => {
+					self.fail_wardrobe_build(error);
+					return;
+				}
+			}
+		}
 		let Some(transition) = self.wardrobe_transition.as_mut() else {
 			return;
 		};
 		match transition.phase {
 			WardrobeTransitionPhase::Exit
 				if now.saturating_duration_since(transition.phase_started_at)
-					>= Duration::from_millis(u64::from(WARDROBE_TRANSITION_EXIT_MS)) =>
+					>= Duration::from_millis(
+						transition
+							.effect
+							.map_or(u64::from(WARDROBE_TRANSITION_EXIT_MS), wardrobe_fx::Style::duration_ms),
+					) =>
 			{
 				transition.phase = WardrobeTransitionPhase::BillboardPrimed;
 				transition.phase_started_at = now;
@@ -3657,19 +3712,38 @@ impl AvatarApp {
 			}
 			WardrobeTransitionPhase::Enter
 				if now.saturating_duration_since(transition.phase_started_at)
-					>= Duration::from_millis(u64::from(WARDROBE_TRANSITION_ENTER_MS)) =>
+					>= Duration::from_millis(
+						transition
+							.effect
+							.map_or(u64::from(WARDROBE_TRANSITION_ENTER_MS), wardrobe_fx::Style::duration_ms),
+					) =>
 			{
 				self.end_wardrobe_transition();
 				self.request_redraw();
 			}
-			WardrobeTransitionPhase::BillboardHold if wardrobe_billboard_min_visible_elapsed(transition.billboard_started_at, now) => {
+			WardrobeTransitionPhase::BillboardHold
+				if transition.sign.as_ref().is_some_and(|clip| {
+					clip.holding(now.saturating_duration_since(transition.billboard_started_at.unwrap_or(transition.started_at)))
+				}) =>
+			{
+				self.request_redraw()
+			}
+			WardrobeTransitionPhase::BillboardHold
+				if transition.effect == Some(WardrobeEffect::None)
+					|| wardrobe_billboard_min_visible_elapsed(transition.billboard_started_at, now) =>
+			{
 				if transition.live_cut {
 					self.end_wardrobe_transition();
 					self.request_redraw();
 					return;
 				}
+				transition.audio.take();
 				transition.phase = WardrobeTransitionPhase::Enter;
 				transition.phase_started_at = now;
+				if transition.effect.is_some() {
+					self.request_redraw();
+					return;
+				}
 				let saved_camera = transition.saved_camera;
 				self.enqueue_camera_transition(
 					camera_state_patch_from_snapshot(saved_camera),
@@ -3680,7 +3754,7 @@ impl AvatarApp {
 					},
 				);
 			}
-			WardrobeTransitionPhase::BillboardPrimed | WardrobeTransitionPhase::Applying => {
+			WardrobeTransitionPhase::BillboardPrimed | WardrobeTransitionPhase::Preparing | WardrobeTransitionPhase::Applying => {
 				self.request_redraw();
 			}
 			_ => {}
@@ -3695,7 +3769,10 @@ impl AvatarApp {
 		let progress = self.wardrobe_transition_progress_fraction(transition.phase);
 		matches!(
 			transition.phase,
-			WardrobeTransitionPhase::BillboardPrimed | WardrobeTransitionPhase::Applying | WardrobeTransitionPhase::BillboardHold
+			WardrobeTransitionPhase::BillboardPrimed
+				| WardrobeTransitionPhase::Preparing
+				| WardrobeTransitionPhase::Applying
+				| WardrobeTransitionPhase::BillboardHold
 		)
 		.then_some(gpu::WardrobeChangingBillboardFrame {
 			time_secs: now.saturating_duration_since(transition.started_at).as_secs_f32(),
@@ -3709,7 +3786,7 @@ impl AvatarApp {
 
 	fn wardrobe_transition_progress_fraction(&self, phase: WardrobeTransitionPhase) -> f32 {
 		match phase {
-			WardrobeTransitionPhase::BillboardPrimed => 0.0,
+			WardrobeTransitionPhase::BillboardPrimed | WardrobeTransitionPhase::Preparing => 0.0,
 			WardrobeTransitionPhase::BillboardHold | WardrobeTransitionPhase::Enter => 1.0,
 			WardrobeTransitionPhase::Applying => {
 				let Some(gpu) = self.gpu.as_ref() else {
@@ -3759,18 +3836,26 @@ impl AvatarApp {
 				}
 				outcome
 			}
-			(None, Some(gpu)) => gpu.apply_wardrobe_set(&set_id),
+			(None, Some(gpu)) => gpu.start_wardrobe_build(set_id, self.runtime_status.is_some()).map(|build| {
+				let transition = self.wardrobe_transition.as_mut().expect("primed wardrobe");
+				transition.build = Some(build);
+				transition.phase = WardrobeTransitionPhase::Preparing;
+			}),
 			(None, None) => Err("renderer is not initialized".to_string()),
 		};
 		if let Err(error) = outcome {
-			self.finish_wardrobe_apply_after_render(WardrobeApplyFrameResult {
-				outcome: Err(error),
-				active_set_id: None,
-				active_asset_groups: Vec::new(),
-				asset_upload_plan: WardrobeAssetUploadPlan::default(),
-			});
+			self.fail_wardrobe_build(error);
 		}
 		self.request_redraw();
+	}
+
+	fn fail_wardrobe_build(&mut self, error: String) {
+		self.finish_wardrobe_apply_after_render(WardrobeApplyFrameResult {
+			outcome: Err(error),
+			active_set_id: None,
+			active_asset_groups: Vec::new(),
+			asset_upload_plan: WardrobeAssetUploadPlan::default(),
+		});
 	}
 
 	fn finish_wardrobe_apply_after_gpu_ready(&mut self) {
@@ -3814,14 +3899,27 @@ impl AvatarApp {
 		}
 		if success {
 			self.update_runtime_wardrobe_set(result.active_set_id);
-			self.update_runtime_props();
+			let prepared = self.wardrobe_transition.as_mut().and_then(|t| t.prepared_props.take());
+			if let (Some((revision, props)), Some(gpu), Some(status)) = (prepared, &self.gpu, &self.runtime_status)
+				&& gpu.matches_revision(revision)
+			{
+				let choices = gpu.prop_choices();
+				if let Ok(mut status) = status.lock() {
+					status.props = props;
+					status.prop_choices = choices;
+				}
+			} else {
+				self.update_runtime_props();
+			}
 			self.update_runtime_asset_groups(result.active_asset_groups);
 			self.update_runtime_wardrobe_asset_upload(result.asset_upload_plan);
 			self.update_runtime_resolver_cache_key_deferred();
 		}
 		if saved_camera.is_some() {
 			if let Some(transition) = self.wardrobe_transition.as_mut() {
-				transition.billboard_started_at = Some(Instant::now());
+				if transition.effect.is_none() {
+					transition.billboard_started_at = Some(Instant::now());
+				}
 				transition.phase = WardrobeTransitionPhase::BillboardHold;
 				transition.phase_started_at = Instant::now();
 			}
@@ -3916,6 +4014,7 @@ impl AvatarApp {
 			"spine" => "spine",
 			_ => "neck",
 		};
+		self.opts.wardrobe_effect = WardrobeEffect::Legacy;
 		self.opts.wardrobe_billboard_anchor = anchor.to_string();
 		self.opts.wardrobe_billboard_y_offset_m = (billboard_y_offset_mm / 1000.0).clamp(-1.0, 1.0);
 		Ok(())
@@ -4273,8 +4372,10 @@ impl AvatarApp {
 		let status_arc = Arc::clone(status);
 		if let Ok(mut status) = status.try_lock() {
 			let runtime_status_frame_seq = self.runtime_status_frame_seq.get().wrapping_add(1);
-			let refresh_runtime_metadata =
-				runtime_status_frame_seq == 1 || runtime_status_frame_seq.is_multiple_of(RUNTIME_STATUS_METADATA_REFRESH_FRAMES);
+			// Metadata reads the document. Keep publishing live frame data while
+			// the wardrobe worker owns its write lock.
+			let refresh_runtime_metadata = !self.wardrobe_transition.as_ref().is_some_and(|t| t.build.is_some())
+				&& (runtime_status_frame_seq == 1 || runtime_status_frame_seq.is_multiple_of(RUNTIME_STATUS_METADATA_REFRESH_FRAMES));
 			let refresh_dynamics = refresh_runtime_metadata
 				&& self
 					.gpu
@@ -5015,7 +5116,7 @@ impl AvatarApp {
 			.spawn(move || {
 				let gpu_started = Instant::now();
 				let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-					context.prepare_document_scene(document, &options, |progress| {
+					context.prepare_document_scene(document, &options, true, |progress| {
 						let _ = proxy.send_event(RendererControlEvent::StartupProgress {
 							phase: StartupPhase::from(progress.phase),
 							current: progress.current,
@@ -5276,6 +5377,33 @@ impl AvatarApp {
 			.wardrobe_transition
 			.as_ref()
 			.is_some_and(|transition| matches!(transition.phase, WardrobeTransitionPhase::Applying));
+		let effect = self.wardrobe_transition.as_mut().and_then(|t| {
+			let style = t.effect?;
+			let phase = now.saturating_duration_since(t.phase_started_at).as_secs_f32();
+			let elapsed = now.saturating_duration_since(t.started_at).as_secs_f32();
+			let visibility = match t.phase {
+				WardrobeTransitionPhase::Exit => style.visibility(phase, false),
+				WardrobeTransitionPhase::Enter => style.visibility(phase, true),
+				_ => 0.0,
+			};
+			let entering = matches!(t.phase, WardrobeTransitionPhase::Enter);
+			let media_time = t
+				.billboard_started_at
+				.map_or(Duration::ZERO, |start| now.saturating_duration_since(start));
+			if !entering && t.billboard_started_at.is_some() && t.audio.is_none() {
+				if let Some(clip) = &t.sign
+					&& !clip.audio.is_empty()
+					&& clip.volume > 0
+				{
+					t.audio = Some(wardrobe_audio::Voice::start(clip, media_time));
+				}
+			}
+			Some((
+				[style as u32 as f32, visibility, elapsed, if entering { 1.0 } else { 0.0 }],
+				&t.sign,
+				media_time,
+			))
+		});
 		let render_work = {
 			let Some(gpu) = self.gpu.as_mut() else {
 				return false;
@@ -5285,6 +5413,7 @@ impl AvatarApp {
 				self.opts.clear_color,
 				wall_clamped,
 				frame_role,
+				effect,
 				preview_window_output_enabled,
 			) else {
 				win.request_redraw();
@@ -6121,6 +6250,13 @@ impl ApplicationHandler<RendererControlEvent> for AvatarApp {
 				let outcome = self.apply_input_bindings_runtime(wardrobe_bindings, animator_bindings);
 				if let Ok(mut guard) = result.lock() {
 					*guard = Some(outcome);
+				}
+			}
+			RendererControlEvent::SetWardrobeEffect { effect, sign, result } => {
+				self.opts.wardrobe_effect = effect;
+				self.opts.wardrobe_sign = sign;
+				if let Ok(mut guard) = result.lock() {
+					*guard = Some(Ok(()));
 				}
 			}
 			RendererControlEvent::SetWardrobeTransition {
@@ -8641,6 +8777,29 @@ fn runtime_control_response(command: &str, proxy: &EventLoopProxy<RendererContro
 			wardrobe_bindings,
 			animator_bindings,
 		}) => dispatch_set_input_bindings_command(proxy, wardrobe_bindings, animator_bindings),
+		Ok(RendererControlCommand::SetWardrobeEffect {
+			effect,
+			sign_png,
+			wait_for_sign,
+			sign_volume,
+		}) => {
+			// Decode on the command listener, never in the render loop.
+			let decoded = wardrobe_fx::load_sign(&sign_png, wait_for_sign, sign_volume);
+			let result: CommandResultSlot = Arc::new(Mutex::new(None));
+			let event = RendererControlEvent::SetWardrobeEffect {
+				effect,
+				sign: decoded.as_ref().ok().cloned().flatten(),
+				result: Arc::clone(&result),
+			};
+			if proxy.send_event(event).is_err() {
+				return "err event-loop-closed".to_string();
+			}
+			let response = wait_command_result(result, Duration::from_secs(2), "set_wardrobe_effect");
+			if let Err(err) = decoded {
+				return format!("err wardrobe media unavailable, using animated sign: {err}");
+			}
+			response
+		}
 		Ok(RendererControlCommand::SetWardrobeTransition {
 			billboard_anchor,
 			billboard_y_offset_mm,
@@ -9114,7 +9273,7 @@ fn fitting_proof(path: PathBuf, outfit: String, model: String) -> Result<(), Str
 	.map_err(|e| e.to_string())?;
 	eprintln!("FIT shell+document {:?}", start.elapsed());
 	let options = AvatarApp::attach_options_for(&opts, (800, 1000));
-	let prepared = gpu.scene_build_context().prepare_document_scene(doc, &options, |_| {})?;
+	let prepared = gpu.scene_build_context().prepare_document_scene(doc, &options, false, |_| {})?;
 	gpu.attach_prepared_document(prepared, options)?;
 	eprintln!("FIT ready {:?}", start.elapsed());
 	// Private anonymous pipes. No stage receiver, output publisher or shared camera.
@@ -9504,6 +9663,8 @@ pub fn run_cli() -> Result<(), RunError> {
 		wardrobe_props: Default::default(),
 		outfit_models: Vec::new(),
 		wardrobe_billboard_anchor: AvatarWindowOptions::default().wardrobe_billboard_anchor,
+		wardrobe_effect: Default::default(),
+		wardrobe_sign: None,
 		wardrobe_billboard_y_offset_m: AvatarWindowOptions::default().wardrobe_billboard_y_offset_m,
 		wardrobe_bindings: Vec::new(),
 		animator_action_ids: Vec::new(),

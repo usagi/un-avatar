@@ -434,7 +434,7 @@ pub(super) fn avatars(ui: &mut Painter<'_>, fw: f32, fh: f32) -> f32 {
 		return detail(ui, page.detail, |pen| pen.para(s.tr(Msg::StageDropHint)));
 	};
 	let mut region = page.detail;
-	if p.dirty() && !(s.preview_mode && s.section == Section::Basic) {
+	if p.dirty() && !(s.preview_mode && s.section == Section::Basic && p.text(knobs::FX_SIGN).is_empty()) {
 		let label = if s.running(index).is_some() || s.section != Section::Basic { Msg::ActionSave } else { Msg::ActionSaveCall };
 		let action = if label == Msg::ActionSave { Action::Save } else { Action::Launch(index) };
 		region = save_bar(ui, region, s.tr(Msg::UnsavedNote), (s.tr(label), action), Some((s.tr(Msg::ActionRevert), Action::Revert)));
@@ -504,6 +504,48 @@ fn basic(pen: &mut Pen<'_, '_>, index: usize) {
 		files.insert(0, (s.tr(Msg::ActionDressAgain), Action::DressAgain, false));
 	}
 	pen.buttons(&files);
+	pen.head(s.tr(Msg::FxTitle));
+	let style = knobs::wardrobe_style(p);
+	let effects: Vec<_> = knobs::FX_CHOICES
+		.iter()
+		.enumerate()
+		.map(|(i, (id, label))| (s.tr(*label), Action::PickWardrobeFx(i), *id == style))
+		.collect();
+	pen.choices(&effects);
+	let sign = p.text(knobs::FX_SIGN);
+	let mut actions = vec![(s.tr(Msg::FxPick), Action::PickSign, false)];
+	if sign.is_empty() {
+		pen.hint(s.tr(Msg::FxDefault));
+	} else {
+		pen.lines(
+			std::path::Path::new(sign).file_name().and_then(|n| n.to_str()).unwrap_or(sign),
+			14.,
+			pen.ui.p.text,
+			1,
+		);
+		actions.push((s.tr(Msg::FxReset), Action::ResetSign, false));
+	}
+	pen.buttons(&actions);
+	if !sign.is_empty() && p.flag(knobs::FX_ANIM) == Some(true) {
+		pen.switch(
+			s.tr(Msg::FxWait),
+			s.tr(Msg::FxOnce),
+			p.flag(knobs::FX_WAIT).unwrap_or(false),
+			Action::WaitSign,
+		);
+		if p.flag(knobs::FX_AUDIO) == Some(true) {
+			pen.small_head(s.tr(Msg::FxAudio));
+			let volume = p.number(knobs::FX_VOLUME).unwrap_or(100.) as u8;
+			pen.choices(&[
+				("0%", Action::SignVolume(0), volume == 0),
+				("25%", Action::SignVolume(25), volume == 25),
+				("50%", Action::SignVolume(50), volume == 50),
+				("75%", Action::SignVolume(75), volume == 75),
+				("100%", Action::SignVolume(100), volume == 100),
+			]);
+		}
+	}
+	pen.hint(s.tr(Msg::FxNote));
 	if p.takes_outfits() {
 		outfit_files(pen, p);
 	}

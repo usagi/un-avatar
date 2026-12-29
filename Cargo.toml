@@ -1,5 +1,6 @@
 [workspace]
 members = [
+ "crates/un-avatar-sign",
  "apps/un-avatar",
  "apps/un-avatar-supervisor/src-tauri",
  "crates/un-avatar-render-wgpu",

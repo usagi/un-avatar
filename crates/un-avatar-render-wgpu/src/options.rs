@@ -645,6 +645,8 @@ pub struct AvatarWindowOptions {
 	pub outfit_models: Vec<OutfitModel>,
 	/// Wardrobe transition billboard anchor bone. Supported values: head / neck / spine.
 	pub wardrobe_billboard_anchor: String,
+	pub wardrobe_effect: crate::wardrobe_fx::Style,
+	pub wardrobe_sign: crate::wardrobe_fx::Sign,
 	/// Wardrobe transition billboard vertical offset from the anchor, in meters.
 	pub wardrobe_billboard_y_offset_m: f32,
 	/// Renderer-global wardrobe set input bindings. Active only while this renderer process is running.
@@ -888,6 +890,8 @@ impl Default for AvatarWindowOptions {
 			wardrobe_props: Default::default(),
 			outfit_models: Vec::new(),
 			wardrobe_billboard_anchor: "neck".to_string(),
+			wardrobe_effect: Default::default(),
+			wardrobe_sign: None,
 			wardrobe_billboard_y_offset_m: 0.0,
 			wardrobe_bindings: Vec::new(),
 			animator_action_ids: Vec::new(),
