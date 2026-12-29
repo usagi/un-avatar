@@ -702,49 +702,43 @@ fn segment_push_direction(anchor: Vec3, tail: Vec3, delta: Vec3) -> Vec3 {
 	}
 }
 
-fn push_segment_tail_by_closest_delta(tail: Vec3, closest: Vec3, target: Vec3, segment_t: f32) -> Vec3 {
-	if !(0.0001..=1.0).contains(&segment_t) {
+/// The parent owns the anchor. When it is inside, only push the free end
+/// as far as the tangent plane through the anchor. Otherwise a grazing
+/// contact at t ≈ 0 switches the entire anchor penetration on and off.
+fn project_segment_contact(
+	anchor: Vec3,
+	tail: Vec3,
+	[base, tip]: [f32; 2],
+	segment_t: f32,
+	delta: Vec3,
+	nearest: impl Fn(Vec3) -> Vec3,
+) -> Vec3 {
+	let radius = base + (tip - base) * segment_t;
+	let dist = delta.length();
+	if !radius.is_finite() || radius <= OFF_EPSILON || !dist.is_finite() || radius - dist <= COLLISION_CONTACT_SLOP {
 		return tail;
 	}
-	let delta = target - closest;
-	if delta.length_squared() <= 1e-12 {
-		return tail;
+	let normal = anchor - nearest(anchor);
+	if normal.length_squared() < base * base {
+		let normal = segment_push_direction(anchor, tail, normal);
+		let inward = (anchor - tail).dot(normal).max(0.0);
+		if inward < radius - dist {
+			let pushed = tail + normal * inward;
+			// A short bone's tip can still be inside even when pointing outwards.
+			return push_out_sphere(pushed, nearest(pushed), tip);
+		}
 	}
-	tail + delta
+	tail + segment_push_direction(anchor, tail, delta) * (radius - dist)
 }
 
-/// 骨の一番近い所がめり込んだ分だけ、先を動かす。付け根に近い所の接触ほど、ゆっくり外へ出る。
-/// 付け根からの距離で割って一度に出し切ると、付け根が触れている骨が真横まで跳ね上がる。
-fn push_segment_tail_out_of_sphere(anchor: Vec3, tail: Vec3, center: Vec3, [base, tip]: [f32; 2]) -> Vec3 {
-	let (closest, segment_t) = closest_on_segment_with_t(center, anchor, tail);
-	let radius = base + (tip - base) * segment_t;
-	if !radius.is_finite() || radius <= OFF_EPSILON {
-		return tail;
-	}
-	let delta = closest - center;
-	let dist = delta.length();
-	if dist >= radius || radius - dist <= COLLISION_CONTACT_SLOP || !dist.is_finite() {
-		return tail;
-	}
-	let dir = segment_push_direction(anchor, tail, delta);
-	let target = center + dir * radius;
-	push_segment_tail_by_closest_delta(tail, closest, target, segment_t)
+fn push_segment_tail_out_of_sphere(anchor: Vec3, tail: Vec3, center: Vec3, radii: [f32; 2]) -> Vec3 {
+	let (closest, t) = closest_on_segment_with_t(center, anchor, tail);
+	project_segment_contact(anchor, tail, radii, t, closest - center, |_| center)
 }
 
-fn push_segment_tail_out_of_capsule(anchor: Vec3, tail: Vec3, a: Vec3, b: Vec3, [base, tip]: [f32; 2]) -> Vec3 {
-	let (closest_bone, closest_collider, segment_t, _) = closest_segment_segment(anchor, tail, a, b);
-	let radius = base + (tip - base) * segment_t;
-	if !radius.is_finite() || radius <= OFF_EPSILON {
-		return tail;
-	}
-	let delta = closest_bone - closest_collider;
-	let dist = delta.length();
-	if dist >= radius || radius - dist <= COLLISION_CONTACT_SLOP || !dist.is_finite() {
-		return tail;
-	}
-	let dir = segment_push_direction(anchor, tail, delta);
-	let target = closest_collider + dir * radius;
-	push_segment_tail_by_closest_delta(tail, closest_bone, target, segment_t)
+fn push_segment_tail_out_of_capsule(anchor: Vec3, tail: Vec3, a: Vec3, b: Vec3, radii: [f32; 2]) -> Vec3 {
+	let (bone, axis, t, _) = closest_segment_segment(anchor, tail, a, b);
+	project_segment_contact(anchor, tail, radii, t, bone - axis, |p| closest_on_segment(p, a, b))
 }
 
 fn push_out_sphere(point: Vec3, center: Vec3, radius: f32) -> Vec3 {
@@ -1158,6 +1152,35 @@ mod tests {
 		});
 		let (closest, _) = closest_on_segment_with_t(Vec3::ZERO, anchor, pushed);
 		assert!(closest.length() >= 0.25 - 1e-3, "pushed={pushed:?} closest={closest:?}");
+	}
+
+	#[test]
+	fn crossing_a_penetrating_anchor_does_not_kick_the_tail() {
+		// The closest point crosses the fixed end as a nearly tangent strand
+		// turns. The old projection switched the whole 10 mm correction on/off.
+		let anchor = Vec3::X * 0.097;
+		for half_height in [0.0, 0.055] {
+			let axis = Vec3::Y * half_height;
+			let project = |x| {
+				let tail = anchor + Vec3::new(x, 0.0, 0.07);
+				push_segment_tail_out_of_capsule(anchor, tail, -axis, axis, [0.107; 2])
+			};
+			let left = project(-0.0002);
+			let right = project(0.0002);
+			assert!(left.distance(right) < 0.0005);
+			assert!(left.length() >= 0.107 && right.length() >= 0.107);
+		}
+	}
+
+	#[test]
+	fn embedded_anchor_still_projects_an_embedded_tip() {
+		let anchor = Vec3::X * 0.097;
+		let tail = anchor + Vec3::Z * 0.02;
+		let axis = Vec3::Y * 0.055;
+		let capsule = push_segment_tail_out_of_capsule(anchor, tail, -axis, axis, [0.107; 2]);
+		let sphere = push_segment_tail_out_of_sphere(anchor, tail, Vec3::ZERO, [0.107; 2]);
+		assert!((capsule.length() - 0.107).abs() < 1e-6);
+		assert!(sphere.abs_diff_eq(capsule, 1e-6));
 	}
 
 	#[test]
