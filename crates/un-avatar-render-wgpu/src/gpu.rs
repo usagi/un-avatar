@@ -9128,6 +9128,7 @@ impl GpuState {
 				.as_ref()
 				.is_none_or(|pending| pending.revision != active_document_revision)
 			{
+				sm.refresh_garment_indices(&self.device, runtime.scene, &doc.runtime_state.garment_indices);
 				sm.refresh_draw_visibility_from_scene(runtime.scene);
 				sm.refresh_draw_materials_from_scene(&self.device, &self.queue, runtime.scene);
 				// An accessory taken off is likely to come back: keep its textures so it returns at once.
@@ -12406,6 +12407,7 @@ impl GpuSceneBuildContext {
 				runtime.scene,
 				runtime.expression_catalog,
 				&dynamic_morph_target_names,
+				&document.runtime_state.garment_indices,
 				runtime_model.active_asset_groups(),
 				mesh_load_opts,
 				options.texture_max_dimension,

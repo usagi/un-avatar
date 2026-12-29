@@ -2248,6 +2248,7 @@ pub(crate) struct VertexPickRequest {
 	pub ray_dir: Vec3,
 }
 
+#[derive(PartialEq, Eq)]
 enum SceneMeshIndexUpload {
 	U16(Box<[u16]>),
 	U32(Box<[u32]>),
@@ -2364,6 +2365,7 @@ struct MeshDraw {
 	buffer_upload: SceneMeshBufferUpload,
 	index_format: wgpu::IndexFormat,
 	index_count: u32,
+	garment_cut: bool,
 	draw_transform: wgpu::Buffer,
 	draw_transform_uploaded: Option<MeshDrawTransformGpu>,
 	root_bone_node_index: Option<usize>,
@@ -3795,9 +3797,8 @@ fn fill_missing_tangents(verts: &mut [Vertex], indices: &[u32]) {
 	}
 }
 
-fn primitive_indices(buf: &UnaMeshBuffers) -> Vec<u32> {
-	let vertex_count = buf.positions.len();
-	match &buf.indices {
+fn primitive_indices(vertex_count: usize, indices: &Option<Vec<u32>>) -> Vec<u32> {
+	match indices {
 		Some(idx) => {
 			let mut out_idx = Vec::with_capacity(idx.len());
 			for &pi in idx {
@@ -3819,13 +3820,14 @@ fn primitive_expand_cache_safe(buf: &UnaMeshBuffers) -> bool {
 
 #[cfg(test)]
 fn expand_primitive(buf: &UnaMeshBuffers, dynamic_morph_targets: Option<&[usize]>) -> Option<ExpandedPrimitive> {
-	expand_primitive_with_cached_morph(buf, dynamic_morph_targets, None)
+	expand_primitive_with_cached_morph(buf, dynamic_morph_targets, None, &buf.indices)
 }
 
 fn expand_primitive_with_cached_morph(
 	buf: &UnaMeshBuffers,
 	dynamic_morph_targets: Option<&[usize]>,
 	cached_morph_payload: Option<&ExpandedMorphPayload>,
+	topology: &Option<Vec<u32>>,
 ) -> Option<ExpandedPrimitive> {
 	let default_n = [0.0_f32, 1.0, 0.0];
 	let positions = &buf.positions;
@@ -3982,7 +3984,7 @@ fn expand_primitive_with_cached_morph(
 		}
 	}
 
-	let indices = primitive_indices(buf);
+	let indices = primitive_indices(positions.len(), topology);
 
 	if verts.is_empty() || indices.is_empty() {
 		return None;
@@ -10543,6 +10545,7 @@ impl SceneMeshes {
 		scene: &UnaSceneSnapshot,
 		catalog: Option<&UnaExpressionCatalog>,
 		dynamic_morph_target_names: &[String],
+		garment_indices: &BTreeMap<(usize, usize), Option<Vec<u32>>>,
 		active_asset_groups: &[String],
 		opts: SceneMeshLoadOpts,
 		texture_max_dimension: Option<u32>,
@@ -11870,10 +11873,17 @@ impl SceneMeshes {
 					vertex_payload_id,
 					dynamic_morph_targets: dynamic_morph_target_list,
 				});
+				// A garment can hide every triangle. Build geometry, tangents and cloth
+				// assist from the permanent topology so the draw survives a later reveal.
+				let original = garment_indices.get(&(mesh_i, prim_i));
+				let topology = original.unwrap_or(&buf.indices);
 				let exp = if let Some(cache_key) = expanded_cache_key.as_ref() {
 					if let Some(payload) = expanded_primitive_cache.get(cache_key).cloned() {
 						mesh_prepare_summary.expanded_cache_hits += 1;
-						Some(expanded_primitive_from_cached_payload(payload, primitive_indices(buf)))
+						Some(expanded_primitive_from_cached_payload(
+							payload,
+							primitive_indices(buf.positions.len(), topology),
+						))
 					} else {
 						mesh_prepare_summary.expanded_cache_misses += 1;
 						let exp = expand_primitive_with_cached_morph(
@@ -11882,6 +11892,7 @@ impl SceneMeshes {
 							morph_delta_cache_key
 								.as_ref()
 								.and_then(|cache_key| expanded_morph_payload_cache.get(cache_key)),
+							topology,
 						);
 						if let Some(exp) = &exp {
 							expanded_primitive_cache.insert(cache_key.clone(), expanded_payload_from_primitive(exp));
@@ -11901,6 +11912,7 @@ impl SceneMeshes {
 						morph_delta_cache_key
 							.as_ref()
 							.and_then(|cache_key| expanded_morph_payload_cache.get(cache_key)),
+						topology,
 					);
 					if let (Some(cache_key), Some(exp)) = (morph_delta_cache_key.as_ref(), exp.as_ref()) {
 						expanded_morph_payload_cache
@@ -11984,6 +11996,11 @@ impl SceneMeshes {
 					skin,
 				);
 				let skin_palette_elapsed = take_gpu_scene_step_elapsed(&mut step_start);
+				let indices = if original.is_some() {
+					primitive_indices(buf.positions.len(), &buf.indices)
+				} else {
+					indices
+				};
 				let index_upload = SceneMeshIndexUpload::from_u32_indices_compact(indices);
 				let index_format = index_upload.index_format();
 				let index_count = index_upload.len() as u32;
@@ -12152,6 +12169,7 @@ impl SceneMeshes {
 					buffer_upload,
 					index_format,
 					index_count,
+					garment_cut: original.is_some(),
 					draw_transform,
 					draw_transform_uploaded: None,
 					root_bone_node_index: skin.and_then(|skin| skin.skeleton_node),
@@ -12891,6 +12909,9 @@ impl SceneMeshes {
 			return;
 		}
 		let d = &self.draws[draw_index];
+		if d.index_count == 0 {
+			return;
+		}
 		let palette = &self.skin_palettes[d.skin_palette_index];
 		if !state.frame_bound {
 			pass.set_bind_group(0, &self.frame_bind_group, &[]);
@@ -13254,7 +13275,9 @@ impl SceneMeshes {
 			let needs_resources = draw.bind_material.is_none()
 				|| draw.bind_outline_material.is_none()
 				|| draw.morph_resources.is_none()
-				|| (draw._compute_fur_cards.is_none() && material_has_fur(&draw.material, draw.shading, &self.opts));
+				|| (draw.index_count != 0
+					&& draw._compute_fur_cards.is_none()
+					&& material_has_fur(&draw.material, draw.shading, &self.opts));
 			if !needs_resources {
 				continue;
 			}
@@ -13695,6 +13718,37 @@ impl SceneMeshes {
 		changed
 	}
 
+	pub fn refresh_garment_indices(
+		&mut self,
+		device: &wgpu::Device,
+		scene: &UnaSceneSnapshot,
+		cuts: &BTreeMap<(usize, usize), Option<Vec<u32>>>,
+	) {
+		for draw in &mut self.draws {
+			let key = (draw.mesh_index, draw.primitive_index);
+			let cut = cuts.contains_key(&key);
+			if !cut && !draw.garment_cut {
+				continue;
+			}
+			let Some(buf) = scene.meshes.get(key.0).and_then(|m| m.get(key.1)) else {
+				continue;
+			};
+			draw.garment_cut = cut;
+			let next = SceneMeshIndexUpload::from_u32_indices_compact(primitive_indices(buf.positions.len(), &buf.indices));
+			if next == draw.buffer_upload.indices {
+				continue;
+			}
+			draw.index_count = next.len() as u32;
+			draw.index_format = next.index_format();
+			draw.index_buffer_bytes = next.buffer_bytes();
+			if draw.index_buffer.is_some() {
+				draw.index_buffer = Some(next.create_buffer(device));
+			}
+			draw.buffer_upload.indices = next;
+			draw._compute_fur_cards = None;
+		}
+	}
+
 	pub fn refresh_draw_visibility_from_scene(&mut self, scene: &UnaSceneSnapshot) -> usize {
 		write_scene_effective_visibility(scene, &mut self.visibility_scratch);
 		let mut changed = 0;
@@ -13867,7 +13921,8 @@ impl SceneMeshes {
 		}
 		let needs_bind = draw.bind_material.is_none() || draw.bind_outline_material.is_none();
 		let needs_morph = draw.morph_resources.is_none();
-		let needs_fur = draw._compute_fur_cards.is_none() && material_has_fur(&draw.material, draw.shading, &self.opts);
+		let needs_fur =
+			draw.index_count != 0 && draw._compute_fur_cards.is_none() && material_has_fur(&draw.material, draw.shading, &self.opts);
 		if !needs_bind && !needs_morph && !needs_fur {
 			return false;
 		}
@@ -16499,6 +16554,47 @@ mod tests {
 		assert_eq!(changed, 0);
 		assert_eq!(verts[0].joints, [0, 0, 0, 0]);
 		assert_eq!(verts[0].weights, [1.0, 0.0, 0.0, 0.0]);
+	}
+
+	#[test]
+	fn reversible_cut_keeps_a_fully_hidden_primitive_available_for_reveal() {
+		let buf = UnaMeshBuffers {
+			name: None,
+			vertex_payload_id: None,
+			positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+			normals: None,
+			tangents: None,
+			tex_coords_0: None,
+			tex_coords_1: None,
+			tex_coords_2: None,
+			tex_coords_3: None,
+			colors_0: None,
+			joints: None,
+			weights: None,
+			indices: Some(vec![]),
+			material_index: None,
+			morph_targets: Vec::new(),
+			morph_target_names: Vec::new(),
+			default_morph_weights: Vec::new(),
+		};
+		assert!(expand_primitive(&buf, None).is_none());
+		for original in [None, Some(vec![0, 1, 2])] {
+			let draw = expand_primitive_with_cached_morph(&buf, None, None, &original).unwrap();
+			assert_eq!(draw.verts.len(), 3);
+			assert_eq!(draw.indices, [0, 1, 2]);
+			assert!(primitive_indices(draw.verts.len(), &buf.indices).is_empty());
+		}
+	}
+
+	#[test]
+	fn partial_cut_and_reveal_can_change_index_format_and_triangle_identity() {
+		let upload = |indices| SceneMeshIndexUpload::from_u32_indices_compact(primitive_indices(65537, &Some(indices)));
+		let covered = upload(vec![0, 1, 2]);
+		let revealed = upload(vec![0, 1, 2, 0, 1, 65536]);
+		assert_eq!(covered.index_format(), wgpu::IndexFormat::Uint16);
+		assert_eq!(revealed.index_format(), wgpu::IndexFormat::Uint32);
+		assert!(covered != upload(vec![0, 1, 3]));
+		assert!(covered == upload(vec![0, 1, 2]));
 	}
 
 	#[test]
