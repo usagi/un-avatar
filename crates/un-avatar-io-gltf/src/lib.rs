@@ -7344,11 +7344,8 @@ fn collect_merge_armature_retain_nodes(
 	normalized_paths: &BTreeMap<String, Vec<usize>>,
 ) -> BTreeSet<usize> {
 	let mut retained_nodes = BTreeSet::new();
-	for skin in &scene.skins {
-		if let Some(skeleton_node) = skin.skeleton_node {
-			retained_nodes.insert(skeleton_node);
-		}
-	}
+	// A skin's skeleton identifies its root, not a constraint on that root's parent.
+	// Move the intact auxiliary subtree so its skin and dynamics inherit the merged pose.
 	for component in components {
 		collect_modular_avatar_reference_indices(component, node_ids, registry_paths, paths, normalized_paths, &mut retained_nodes);
 	}
@@ -21956,7 +21953,7 @@ mod tests {
 	}
 
 	#[test]
-	fn modular_avatar_merge_armature_reparents_auxiliary_bones() {
+	fn modular_avatar_merge_armature_moves_auxiliary_skin_root_with_mapped_parent() {
 		let target_world = Mat4::from_translation(Vec3::new(0.0, 3.0, 0.0));
 		let source_world = Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0));
 		let aux_local = Mat4::from_translation(Vec3::new(0.0, 0.0, 5.0));
@@ -22042,11 +22039,17 @@ mod tests {
 		apply_unavatar_modular_avatar(&mut scene, &unavatar, &mut report);
 		let after = scene_world_matrices(&scene);
 
-		assert_eq!(scene.nodes[1].children, Vec::<usize>::new());
-		assert_eq!(scene.nodes[2].children, vec![3]);
+		assert_eq!(scene.nodes[1].children, vec![3]);
+		assert_eq!(scene.nodes[2].children, Vec::<usize>::new());
 		assert_eq!(after[3].transform_point3(Vec3::ZERO), before[3].transform_point3(Vec3::ZERO));
 		assert_eq!(scene.skins[0].joint_nodes, vec![3]);
 		assert_eq!(scene.skins[0].skeleton_node, Some(3));
+
+		let turn = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
+		scene.nodes[1].transform = (target_world * turn).to_cols_array();
+		let posed = scene_world_matrices(&scene);
+		let expected = target_world * turn * target_world.inverse() * before[3];
+		assert!(posed[3].abs_diff_eq(expected, 1e-5));
 	}
 
 	#[test]
