@@ -15873,6 +15873,7 @@ mod tests {
 					source_id: "physbone:hair".into(),
 					bone_node_indices: vec![0, 1],
 					hit_radius: 0.03,
+					first_anchor_radius: None,
 					hit_radius_samples: vec![0.015],
 					stiffness: 0.2,
 					stiffness_samples: Vec::new(),

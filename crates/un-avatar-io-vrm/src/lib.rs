@@ -1453,6 +1453,7 @@ fn spring_bones_from_vrm1_root(root: &Value) -> Option<UnaSpringBoneSettings> {
 				drag_force: first.drag_force,
 				center_node: spring.get("center").and_then(json_index).filter(|&node| node < tree.len()),
 				hit_radius: first.hit_radius,
+				first_anchor_radius: None,
 				hit_radius_samples: moving.iter().map(|j| j.hit_radius).collect(),
 				interaction_chain_start_index: 1,
 				bone_node_indices: nodes,

@@ -1323,6 +1323,7 @@ fn visible_mesh_used_skin_joint_indices(scene: &UnaSceneSnapshot, mesh_index: us
 
 /// 全グループのランタイム状態。
 pub struct DynamicsSimulator {
+	motion_inputs: Vec<MotionInput>,
 	runtimes: Vec<Option<GroupRuntime>>,
 	active_runtime_indices: Vec<usize>,
 	surface_constraints: Vec<RuntimeSurfaceConstraint>,
@@ -1632,9 +1633,42 @@ const MAX_ACCUM: f32 = 0.05;
 /// 1 フレームでの最大サブステップ反復回数。
 const MAX_STEPS_PER_FRAME: u32 = 8;
 
+// Only external ancestors are interpolated. Never feed a solved joint back as input.
+struct MotionInput {
+	node: usize,
+	previous: Vec3,
+	target: Vec3,
+}
+
+impl MotionInput {
+	fn read(scene: &UnaSceneSnapshot, node: usize) -> Vec3 {
+		Vec3::from_slice(&scene.nodes[node].transform[12..15])
+	}
+
+	fn advance(&mut self, scene: &mut UnaSceneSnapshot, step: u32, count: u32, skipped: f32) {
+		if self.node >= scene.nodes.len() {
+			return;
+		}
+		if step == 0 {
+			self.target = Self::read(scene, self.node);
+		}
+		if self.target == self.previous {
+			return;
+		}
+		let translation = if step + 1 == count {
+			self.previous = self.target;
+			self.target
+		} else {
+			self.previous.lerp(self.target, (skipped + (step + 1) as f32) / (skipped + count as f32))
+		};
+		scene.nodes[self.node].transform[12..15].copy_from_slice(&translation.to_array());
+	}
+}
+
 impl Default for DynamicsSimulator {
 	fn default() -> Self {
 		Self {
+			motion_inputs: Vec::new(),
 			runtimes: Vec::new(),
 			active_runtime_indices: Vec::new(),
 			surface_constraints: Vec::new(),
@@ -2339,7 +2373,10 @@ impl DynamicsSimulator {
 					.unwrap_or(g.parameters.hit_radius)
 					.max(0.0);
 				let anchor_radius = if g.source_kind == un_avatar_core::UnaDynamicsSourceKind::VrcPhysBone {
-					joints.last().map_or(hit_radius, |parent: &JointRuntime| parent.hit_radius)
+					joints.last().map_or_else(
+						|| g.chain.first_anchor_radius.filter(|r| r.is_finite()).unwrap_or(hit_radius).max(0.0),
+						|parent: &JointRuntime| parent.hit_radius,
+					)
 				} else {
 					hit_radius
 				};
@@ -2470,7 +2507,26 @@ impl DynamicsSimulator {
 					runtime_collider_indices[runtime_index] = indices;
 				}
 			}
+			let mut external = vec![false; scene.nodes.len()];
+			for (_, g) in &groups {
+				if !g.effective_enabled || g.source_kind != un_avatar_core::UnaDynamicsSourceKind::VrcPhysBone {
+					continue;
+				}
+				let mut ancestor = g.chain.bone_node_indices.first().copied();
+				while let Some(node) = ancestor.filter(|&i| i < external.len() && !external[i]) {
+					external[node] = true;
+					ancestor = parents[node];
+				}
+			}
+			let motion_inputs = external.into_iter().enumerate()
+				.filter(|&(node, used)| used && runtime_joint_by_child_node[node].is_none())
+				.map(|(node, _)| {
+					let previous = MotionInput::read(scene, node);
+					MotionInput { node, previous, target: previous }
+				})
+				.collect();
 			Some(Self {
+				motion_inputs,
 				runtimes,
 				active_runtime_indices,
 				surface_constraints,
@@ -2520,12 +2576,22 @@ impl DynamicsSimulator {
 
 	/// Push every simulated part, like a breeze. `acceleration` is in m/s², in world space.
 	pub fn push(&mut self, acceleration: [f32; 3], dt: f32) {
+		self.push_scaled(acceleration, dt, |_| 1.0);
+	}
+
+	/// The settings demo applies a synthetic gust to every joint in a chain.
+	/// Bound its angular impulse on short segments without changing motion input.
+	pub fn preview_breeze(&mut self, acceleration: [f32; 3], dt: f32) {
+		self.push_scaled(acceleration, dt, preview_breeze_scale);
+	}
+
+	fn push_scaled(&mut self, acceleration: [f32; 3], dt: f32, scale: impl Fn(f32) -> f32) {
 		let offset = Vec3::from_array(acceleration) * dt.clamp(0.0, 0.1) * self.physics.fixed_dt();
 		if !offset.is_finite() {
 			return;
 		}
 		for joint in self.runtimes.iter_mut().flatten().flat_map(|runtime| &mut runtime.joints) {
-			joint.prev_tail -= offset;
+			joint.prev_tail -= offset * scale(joint.length);
 		}
 	}
 
@@ -2564,9 +2630,18 @@ impl DynamicsSimulator {
 		let fixed_dt = self.physics.fixed_dt();
 		let substeps = self.physics.substeps.max(1);
 		let sub_dt = fixed_dt / substeps as f32;
-		self.accumulator = (self.accumulator + dt).min(MAX_ACCUM);
-		let mut steps = 0;
-		while self.accumulator >= fixed_dt && steps < MAX_STEPS_PER_FRAME {
+		// Spread translation over the simulated interval instead of applying the
+		// entire frame displacement to the first tick and then abruptly stopping.
+		let budget = if self.motion_inputs.is_empty() { MAX_ACCUM } else { fixed_dt * MAX_STEPS_PER_FRAME as f32 };
+		let elapsed = self.accumulator + dt;
+		let skipped = ((elapsed - budget).max(0.0) / fixed_dt).min(1e6);
+		self.accumulator = elapsed.min(budget);
+		let count = ((self.accumulator / fixed_dt) as u32).min(MAX_STEPS_PER_FRAME);
+		self.accumulator = (self.accumulator - count as f32 * fixed_dt).max(0.0);
+		for steps in 0..count {
+			for input in &mut self.motion_inputs {
+				input.advance(scene, steps, count, skipped);
+			}
 			let t_world = profile.is_some().then(Instant::now);
 			write_world_from_snapshot(scene, &mut self.world_scratch);
 			if let (Some(profile), Some(t_world)) = (profile.as_deref_mut(), t_world) {
@@ -2600,7 +2675,12 @@ impl DynamicsSimulator {
 					self.all_bone_colliders_global,
 					self.runtime_collider_indices.get(runtime_index).map(Vec::as_slice).unwrap_or(&[]),
 				);
-				for _ in 0..substeps {
+				for substep in 0..substeps {
+					let skip_fraction = if steps == 0 && substep == 0 && g.source_kind == un_avatar_core::UnaDynamicsSourceKind::VrcPhysBone {
+						skipped / (skipped + 1.0)
+					} else {
+						0.0
+					};
 					step_group_solver(
 						scene,
 						g,
@@ -2608,6 +2688,7 @@ impl DynamicsSimulator {
 						&mut self.world_scratch,
 						group_world_colliders,
 						sub_dt,
+						skip_fraction,
 						profile.as_deref_mut(),
 					);
 				}
@@ -2637,8 +2718,6 @@ impl DynamicsSimulator {
 				profile.active_groups = self.active_runtime_indices.len() as u32;
 				profile.active_joints = self.active_joint_count() as u32;
 			}
-			self.accumulator -= fixed_dt;
-			steps += 1;
 		}
 	}
 
@@ -3359,6 +3438,12 @@ fn phys_bone_transition(q: f32, g: f32, steps: f32) -> ([f32; 4], [f32; 4]) {
 	([ee, ev, ve, vv], [e0, e1, v0, v1])
 }
 
+// A fixed displacement turns a 1 cm lock ten times as far as a 10 cm one.
+// Keep the original force for long segments and cap offset / length below 10 cm.
+fn preview_breeze_scale(length: f32) -> f32 {
+	(length / 0.10).clamp(0.0, 1.0)
+}
+
 /// PhysBone の 1 刻み。先の新しい位置と、次へ残す 1 刻み分の移動を返す。Unity で動かした記録と 0.1 mm 以内で合う。
 ///
 /// Advanced は、勢いの後で戻りを当てる。Simplified は、戻りを速さとして Spring の割合だけ前の速さと混ぜるので、
@@ -3400,8 +3485,10 @@ fn step_group_solver(
 	world_scratch: &mut [Mat4],
 	bone_colliders: WorldColliderSelection<'_>,
 	dt: f32,
+	skip_fraction: f32,
 	mut profile: Option<&mut DynamicsStepProfile>,
 ) {
+	let mut skipped_motion = Vec3::ZERO;
 	let gravity_dir = Vec3::new(
 		group.parameters.gravity_dir[0],
 		group.parameters.gravity_dir[1],
@@ -3426,6 +3513,21 @@ fn step_group_solver(
 		let solver_anchor_pos = if is_child_translation_target { parent_pos } else { child_pos };
 
 		let target_rotation = (parent_rot * joint.rest_local_rotation).normalize();
+		// A stalled renderer drops elapsed time beyond the catch-up budget.
+		// Move both history points by the matching part of the root travel.
+		// This preserves velocity without imparting the entire gap as an impulse.
+		if skip_fraction > 0.0 {
+			if joint_index == 0 {
+				skipped_motion = (solver_anchor_pos - joint.last_child_pos) * skip_fraction;
+			}
+			joint.curr_tail += skipped_motion;
+			joint.prev_tail += skipped_motion;
+			joint.last_child_pos += skipped_motion;
+			joint.last_motion_pos += skipped_motion;
+			if let Some(target) = &mut joint.last_target_tail {
+				*target += skipped_motion;
+			}
+		}
 		let previous_orientation_vector = joint.curr_tail - joint.last_child_pos;
 		let (motion_pos, motion_rotation) =
 			motion_frame_from_world(world_scratch, joint.motion_frame_node, solver_anchor_pos, target_rotation);
@@ -4194,6 +4296,17 @@ fn select_group_world_colliders<'a>(
 
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn preview_gust_bounds_the_impulse_per_unit_length() {
+		for length in [0.001, 0.01, 0.05, 0.10, 0.5] {
+			let scale = super::preview_breeze_scale(length);
+			assert!(scale > 0.0 && scale <= 1.0);
+			assert!(scale / length <= 10.00001);
+		}
+		assert_eq!(super::preview_breeze_scale(0.0), 0.0);
+		assert_eq!(super::preview_breeze_scale(0.5), 1.0);
+	}
+
 	use super::*;
 	use un_avatar_core::{
 		UnaDocument, UnaDynamicsIntegrationType, UnaDynamicsLimit, UnaDynamicsSourceKind, UnaDynamicsWritebackMode, UnaMeshBuffers,
@@ -5098,6 +5211,7 @@ mod tests {
 				drag_force: 0.2,
 				center_node: None,
 				hit_radius: 0.0,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: Vec::new(),
 				pull_samples: Vec::new(),
@@ -5161,6 +5275,7 @@ mod tests {
 					drag_force: 0.2,
 					center_node: None,
 					hit_radius: 0.0,
+					first_anchor_radius: None,
 					hit_radius_samples: Vec::new(),
 					stiffness_samples: Vec::new(),
 					pull_samples: Vec::new(),
@@ -5239,6 +5354,7 @@ mod tests {
 					drag_force: 0.22,
 					center_node: None,
 					hit_radius: 0.0,
+					first_anchor_radius: None,
 					hit_radius_samples: Vec::new(),
 					stiffness_samples: vec![0.20, 0.10],
 					pull_samples: vec![0.34, 0.22],
@@ -5312,6 +5428,7 @@ mod tests {
 				drag_force: 0.4,
 				center_node: None,
 				hit_radius: 0.02,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: Vec::new(),
 				pull_samples: Vec::new(),
@@ -5381,6 +5498,7 @@ mod tests {
 				drag_force: 0.4,
 				center_node: None,
 				hit_radius: 0.02,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: Vec::new(),
 				pull_samples: Vec::new(),
@@ -5463,6 +5581,7 @@ mod tests {
 				drag_force: 0.0,
 				center_node: None,
 				hit_radius: 0.0,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: Vec::new(),
 				pull_samples: Vec::new(),
@@ -5535,6 +5654,7 @@ mod tests {
 				drag_force: 0.4,
 				center_node: None,
 				hit_radius: 0.0,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: Vec::new(),
 				pull_samples: Vec::new(),
@@ -5676,6 +5796,7 @@ mod tests {
 				drag_force: 0.0,
 				center_node: None,
 				hit_radius: 0.0,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: Vec::new(),
 				pull_samples: Vec::new(),
@@ -5745,6 +5866,7 @@ mod tests {
 				drag_force: 0.0,
 				center_node: None,
 				hit_radius: 0.0,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: Vec::new(),
 				pull_samples: Vec::new(),
@@ -5786,6 +5908,45 @@ mod tests {
 			axis.x.abs() < 1e-4,
 			"Hinge limit should project motion onto the hinge plane instead of allowing cone drift: axis={axis:?}"
 		);
+	}
+
+	#[test]
+	fn phys_bone_translation_is_independent_of_frame_batching() {
+		let settings = UnaSpringBoneSettings {
+			groups: vec![UnaSpringBoneGroup {
+				source_kind: un_avatar_core::UnaDynamicsSourceKind::VrcPhysBone,
+				enabled: true,
+				integration_type: UnaDynamicsIntegrationType::VrcSimplified,
+				pull: 0.2,
+				spring: 0.4,
+				bone_node_indices: vec![0, 1, 2],
+				..Default::default()
+			}],
+			..Default::default()
+		};
+		let run = |batch: usize, total: usize| {
+			let mut scene = UnaSceneSnapshot {
+				nodes: vec![node(0., Vec3::ZERO, vec![1]), node(0., Vec3::ZERO, vec![2]), node(0., -Vec3::Y * 0.1, vec![])],
+				roots: vec![0],
+				..Default::default()
+			};
+			let config = DynamicsPhysicsConfig { simulation_hz: 60., ..Default::default() };
+			let mut sim = DynamicsSimulator::new_with_config(&scene, &settings, vec![], config).unwrap();
+			for i in (batch..=total).step_by(batch) {
+				scene.nodes[0].transform[12] = i as f32 * 0.004;
+				sim.step(&mut scene, &settings, batch as f32 / 60.);
+				assert_eq!(scene.nodes[0].transform[12], i as f32 * 0.004);
+			}
+			world_from_snapshot(&scene)[2].transform_point3(Vec3::ZERO)
+		};
+		let reference = run(1, 8);
+		assert!((reference.x - 0.032).abs() > 0.001);
+		// The discarded interval must move the frame without adding velocity.
+		let delayed = run(16, 16) - Vec3::X * 0.032;
+		assert!(reference.distance(delayed) < 1e-5);
+		for batch in [2, 4, 8] {
+			assert!(reference.distance(run(batch, 8)) < 1e-5, "batch {batch}");
+		}
 	}
 
 	/// Unity で VRCPhysBone 1.1 を動かした記録と比べる。0.1 m の骨 6 本、Pull 0.2、Advanced だけ Stiffness 0.2。
@@ -6341,6 +6502,7 @@ mod tests {
 				drag_force: 0.4,
 				center_node: None,
 				hit_radius: 0.0,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: Vec::new(),
 				pull_samples: Vec::new(),
@@ -6406,6 +6568,7 @@ mod tests {
 				drag_force: 0.4,
 				center_node: None,
 				hit_radius: 0.03,
+				first_anchor_radius: None,
 				hit_radius_samples: vec![0.015, 0.006],
 				stiffness_samples: vec![0.7, 0.8],
 				pull_samples: vec![0.1, 0.2],
@@ -6470,6 +6633,7 @@ mod tests {
 					drag_force: 0.4,
 					center_node: None,
 					hit_radius: 0.0,
+					first_anchor_radius: None,
 					hit_radius_samples: Vec::new(),
 					stiffness_samples: Vec::new(),
 					pull_samples: Vec::new(),
@@ -6503,6 +6667,7 @@ mod tests {
 					drag_force: 0.4,
 					center_node: None,
 					hit_radius: 0.0,
+					first_anchor_radius: None,
 					hit_radius_samples: Vec::new(),
 					stiffness_samples: Vec::new(),
 					pull_samples: Vec::new(),
@@ -6568,6 +6733,7 @@ mod tests {
 			drag_force: 0.35,
 			center_node: None,
 			hit_radius: 0.0,
+			first_anchor_radius: None,
 			hit_radius_samples: Vec::new(),
 			stiffness_samples: Vec::new(),
 			pull_samples: Vec::new(),
@@ -6626,6 +6792,7 @@ mod tests {
 				drag_force: 0.4,
 				center_node: None,
 				hit_radius: 0.0,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: Vec::new(),
 				pull_samples: Vec::new(),
@@ -6682,6 +6849,7 @@ mod tests {
 				drag_force: 0.35,
 				center_node: None,
 				hit_radius: 0.0,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: Vec::new(),
 				pull_samples: Vec::new(),
@@ -6735,6 +6903,7 @@ mod tests {
 				drag_force: 0.4,
 				center_node: None,
 				hit_radius: 0.0,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: Vec::new(),
 				pull_samples: Vec::new(),
@@ -6789,6 +6958,7 @@ mod tests {
 				drag_force: 0.4,
 				center_node: None,
 				hit_radius: 0.0,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: Vec::new(),
 				pull_samples: vec![0.2, 0.8],
@@ -6846,6 +7016,7 @@ mod tests {
 				drag_force: 0.4,
 				center_node: None,
 				hit_radius: 0.0,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: vec![0.7, 0.8],
 				pull_samples: vec![0.1, 0.2],
@@ -7064,6 +7235,7 @@ mod tests {
 				drag_force: 0.4,
 				center_node: None,
 				hit_radius: 0.0,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: Vec::new(),
 				pull_samples: Vec::new(),
@@ -7422,6 +7594,7 @@ mod tests {
 				drag_force: 0.0,
 				center_node: None,
 				hit_radius: 0.0,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: Vec::new(),
 				pull_samples: Vec::new(),
@@ -7565,6 +7738,7 @@ mod tests {
 				drag_force: 0.4,
 				center_node: None,
 				hit_radius: 0.0,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: Vec::new(),
 				pull_samples: Vec::new(),
@@ -7619,6 +7793,7 @@ mod tests {
 				drag_force: 0.4,
 				center_node: None,
 				hit_radius: 0.0,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: Vec::new(),
 				pull_samples: Vec::new(),
@@ -7722,6 +7897,7 @@ mod tests {
 				drag_force: 0.3,
 				center_node: None,
 				hit_radius: 0.0,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: Vec::new(),
 				pull_samples: Vec::new(),
@@ -7783,6 +7959,7 @@ mod tests {
 					drag_force: 0.3,
 					center_node: None,
 					hit_radius: 0.0,
+					first_anchor_radius: None,
 					hit_radius_samples: Vec::new(),
 					stiffness_samples: Vec::new(),
 					pull_samples: Vec::new(),
@@ -7816,6 +7993,7 @@ mod tests {
 					drag_force: 0.3,
 					center_node: None,
 					hit_radius: 0.0,
+					first_anchor_radius: None,
 					hit_radius_samples: Vec::new(),
 					stiffness_samples: Vec::new(),
 					pull_samples: Vec::new(),
@@ -7849,6 +8027,7 @@ mod tests {
 					drag_force: 0.3,
 					center_node: None,
 					hit_radius: 0.0,
+					first_anchor_radius: None,
 					hit_radius_samples: Vec::new(),
 					stiffness_samples: Vec::new(),
 					pull_samples: Vec::new(),
@@ -7882,6 +8061,7 @@ mod tests {
 					drag_force: 0.3,
 					center_node: None,
 					hit_radius: 0.0,
+					first_anchor_radius: None,
 					hit_radius_samples: Vec::new(),
 					stiffness_samples: Vec::new(),
 					pull_samples: Vec::new(),
@@ -7936,6 +8116,7 @@ mod tests {
 					drag_force: 0.3,
 					center_node: None,
 					hit_radius: 0.0,
+					first_anchor_radius: None,
 					hit_radius_samples: Vec::new(),
 					stiffness_samples: Vec::new(),
 					pull_samples: Vec::new(),
@@ -7969,6 +8150,7 @@ mod tests {
 					drag_force: 0.3,
 					center_node: None,
 					hit_radius: 0.0,
+					first_anchor_radius: None,
 					hit_radius_samples: Vec::new(),
 					stiffness_samples: Vec::new(),
 					pull_samples: Vec::new(),
@@ -8002,6 +8184,7 @@ mod tests {
 					drag_force: 0.3,
 					center_node: None,
 					hit_radius: 0.0,
+					first_anchor_radius: None,
 					hit_radius_samples: Vec::new(),
 					stiffness_samples: Vec::new(),
 					pull_samples: Vec::new(),
@@ -8035,6 +8218,7 @@ mod tests {
 					drag_force: 0.3,
 					center_node: None,
 					hit_radius: 0.0,
+					first_anchor_radius: None,
 					hit_radius_samples: Vec::new(),
 					stiffness_samples: Vec::new(),
 					pull_samples: Vec::new(),
@@ -8068,6 +8252,7 @@ mod tests {
 					drag_force: 0.3,
 					center_node: None,
 					hit_radius: 0.0,
+					first_anchor_radius: None,
 					hit_radius_samples: Vec::new(),
 					stiffness_samples: Vec::new(),
 					pull_samples: Vec::new(),
@@ -8101,6 +8286,7 @@ mod tests {
 					drag_force: 0.3,
 					center_node: None,
 					hit_radius: 0.0,
+					first_anchor_radius: None,
 					hit_radius_samples: Vec::new(),
 					stiffness_samples: Vec::new(),
 					pull_samples: Vec::new(),
@@ -8160,6 +8346,7 @@ mod tests {
 				drag_force: 0.3,
 				center_node: None,
 				hit_radius: 0.0,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: Vec::new(),
 				pull_samples: Vec::new(),
@@ -8211,6 +8398,7 @@ mod tests {
 			drag_force: 0.3,
 			center_node: None,
 			hit_radius: 0.0,
+			first_anchor_radius: None,
 			hit_radius_samples: Vec::new(),
 			stiffness_samples: Vec::new(),
 			pull_samples: Vec::new(),
@@ -8276,6 +8464,7 @@ mod tests {
 				drag_force: 0.4,
 				center_node: None,
 				hit_radius: 0.0,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: Vec::new(),
 				pull_samples: Vec::new(),
@@ -8338,6 +8527,7 @@ mod tests {
 				drag_force: 0.4,
 				center_node: None,
 				hit_radius: 0.02,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: Vec::new(),
 				pull_samples: Vec::new(),
@@ -8395,6 +8585,7 @@ mod tests {
 				drag_force: 0.4,
 				center_node: None,
 				hit_radius: 0.0,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: Vec::new(),
 				pull_samples: Vec::new(),
@@ -8588,6 +8779,7 @@ mod tests {
 			drag_force: 0.2,
 			center_node: None,
 			hit_radius: 0.0,
+			first_anchor_radius: None,
 			hit_radius_samples: Vec::new(),
 			stiffness_samples: Vec::new(),
 			pull_samples: Vec::new(),
@@ -8688,6 +8880,7 @@ mod tests {
 					drag_force: 0.05,
 					center_node: None,
 					hit_radius: 0.0,
+					first_anchor_radius: None,
 					hit_radius_samples: Vec::new(),
 					stiffness_samples: Vec::new(),
 					pull_samples: Vec::new(),
@@ -8765,6 +8958,7 @@ mod tests {
 				drag_force: 0.3,
 				center_node: None,
 				hit_radius: 0.0,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: Vec::new(),
 				pull_samples: Vec::new(),
@@ -8819,6 +9013,7 @@ mod tests {
 				drag_force: 0.3,
 				center_node: None,
 				hit_radius: 0.0,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: Vec::new(),
 				pull_samples: Vec::new(),
@@ -8875,6 +9070,7 @@ mod tests {
 				drag_force: 0.0,
 				center_node: None,
 				hit_radius: 0.0,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: Vec::new(),
 				pull_samples: Vec::new(),
@@ -8933,6 +9129,7 @@ mod tests {
 				drag_force: 0.0,
 				center_node: None,
 				hit_radius: 0.0,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: Vec::new(),
 				pull_samples: Vec::new(),
@@ -8993,6 +9190,7 @@ mod tests {
 					drag_force: 0.0,
 					center_node: None,
 					hit_radius: 0.0,
+					first_anchor_radius: None,
 					hit_radius_samples: Vec::new(),
 					stiffness_samples: Vec::new(),
 					pull_samples: Vec::new(),
@@ -9060,6 +9258,7 @@ mod tests {
 				drag_force: 0.0,
 				center_node: Some(0),
 				hit_radius: 0.0,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: Vec::new(),
 				pull_samples: Vec::new(),
@@ -9116,6 +9315,7 @@ mod tests {
 				drag_force: 0.3,
 				center_node: None,
 				hit_radius: 0.0,
+				first_anchor_radius: None,
 				hit_radius_samples: Vec::new(),
 				stiffness_samples: Vec::new(),
 				pull_samples: Vec::new(),

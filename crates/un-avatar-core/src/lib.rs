@@ -1641,6 +1641,9 @@ pub struct UnaSpringBoneGroup {
 	pub center_node: Option<usize>,
 	#[serde(default)]
 	pub hit_radius: f32,
+	/// Radius at the first turning joint. Tip samples begin one point later.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub first_anchor_radius: Option<f32>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub hit_radius_samples: Vec<f32>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1719,6 +1722,8 @@ impl<'de> Deserialize<'de> for UnaSpringBoneGroup {
 			center_node: Option<usize>,
 			#[serde(default)]
 			hit_radius: f32,
+			#[serde(default)]
+			first_anchor_radius: Option<f32>,
 			#[serde(default, skip_serializing_if = "Vec::is_empty")]
 			hit_radius_samples: Vec<f32>,
 			#[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1779,6 +1784,7 @@ impl<'de> Deserialize<'de> for UnaSpringBoneGroup {
 			drag_force: group.drag_force,
 			center_node: group.center_node,
 			hit_radius: group.hit_radius,
+			first_anchor_radius: group.first_anchor_radius,
 			hit_radius_samples: group.hit_radius_samples,
 			stiffness_samples: group.stiffness_samples,
 			pull_samples: group.pull_samples,
@@ -1817,6 +1823,7 @@ pub struct UnaDynamicsParameters {
 pub struct UnaDynamicsChain<'a> {
 	pub bone_node_indices: &'a [usize],
 	pub interaction_start_index: usize,
+	pub first_anchor_radius: Option<f32>,
 	pub hit_radius_samples: &'a [f32],
 	pub stiffness_samples: &'a [f32],
 	pub pull_samples: &'a [f32],
@@ -1974,6 +1981,7 @@ impl<'a> UnaDynamicsGroup<'a> {
 			chain: UnaDynamicsChain {
 				bone_node_indices: &group.bone_node_indices,
 				interaction_start_index: group.interaction_chain_start_index.min(group.bone_node_indices.len()),
+				first_anchor_radius: group.first_anchor_radius,
 				hit_radius_samples: &group.hit_radius_samples,
 				stiffness_samples: &group.stiffness_samples,
 				pull_samples: &group.pull_samples,
@@ -8776,6 +8784,7 @@ mod tests {
 					drag_force: 0.3,
 					center_node: Some(10),
 					hit_radius: 0.04,
+					first_anchor_radius: None,
 					hit_radius_samples: Vec::new(),
 					stiffness_samples: Vec::new(),
 					pull_samples: Vec::new(),

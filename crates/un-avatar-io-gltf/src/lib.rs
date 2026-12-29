@@ -3670,6 +3670,15 @@ fn unavatar_dynamics_settings(
 					})
 					.unzip();
 				let hit_radius_samples = unavatar_dynamics_radius_samples(item, hit_radius, &tip_positions);
+				// Store the first anchor separately from the tip samples. At a fork
+				// the first turning joint can already be partway along the curve.
+				let first_anchor_radius = if source_kind == UnaDynamicsSourceKind::VrcPhysBone && !hit_radius_samples.is_empty() {
+					let depth = if prepended_parent_anchor { 0 } else { 1 + start_depth };
+					let at = (depth as f32 / deepest as f32).min(1.0);
+					unavatar_dynamics_radius_samples(item, hit_radius, &[at]).first().copied()
+				} else {
+					None
+				};
 				let stiffness_samples = unavatar_dynamics_curve_samples(item, stiffness, &positions, "stiffnessCurve", "stiffness_curve");
 				let pull_samples = unavatar_dynamics_curve_samples(item, pull, &positions, "pullCurve", "pull_curve");
 				let spring_samples = unavatar_dynamics_curve_samples(item, spring, &positions, "springCurve", "spring_curve");
@@ -3743,6 +3752,7 @@ fn unavatar_dynamics_settings(
 					drag_force,
 					center_node: (start_depth > 0 && immobile_type == UnaDynamicsImmobileType::AllMotion).then_some(motion_root),
 					hit_radius,
+					first_anchor_radius,
 					hit_radius_samples,
 					stiffness_samples,
 					pull_samples,
@@ -14831,13 +14841,20 @@ mod tests {
 					"id": "multi_child",
 					"source": "vrc_physbone",
 					"roots": [{"nodeId": "node_root", "path": "Parent/Root"}],
-					"multiChildType": "First"
+					"multiChildType": "First",
+					"radius": 0.1,
+					"radiusCurve": {"keys": [{"time": 0.5, "value": 0.0}, {"time": 1.0, "value": 1.0}]}
 				}]
 			}),
 		};
 		let mut report = ImportReport::default();
 		let settings = unavatar_dynamics_settings(&mut scene, &unavatar, &mut report).expect("dynamics");
 
+		for group in &settings.groups {
+			assert_eq!(group.hit_radius, 0.1);
+			assert_eq!(group.first_anchor_radius, Some(0.0));
+			assert_eq!(group.hit_radius_samples[0], 0.1);
+		}
 		let mut chains = settings
 			.groups
 			.iter()

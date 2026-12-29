@@ -13316,7 +13316,7 @@ impl GpuState {
 		if !wardrobe_transition_only {
 			if let (Some(doc_arc), Some(sim)) = (&self.document, &mut self.dynamics_sim) {
 				if let Some(elapsed) = self.breeze {
-					sim.push(breeze_at(elapsed), dt);
+					sim.preview_breeze(breeze_at(elapsed), dt);
 					self.breeze = Some(elapsed + dt).filter(|t| *t < BREEZE_SECONDS);
 				}
 				if let Ok(mut doc) = doc_arc.write() {
