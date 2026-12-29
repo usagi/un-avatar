@@ -1,7 +1,7 @@
 schema = 1
 id = "un-avatar"
 name = "U.N. Avatar"
-homepage = "https://usagi.github.io/un-avatar/"
+homepage = "https://usagi.network/software/un-avatar/"
 
 [summary]
 ja = "VRChat のアバターを、質感・揺れ物・衣装ごと配信の舞台へ"
