@@ -54,6 +54,10 @@ If you changed colors or clothes in a Unity project, use the exporter.
 2. **Export**: in Unity, open **Tools → U.N. Avatar → Export .unavatar**. Set **Avatar Root** to your avatar and **Output** to where the file goes. Choose **Current to Base Only** in **Export Mode**, then press **Export**.
 3. **Bring it on stage**: drop the `.unavatar` file onto the U.N. Avatar window.
 
+If VCC does not open, paste the URL below into **Settings → Packages → Add Repository**. Existing subscribers can update without adding it again.
+
+`https://usagi.github.io/un-avatar/vcc/index.json`
+
 ![Exporter controls: 1 menu, 2 avatar and output, 3 outfits and export](assets/v2-getting-started/exporter-workflow.svg)
 
 The avatar stands on stage just as it looks in Unity, with its materials, PhysBone sway, expressions, and menu accessories.
@@ -140,7 +144,7 @@ If you exported the avatar from Unity, export again with Exporter 3.0 to include
 In Unity, open **Window → Package Manager → Add package from git URL** and enter:
 
 ```text
-https://github.com/usagi/un-avatar.git?path=/unity/un-avatar-unity-exporter
+https://github.com/usagi/un-avatar.git?path=/unity/un-avatar-unity-exporter#3.0.0
 ```
 
 ### Rights

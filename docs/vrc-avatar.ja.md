@@ -54,6 +54,10 @@ Unity のプロジェクトで色や衣装を変えたアバターは、Exporter
 2. **書き出す**：Unity の **Tools → U.N. Avatar → Export .unavatar** を開き、**Avatar Root** にアバターを、**Output** に保存先を指定します。**Export Mode** を **Current to Base Only** にして **Export** を押します。
 3. **舞台に呼ぶ**：できた `.unavatar` を、U.N. Avatar の窓へ落とします。
 
+VCC が開かない場合は **Settings → Packages → Add Repository** で次の URL を登録してください。すでに登録済みなら、同じリポジトリから更新できます。
+
+`https://usagi.github.io/un-avatar/vcc/index.json`
+
 ![Exporter の操作。1 はメニュー、2 はアバターと保存先、3 は衣装の登録と書き出し](assets/v2-getting-started/exporter-workflow.svg)
 
 これで、いま Unity に見えている姿のまま舞台に立ちます。質感、PhysBone の揺れ、表情、メニューの小物も一緒に入ります。
@@ -140,7 +144,7 @@ Unity から書き出したアバターは、Exporter 3.0 で書き出し直す�
 Unity の **Window → Package Manager → Add package from git URL** に、次を入れます。
 
 ```text
-https://github.com/usagi/un-avatar.git?path=/unity/un-avatar-unity-exporter
+https://github.com/usagi/un-avatar.git?path=/unity/un-avatar-unity-exporter#3.0.0
 ```
 
 ### 権利

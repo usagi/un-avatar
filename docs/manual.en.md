@@ -8,7 +8,7 @@
 2. **Choose an avatar**: Press **Choose an avatar**, or drop a file onto the window. It goes on stage right away. For a VRChat avatar, drop the `.unitypackage` or ZIP you bought to open the [dressing screen](vrc-avatar.en.md). VRM files work as they are.
 3. **Receive it in OBS**: Add a "Spout2 Capture" source in OBS and pick the same name as **Name shown in OBS**.
 
-**Trying the beta** — Close the current app, back up your settings and install the beta in a separate folder. To go back, close the beta and use the previous version with the settings you backed up.
+**Before updating** — Close the app and back up your settings. To go back, restore the previous version and its matching settings.
 
 **Background and frame** — Select the avatar on stage and open **Settings → Output and window**. Enable **Clear background** for transparency in OBS. Set **Show the window frame** separately. Select **Save**, then **Call again now** if prompted. This briefly interrupts video, so check it before going live.
 
@@ -24,19 +24,26 @@ Every running avatar stands here. Select one to change its **outfit, accessories
 
 **Motion**, near the bottom of the right column, shows which app moves the body, face, eyes, hands and mouth. If your avatar is stuck in an odd pose, press **Reset pose**. The bones and expressions return to how they started, and your avatar follows again as soon as motion arrives.
 
-![Stage](images/manual-home.png)
+![Stage](images/manual-home-en.png)
 
 ### Avatars
 
 Choose on the left, change on the right. Adjust the **Look** while watching the live picture. A bar at the bottom appears while changes are unsaved.
 
-![Avatar look](images/manual-avatars.png)
+![Avatar look](images/manual-avatars-en.png)
 
 ### Dress an avatar
 
 Pick an avatar and outfits straight from the `.unitypackage` files you bought, and call the avatar on stage. You do not need Unity. See [Put your VRChat avatar on stage](vrc-avatar.en.md).
 
 ![Dressing screen](images/manual-dress.png)
+
+### Check a sleeve that clips
+
+Select the avatar on stage and choose **Adjust outfit fit**. Click the problem area on the .unavatar model. Hover over **Body** and **Outfit** candidates to preview the affected area. The simplified view is for editing. The available shapes depend on the model.
+
+**Save & apply** changes only this outfit on this avatar. Use **View stage → Inspect in detail** to check another angle without moving the camera on your stream.
+
 
 ## FAQ
 
@@ -61,7 +68,9 @@ Add more with **Add an avatar** or **Duplicate**, then call them from **Backstag
 
 - Under **Avatars → Basics → Outfit changes**, choose Dissolve (default), Wipe, Crossfade, Slide or No entrance or exit. Your choice takes effect on the next change. Press **Save** to keep it for the next session.
 - **Choose an image or video** replaces the hanger. Keep the file in place. If it cannot be read, the default sign appears. **Use the default** leaves your file intact.
-- PNG, APNG, GIF and WebP support up to 4096 pixels per side and 16 MiB. MP4 and WebM support up to 64 MiB and require a separate FFmpeg installation. Add ffmpeg to PATH and restart the app. Videos play at 24 fps.
+- PNG, APNG, GIF and WebP support up to 4096 pixels per side and 16 MiB. MP4 and WebM support up to 64 MiB and play at 24 fps.
+- **First video** · On Windows x64, if FFmpeg is missing, choose OK to download about 179 MB from [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-11-30-12-45). UNA checks the download and loads your video locally. No upload, administrator access or restart is required. Cancel keeps the current sign.
+- **Manual setup** · If unavailable, add a trusted FFmpeg to PATH and restart UNA and Renderer. The dedicated copy is in %LOCALAPPDATA%\UN Avatar\tools\ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-9.1. If damaged, close both apps, move only this folder aside and select the video again.
 - Use up to 10 seconds for videos and animations, with at most 300 frames for animated images. **Wait for one full play before returning** waits for both the first cycle and the outfit. Only the visuals repeat if changing takes longer.
 - Videos with audio start at 100% volume. Set **Video volume** to 0% to mute. In OBS, capture Renderer application audio separately from the Spout image.
 - The outfits chosen in **Avatars → Dress an avatar** are listed here. For an avatar you changed in Unity, register outfits in **Wardrobe** in the U.N. Avatar Exporter and export it.
