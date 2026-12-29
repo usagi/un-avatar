@@ -66,6 +66,8 @@ Add more with **Add an avatar** or **Duplicate**, then call them from **Backstag
 
 ### Outfits
 
+- If toes stick through shoes, rebuild the outfit from the original packages. Avatar looks for a foot pose that fits the shoes.
+- If fabric looks metallic, try **Match outfit materials to the FBX** when creating the file. This applies to all outfits in that file. If it changes an intentional material override, turn it off and rebuild.
 - Under **Avatars → Basics → Outfit changes**, choose Dissolve (default), Wipe, Crossfade, Slide or No entrance or exit. Your choice takes effect on the next change. Press **Save** to keep it for the next session.
 - **Choose an image or video** replaces the hanger. Keep the file in place. If it cannot be read, the default sign appears. **Use the default** leaves your file intact.
 - PNG, APNG, GIF and WebP support up to 4096 pixels per side and 16 MiB. MP4 and WebM support up to 64 MiB and play at 24 fps.
