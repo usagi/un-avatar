@@ -20,6 +20,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            fontconfig \
+            fonts-noto-cjk \
             libasound2-dev \
             libgtk-3-dev \
             libxdo-dev \
