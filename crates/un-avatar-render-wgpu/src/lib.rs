@@ -3206,6 +3206,17 @@ impl AvatarApp {
 	}
 
 	#[cfg(windows)]
+	fn report_tray_result(&self, result: Result<(), String>) {
+		if let Err(error) = result {
+			eprintln!("un-avatar-renderer: {error}");
+			if let Some(status) = &self.runtime_status
+				&& let Ok(mut st) = status.lock()
+			{
+				st.tray_failures = st.tray_failures.saturating_add(1);
+			}
+		}
+	}
+	#[cfg(windows)]
 	fn handle_renderer_tray_action(&mut self, event_loop: &ActiveEventLoop, action: renderer_tray::RendererTrayAction) {
 		use renderer_tray::RendererTrayAction;
 		if let Some(events) = renderer_tray_output_events(&action) {
@@ -3222,36 +3233,12 @@ impl AvatarApp {
 			| RendererTrayAction::SetSpoutPreview
 			| RendererTrayAction::SetSpoutOnly
 			| RendererTrayAction::SetSpoutResolution { .. } => {}
-			RendererTrayAction::SaveSpoutToProfile => {
-				if let Err(error) = self.save_tray_spout_to_profile() {
-					eprintln!("un-avatar-renderer: {error}");
-				}
-			}
-			RendererTrayAction::SaveWindowToProfile => {
-				if let Err(error) = self.save_tray_window_to_profile() {
-					eprintln!("un-avatar-renderer: {error}");
-				}
-			}
-			RendererTrayAction::RestoreWindowFromProfile => {
-				if let Err(error) = self.restore_tray_window_from_profile() {
-					eprintln!("un-avatar-renderer: {error}");
-				}
-			}
-			RendererTrayAction::SaveCameraToProfile => {
-				if let Err(error) = self.save_tray_camera_to_profile() {
-					eprintln!("un-avatar-renderer: {error}");
-				}
-			}
-			RendererTrayAction::RestoreCameraFromProfile => {
-				if let Err(error) = self.restore_tray_camera_from_profile() {
-					eprintln!("un-avatar-renderer: {error}");
-				}
-			}
-			RendererTrayAction::SaveWardrobeToProfile => {
-				if let Err(error) = self.save_tray_wardrobe_to_profile() {
-					eprintln!("un-avatar-renderer: {error}");
-				}
-			}
+			RendererTrayAction::SaveSpoutToProfile => self.report_tray_result(self.save_tray_spout_to_profile()),
+			RendererTrayAction::SaveWindowToProfile => self.report_tray_result(self.save_tray_window_to_profile()),
+			RendererTrayAction::RestoreWindowFromProfile => self.report_tray_result(self.restore_tray_window_from_profile()),
+			RendererTrayAction::SaveCameraToProfile => self.report_tray_result(self.save_tray_camera_to_profile()),
+			RendererTrayAction::RestoreCameraFromProfile => self.report_tray_result(self.restore_tray_camera_from_profile()),
+			RendererTrayAction::SaveWardrobeToProfile => self.report_tray_result(self.save_tray_wardrobe_to_profile()),
 			RendererTrayAction::SetAlwaysOnTop(always_on_top) => {
 				let _ = self.event_proxy.send_event(RendererControlEvent::SetWindow {
 					decorations: None,
@@ -4530,6 +4517,7 @@ impl AvatarApp {
 			status.hand_signs = gpu.map(|g| g.hand_signs()).unwrap_or_default();
 			status.playing_motion = gpu.and_then(|g| g.playing_motion()).map(String::from);
 			status.failed_motions = gpu.map(|g| g.failed_motions()).unwrap_or_default();
+			status.devices_paused = gpu.and_then(|g| g.devices.paused_when_configured());
 			status.motion_signs_arriving = gpu.is_some_and(|g| g.motion_signs_arriving());
 			status.motion_sources = gpu.map(|g| g.motion_sources()).unwrap_or_default();
 			#[cfg(windows)]
@@ -8019,6 +8007,10 @@ struct RendererRuntimeSnapshot {
 	hand_signs: gpu::hand_signs::Status,
 	/// 両手の合図を見分ける U.N. Motion から届いているか。
 	motion_signs_arriving: bool,
+	#[serde(default)]
+	devices_paused: Option<bool>,
+	#[serde(default)]
+	tray_failures: u64,
 	/// 部位ごとの、動きの届き先。
 	motion_sources: Vec<gpu::motion_sources::Source>,
 	/// ほかに取られていて、効いていないキー。
@@ -8283,6 +8275,8 @@ fn initial_runtime_snapshot(opts: &AvatarWindowOptions) -> RendererRuntimeSnapsh
 		lip_sync_status: None,
 		hand_signs: Default::default(),
 		motion_signs_arriving: false,
+		devices_paused: None,
+		tray_failures: 0,
 		motion_sources: Vec::new(),
 		hotkeys_taken: Vec::new(),
 		runtime_requires_audio_link_texture: false,

@@ -28,6 +28,10 @@ Every running avatar stands here. Select one to change its **outfit, accessories
 
 ### Avatars
 
+The six tabs below the avatar name stay in view as you scroll. The underline marks the current tab. Each avatar and tab keeps its own scroll position until you close the window. Use Tab and Shift+Tab to move between controls and Page Up or Page Down to scroll a list or panel.
+
+The stage panel keeps the selected avatar’s name and status visible. Check reception in OBS separately from Spout2 output. If output fails, open **Settings → Log** and select a row to read the whole message.
+
 Choose on the left, change on the right. Adjust the **Look** while watching the live picture. A bar at the bottom appears while changes are unsaved.
 
 ![Avatar look](images/manual-avatars-en.png)
@@ -176,6 +180,11 @@ Use these over the avatar window.
 - To stop this, turn off **Stand naturally without motion** in the same place.
 
 ### Devices at hand (keyboard, mouse, gamepad)
+
+Select **Devices at hand** at the top of **Motion** to jump to the controls. After enabling a device, select **Assign pause key** to set a shortcut.
+
+![Motion after scrolling to the device controls](images/devices-en.png)
+
 - Turn on what you want to show in **Devices at hand** under **Avatars → Motion**. The avatar's hands and fingers follow what you do. **Try it** shows how it looks.
 - The mouse can also take the shape of a **trackball** with a large ball under the fingers. Either shape follows the mouse or trackball you use.
 - At first, **Show other keys than yours** is on, so viewers cannot see what you type. They can still see how many keys you press, and when.

@@ -126,6 +126,9 @@ pub struct RendererSnapshot {
 	pub spout_enabled: bool,
 	/// OBS へ出す設定なのに、送れていない。
 	pub spout_failing: bool,
+	pub devices_paused: Option<bool>,
+	pub tray_failures: u64,
+	pub spout_sent: bool,
 	pub camera_locked: bool,
 	pub surface_size: Option<(u32, u32)>,
 	pub uptime_secs: u64,
@@ -371,6 +374,12 @@ struct RawTelemetry {
 	spout_available: bool,
 	#[serde(default)]
 	spout_consecutive_failures: u32,
+	#[serde(default)]
+	spout_frames_sent: u64,
+	#[serde(default)]
+	devices_paused: Option<bool>,
+	#[serde(default)]
+	tray_failures: u64,
 	#[serde(default)]
 	expression_presets: Vec<String>,
 	#[serde(default)]
@@ -939,6 +948,9 @@ fn run_backend(rx: mpsc::Receiver<BackendCmd>, proxy: EventLoopProxy<AppEvent>) 
 							scene_state: "starting".into(),
 							spout_enabled: false,
 							spout_failing: false,
+							devices_paused: None,
+							tray_failures: 0,
+							spout_sent: false,
 							camera_locked: false,
 							surface_size: None,
 							uptime_secs: 0,
@@ -1349,6 +1361,9 @@ fn run_backend(rx: mpsc::Receiver<BackendCmd>, proxy: EventLoopProxy<AppEvent>) 
 								t.scene_state.clone()
 							},
 							spout_enabled: mc.spout_enabled,
+							devices_paused: t.devices_paused,
+							tray_failures: t.tray_failures,
+							spout_sent: t.spout_frames_sent > 0 && t.spout_consecutive_failures == 0,
 							spout_failing: t.spout_enabled && (!t.spout_available || t.spout_consecutive_failures > 30),
 							camera_locked: mc.camera_locked,
 							surface_size,

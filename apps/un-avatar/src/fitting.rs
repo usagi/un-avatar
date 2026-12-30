@@ -57,6 +57,7 @@ pub enum Op {
 	Discard,
 	Undo,
 	Redo,
+	Previous,
 	More,
 	Reset,
 	Front,
@@ -367,7 +368,7 @@ pub struct Editor {
 	zoom: f32,
 	center: Vec3,
 	pub point: Option<Vec3>,
-	pub search: String,
+	pub search: unuit_ui::Field,
 	pub typing: bool,
 	near: Vec<usize>,
 	pub comparing: bool,
@@ -409,7 +410,7 @@ impl Editor {
 			zoom: 1.,
 			center,
 			point: None,
-			search: String::new(),
+			search: unuit_ui::Field::new(unuit_ui::Editor::new(String::new()).expect("empty query"), 128),
 			typing: false,
 			comparing: false,
 		};
@@ -477,7 +478,7 @@ impl Editor {
 		self.render()
 	}
 	pub fn filter(&mut self) {
-		let q = self.search.to_lowercase();
+		let q = self.search.value().to_lowercase();
 		self.list = if q.is_empty() {
 			self.near.clone()
 		} else {
@@ -533,6 +534,10 @@ impl Editor {
 				for (v, k) in self.values.iter_mut().zip(&self.scene.keys) {
 					*v = k.auto
 				}
+			}
+			Op::Previous => {
+				self.page = self.page.saturating_sub(3);
+				return;
 			}
 			Op::More => {
 				self.page = if self.page + 3 < self.list.len() { self.page + 3 } else { 0 };

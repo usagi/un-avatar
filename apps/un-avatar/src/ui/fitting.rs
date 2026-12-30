@@ -305,26 +305,33 @@ pub(super) fn draw(ui: &mut Painter<'_>, room: &Room, w: f32, h: f32) {
 			"Click a spot, then hover over a match to try it.",
 		),
 	);
-	let q = if ed.search.is_empty() && !ed.typing {
-		tr("キー名・パーツ名で検索", "Find shape or part").to_string()
+	let search = area(x, 142., bw, 34.);
+	if ed.typing {
+		ui.rect(search, 8., p.input_bg, 1., 0.);
+		ui.rect(search, 8., p.border_focus, 1., 1.5);
+		let inner = area(x + 10., search.y, search.w - 20., search.h);
+		ui.edit_text(search, inner, inner, Fit(Op::Search), &ed.search);
 	} else {
-		format!("{}{}", ed.search, if ed.typing { "│" } else { "" })
-	};
-	ui.key_button(area(x, 142., bw, 34.), &q, Fit(Op::Search), false);
-	let count = ed.list.len();
-	let title = format!("{}   {} / {}", tr("候補", "Matches"), (ed.page + 3).min(count), count);
-	ui.text(x, 181., bw - 135., 32., 14., true, p.key_primary, &title);
-	if count > 3 {
+		let q = ed.search.value();
 		ui.key_button(
-			area(x + bw - 126., 181., 126., 30.),
-			if ed.page + 3 < count {
-				tr("次の候補", "Next")
+			search,
+			if q.is_empty() {
+				tr("キー名・パーツ名で検索", "Find shape or part")
 			} else {
-				tr("上位3件", "First three")
+				q
 			},
-			Fit(Op::More),
+			Fit(Op::Search),
 			false,
-		)
+		);
+	}
+	let count = ed.list.len();
+	let title = format!("{}–{} / {}", (ed.page + 1).min(count), (ed.page + 3).min(count), count);
+	ui.text(x, 181., bw - 150., 32., 14., true, p.key_primary, &title);
+	if ed.page > 0 {
+		ui.key_button(area(x + bw - 148., 181., 70., 30.), tr("前へ", "Prev"), Fit(Op::Previous), false);
+	}
+	if ed.page + 3 < count {
+		ui.key_button(area(x + bw - 74., 181., 74., 30.), tr("次へ", "Next"), Fit(Op::More), false);
 	}
 	let step = ((h - 324.) / 3.).clamp(95., 134.);
 	for (row, &i) in ed.list.iter().skip(ed.page).take(3).enumerate() {

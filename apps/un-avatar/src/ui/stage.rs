@@ -243,7 +243,9 @@ fn draw_actor(ui: &mut Painter<'_>, stage: &Layout, index: usize) {
 	ui.rect(badge, 10., p.key_primary, if selected { 1. } else { 0.45 }, 1.2);
 	ui.text_center(badge, 17., true, p.text, &r.profile_name);
 	ui.hit(action, badge);
-	let (text, bad) = if dressing {
+	let (text, bad) = if r.spout_enabled && r.spout_failing {
+		(s.tr(Msg::RowVideoFailing).to_owned(), true)
+	} else if dressing {
 		(s.i18n.tr(Msg::ActorDressing).to_string(), false)
 	} else {
 		condition_text(s, condition)
@@ -577,14 +579,29 @@ fn draw_side(ui: &mut Painter<'_>, b: Bounds) -> f32 {
 	let condition = s.condition(r);
 	let ja = s.i18n.is_japanese();
 	let foot = FOOT;
-	let inner = area(b.x - 6., b.y, b.w + 12., b.h - foot);
+	let (mut status, mut warn) = condition_text(s, condition);
+	if r.spout_enabled && r.spout_failing {
+		status = s.tr(Msg::RowVideoFailing).into();
+		warn = true;
+	}
+	ui.text(b.x, b.y, b.w, 28., 19., true, p.text, &r.profile_name);
+	ui.text(
+		b.x,
+		b.y + 28.,
+		b.w,
+		21.,
+		13.,
+		true,
+		if warn { p.warning } else { p.text_secondary },
+		&status,
+	);
+	let top = b.y + 56.;
+	let inner = area(b.x - 6., top, b.w + 12., b.h - foot - 56.);
 	ui.region = Some(Region { bounds: inner });
 	let scroll = s.current_scroll();
 	let actor = s.stage.actors.get(&r.id);
 	let overflow = ui.with_clip(inner, |ui| {
-		let mut y = b.y - scroll;
-		ui.text(b.x, y, b.w, 30., 20., true, p.text, &r.profile_name);
-		y += 32.;
+		let mut y = top - scroll;
 		let sub = match condition {
 			Condition::Good => Msg::SideGood,
 			Condition::Preparing | Condition::Waiting => Msg::SideWaiting,
@@ -720,6 +737,19 @@ fn draw_side(ui: &mut Painter<'_>, b: Bounds) -> f32 {
 				y += 4.;
 			}
 		}
+		if r.devices_paused.is_some() {
+			ui.text(
+				b.x,
+				y,
+				b.w,
+				26.,
+				13.,
+				true,
+				p.text,
+				super::pages::device_status(r.devices_paused, ja),
+			);
+			y += 32.;
+		}
 		let video = match (r.spout_enabled, r.spout_failing) {
 			(true, true) => Msg::RowVideoFailing,
 			(true, false) => Msg::RowVideoOn,
@@ -731,8 +761,12 @@ fn draw_side(ui: &mut Painter<'_>, b: Bounds) -> f32 {
 			b,
 			y,
 			Msg::RowVideo,
-			s.i18n.tr(video),
-			r.spout_enabled.then_some(!r.spout_failing),
+			if r.spout_enabled && !r.spout_failing && r.spout_sent {
+				if ja { "Spout2 送信中" } else { "Spout2 sending" }
+			} else {
+				s.i18n.tr(video)
+			},
+			(r.spout_enabled && (r.spout_failing || r.spout_sent)).then_some(!r.spout_failing),
 			Some((switch, Action::RendererToggleSpout(r.id))),
 		);
 		let fps = r.fps.map_or_else(

@@ -445,11 +445,14 @@ struct ShellApp {
 	backend: mpsc::Sender<BackendCmd>,
 	tray: TrayController,
 	hits: Vec<(Action, Bounds)>,
+	focus_order: Vec<ui::FocusTarget>,
+	body: Option<Bounds>,
 	max_scroll: f32,
 	list_rect: Option<Bounds>,
 	list_max: f32,
 	/// 変換を受け取っている欄。
 	ime_for: Option<FieldId>,
+	search_ime: bool,
 	ime_anchor: ImeAnchor,
 	/// 欄の文字をなぞって選んでいる。
 	selecting: bool,
@@ -472,6 +475,21 @@ impl ShellApp {
 	fn fit_event(&mut self, event: &WindowEvent) -> bool {
 		use Action::Fit;
 		use fitting::Op;
+		if let Some(ed) = self.state.fitting.as_mut().and_then(|r| r.editor.as_mut()).filter(|e| e.typing) {
+			match event {
+				WindowEvent::Ime(ime) => {
+					let _ = ed.search.ime(ime);
+					ed.hover(None);
+					ed.filter();
+					return true;
+				}
+				WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Released => {
+					let _ = ed.search.keyboard(event, self.mods, &mut self.clipboard);
+					return true;
+				}
+				_ => {}
+			}
+		}
 		match event {
 			WindowEvent::CursorMoved { position, .. } => {
 				self.cursor = (position.x as f32 / self.scale, position.y as f32 / self.scale);
@@ -523,6 +541,19 @@ impl ShellApp {
 				}
 				if let Some(ed) = self.state.fitting.as_mut().and_then(|r| r.editor.as_mut()) {
 					ed.hover(None);
+					if hit == Some(Fit(Op::Search))
+						&& *state == ElementState::Pressed
+						&& ed.typing
+						&& let Some(view) = self
+							.fonts
+							.edit
+							.as_ref()
+							.filter(|v| v.action == Fit(Op::Search) && v.run.plan().display() == ed.search.value())
+					{
+						let _ = ed
+							.search
+							.point(view.run.plan(), self.cursor.0 - view.inner.x, view.scroll, self.mods.shift_key());
+					}
 					if let Some(action @ Fit(op @ (Op::Slide(_) | Op::Pick))) = hit
 						&& let Some((_, b)) = self.hits.iter().find(|(a, _)| *a == action)
 					{
@@ -584,13 +615,14 @@ impl ShellApp {
 					return true;
 				}
 				if ed.typing {
-					match &event.logical_key {
-						Key::Named(NamedKey::Escape | NamedKey::Enter | NamedKey::Tab) => ed.typing = false,
-						Key::Named(NamedKey::Backspace) => {
-							ed.search.pop();
+					if event.logical_key == Key::Named(NamedKey::Tab) && !ed.search.composing() {
+						ed.typing = false;
+					} else {
+						match ed.search.keyboard(event, self.mods, &mut self.clipboard) {
+							Ok(Reply::Submit) => ed.typing = false,
+							Ok(Reply::Forward) if event.logical_key == Key::Named(NamedKey::Escape) => ed.typing = false,
+							_ => {}
 						}
-						Key::Character(s) if ed.search.len() < 128 && !self.mods.control_key() => ed.search.push_str(s),
-						_ => {}
 					}
 					ed.hover(None);
 					ed.filter();
@@ -701,41 +733,57 @@ impl ShellApp {
 	}
 
 	fn move_focus(&mut self, back: bool) {
-		let mut order: Vec<Action> = Vec::new();
-		for (action, _) in &self.hits {
-			if !order.contains(action) {
-				order.push(*action);
-			}
-		}
-		if order.is_empty() {
+		let n = self.focus_order.len();
+		if n == 0 {
 			return;
 		}
-		let at = self.state.focused.and_then(|f| order.iter().position(|a| *a == f));
+		let at = self.state.focused.and_then(|f| self.focus_order.iter().position(|t| t.action == f));
 		let next = match (at, back) {
-			(Some(i), false) => (i + 1) % order.len(),
-			(Some(i), true) => (i + order.len() - 1) % order.len(),
+			(Some(i), false) => (i + 1) % n,
+			(Some(i), true) => (i + n - 1) % n,
 			(None, false) => 0,
-			(None, true) => order.len() - 1,
+			(None, true) => n - 1,
 		};
-		self.state.focused = Some(order[next]);
+		let target = self.focus_order[next];
+		self.scroll_by(target.list, target.reveal());
+		self.state.focused = Some(target.action);
+	}
+	fn scroll_by(&mut self, list: bool, dy: f32) {
+		if list {
+			let pos = &mut self.state.list_scroll[AppState::tab_index(self.state.tab)];
+			*pos = (*pos + dy).clamp(0., self.list_max);
+		} else {
+			self.state
+				.set_current_scroll((self.state.current_scroll() + dy).clamp(0., self.max_scroll));
+		}
+		if let Some(w) = &self.window {
+			w.request_redraw();
+		}
 	}
 
 	/// 欄を移る時は、前の欄の変換を終わらせてから次を始める。
 	fn sync_ime(&mut self) {
 		let now = self.state.active_field.as_ref().map(|(id, _)| *id);
-		if now == self.ime_for {
+		let searching = self
+			.state
+			.fitting
+			.as_ref()
+			.and_then(|r| r.editor.as_ref())
+			.is_some_and(|e| e.typing);
+		if now == self.ime_for && searching == self.search_ime {
 			return;
 		}
 		self.ime_anchor.reset();
 		if let Some(w) = &self.window {
-			if self.ime_for.is_some() {
+			if self.ime_for.is_some() || self.search_ime {
 				w.set_ime_allowed(false);
 			}
-			if now.is_some() {
+			if now.is_some() || searching {
 				w.set_ime_allowed(true);
 			}
 		}
 		self.ime_for = now;
+		self.search_ime = searching;
 	}
 
 	/// 書いている欄の、押した場所へ移る。まだ描いていない欄なら、描いた後で移る。
@@ -745,7 +793,7 @@ impl ShellApp {
 			.fonts
 			.edit
 			.as_ref()
-			.filter(|e| e.id == *id && e.run.plan().display() == field.value());
+			.filter(|e| e.action == Action::FocusField(*id) && e.run.plan().display() == field.value());
 		let Some(view) = view else {
 			self.point_later = Some((x, extend));
 			return;
@@ -807,8 +855,12 @@ impl ShellApp {
 			win.set_theme(Some(if dark { WinitTheme::Dark } else { WinitTheme::Light }));
 			self.last_dark = Some(dark);
 		}
-		self.tray
-			.sync(self.state.settings.system_tray_enabled, self.state.brand.as_ref(), &self.state.i18n);
+		self.tray.sync(
+			self.state.settings.system_tray_enabled,
+			self.state.brand.as_ref(),
+			&self.state.i18n,
+			self.state.renderers.len(),
+		);
 		let size = win.inner_size();
 		if size.width == 0 || size.height == 0 {
 			return;
@@ -831,14 +883,30 @@ impl ShellApp {
 			&self.state,
 		);
 		self.hits = out.hits;
+		self.focus_order = out.focus;
+		self.body = out.body;
+		if std::mem::take(&mut self.state.jump_pending)
+			&& let (Some(y), Some(b)) = (out.anchor, out.body)
+		{
+			self.state
+				.set_current_scroll((self.state.current_scroll() + y - b.y - 6.).clamp(0., out.max_scroll));
+			win.request_redraw();
+		}
+		if self.state.focused.is_some_and(|f| !self.hits.iter().any(|(a, _)| *a == f)) {
+			self.state.focused = None;
+		}
 		self.max_scroll = out.max_scroll;
 		(self.list_rect, self.list_max) = (out.list_rect, out.list_max);
 		let cur = self.state.current_scroll();
 		if cur > self.max_scroll {
 			self.state.set_current_scroll(self.max_scroll);
+			win.request_redraw();
 		}
 		let list = &mut self.state.list_scroll[AppState::tab_index(self.state.tab)];
-		*list = list.min(self.list_max);
+		if *list > self.list_max {
+			*list = self.list_max;
+			win.request_redraw();
+		}
 		let _ = buffer.present();
 		self.sync_ime();
 		if let Some((x, extend)) = self.point_later.take()
@@ -895,8 +963,12 @@ impl ApplicationHandler<AppEvent> for ShellApp {
 		self.last_dark = Some(dark);
 		self.window = Some(window.clone());
 		self.surface = Some(surface);
-		self.tray
-			.sync(self.state.settings.system_tray_enabled, self.state.brand.as_ref(), &self.state.i18n);
+		self.tray.sync(
+			self.state.settings.system_tray_enabled,
+			self.state.brand.as_ref(),
+			&self.state.i18n,
+			self.state.renderers.len(),
+		);
 		if self.state.settings.auto_launch_selected_on_startup && !self.state.profiles.is_empty() {
 			self.state.apply(Action::Launch(self.state.selected_profile));
 		}
@@ -1100,6 +1172,7 @@ impl ApplicationHandler<AppEvent> for ShellApp {
 						if let Some(Action::FocusField(id)) = hit {
 							let same = self.state.active_field.as_ref().is_some_and(|(now, _)| *now == id);
 							self.state.focus_field(id);
+							self.state.focused = Some(Action::FocusField(id));
 							self.sync_ime();
 							self.selecting = true;
 							self.point_field(self.cursor.0, same && self.mods.shift_key());
@@ -1151,6 +1224,9 @@ impl ApplicationHandler<AppEvent> for ShellApp {
 					if let Some(w) = &self.window {
 						w.request_redraw();
 					}
+					return;
+				}
+				if !self.body.is_some_and(|b| b.contains(self.cursor.0, self.cursor.1)) {
 					return;
 				}
 				let cur = self.state.current_scroll();
@@ -1228,6 +1304,13 @@ impl ApplicationHandler<AppEvent> for ShellApp {
 					}
 					return;
 				}
+				if typing == Typing::Field && event.logical_key == Key::Named(NamedKey::Tab) {
+					self.state.commit_active_field();
+					self.sync_ime();
+					self.move_focus(self.mods.shift_key());
+					self.flush_backend_cmds();
+					return;
+				}
 				if self.state.active_field.is_some() {
 					let (mut commit, mut dirty) = (false, true);
 					if let Some((_, ref mut field)) = self.state.active_field {
@@ -1252,6 +1335,20 @@ impl ApplicationHandler<AppEvent> for ShellApp {
 					return;
 				}
 
+				if let Key::Named(key @ (NamedKey::PageUp | NamedKey::PageDown)) = event.logical_key {
+					let list = self
+						.state
+						.focused
+						.and_then(|f| self.focus_order.iter().find(|t| t.action == f))
+						.map_or_else(
+							|| self.list_rect.is_some_and(|b| b.contains(self.cursor.0, self.cursor.1)),
+							|t| t.list,
+						);
+					if let Some(b) = if list { self.list_rect } else { self.body } {
+						self.scroll_by(list, (b.h - 40.).max(1.) * if key == NamedKey::PageUp { -1. } else { 1. });
+					}
+					return;
+				}
 				// Global shortcuts when not editing a text field.
 				let mut dirty = true;
 				match &event.logical_key {
@@ -1274,7 +1371,7 @@ impl ApplicationHandler<AppEvent> for ShellApp {
 						}
 					}
 					Key::Named(NamedKey::Enter | NamedKey::Space) if self.state.focused.is_some() => {
-						if let Some(action) = self.state.focused {
+						if let Some(action) = self.state.focused.filter(|f| self.hits.iter().any(|(a, _)| a == f)) {
 							self.state.apply(action);
 							self.sync_ime();
 						}
@@ -1356,10 +1453,13 @@ fn main() {
 		backend,
 		tray,
 		hits: Vec::new(),
+		focus_order: Vec::new(),
+		body: None,
 		max_scroll: 0.,
 		list_rect: None,
 		list_max: 0.,
 		ime_for: None,
+		search_ime: false,
 		ime_anchor: ImeAnchor::default(),
 		selecting: false,
 		point_later: None,
@@ -1377,4 +1477,119 @@ fn main() {
 	// 窓はもう見えない。アバターの片付けが終わるのを待つ。
 	drop(app);
 	let _ = worker.join();
+}
+
+#[cfg(test)]
+mod navigation_tests {
+	use super::*;
+	use crate::knobs::Section;
+
+	fn sample() -> AppState {
+		AppState::preview_sample(Tab::Avatars, ThemePreference::AnnularEclipse, "ja-JP")
+	}
+
+	#[test]
+	fn scroll_belongs_to_profile_section_and_preference() {
+		let mut s = sample();
+		s.set_current_scroll(156.);
+		s.apply(Action::SelectSection(Section::Motion));
+		assert_eq!(s.current_scroll(), 0.);
+		s.set_current_scroll(440.);
+		for _ in 0..10 {
+			s.apply(Action::SelectAvatar(1));
+			assert_eq!(s.current_scroll(), 0.);
+			s.apply(Action::SelectAvatar(0));
+			assert_eq!(s.current_scroll(), 440.);
+			s.apply(Action::SelectSection(Section::Basic));
+			assert_eq!(s.current_scroll(), 156.);
+			s.apply(Action::SelectSection(Section::Motion));
+		}
+		s.apply(Action::Nav(Tab::Settings));
+		s.apply(Action::SelectPref(state::Pref::Start));
+		s.set_current_scroll(72.);
+		s.apply(Action::SelectPref(state::Pref::Look));
+		assert_eq!(s.current_scroll(), 0.);
+		s.apply(Action::SelectPref(state::Pref::Start));
+		assert_eq!(s.current_scroll(), 72.);
+	}
+	#[test]
+	fn output_failure_precedes_normal_motion() {
+		let mut s = sample();
+		let name = s.renderers[1].profile_name.clone();
+		s.renderers[1].spout_failing = true;
+		let (title, detail) = s.stage_heading();
+		assert!(title.contains("Spout2") && title.contains('1') && detail.contains(&name));
+		s.renderers[0].spout_failing = true;
+		assert!(s.stage_heading().0.contains('2'));
+	}
+	#[test]
+	fn undo_deletion_preserves_entire_mix() {
+		let mut d = dressing::Dressing::sample();
+		let original = d.mixes.clone();
+		assert!(!original.is_empty());
+		d.view = dressing::View::Mix(0);
+		d.drop_mix();
+		assert_eq!(d.mixes.len() + 1, original.len());
+		d.restore_mix();
+		assert_eq!(d.mixes, original);
+		assert!(d.removed_mix.is_none());
+	}
+	#[test]
+	fn log_selection_survives_new_rows() {
+		let mut s = sample();
+		s.log(state::LogLevel::Error, "one".into());
+		let id = s.logs.last().unwrap().id;
+		s.log(state::LogLevel::Info, "two".into());
+		s.apply(Action::OpenLog(id));
+		s.apply(Action::CopyLog);
+		assert_eq!(s.to_copy.as_deref(), Some("one"));
+		s.apply(Action::CloseLog);
+		assert!(s.log_detail.is_none());
+	}
+
+	#[test]
+	fn tabs_stay_visible_and_disjoint_from_body_and_list() {
+		let mut fonts = load_font_set().unwrap();
+		for (w, h, scale) in [(980, 640, 1.), (1130, 700, 1.5), (1180, 700, 1.), (1360, 820, 2.), (1920, 1080, 1.)] {
+			let (pw, ph) = ((w as f32 * scale) as usize, (h as f32 * scale) as usize);
+			let mut buf = vec![0; pw * ph];
+			for (lang, theme) in [("ja-JP", ThemePreference::AnnularEclipse), ("en-US", ThemePreference::MidnightSun)] {
+				let mut s = AppState::preview_sample(Tab::Avatars, theme, lang);
+				with_devices(&mut s);
+				s.archived = (0..14)
+					.map(|i| archive::Archived {
+						file: PathBuf::new(),
+						id: format!("archived-{i}"),
+						name: i.to_string(),
+					})
+					.collect();
+				for (section, _) in knobs::SECTIONS {
+					s.section = section;
+					s.set_current_scroll(0.);
+					let first = ui::render(&mut buf, pw, ph, scale, &mut fonts, &s);
+					let last = first.focus.iter().find(|t| t.action == Action::PutBack(13)).unwrap();
+					assert!(last.list);
+					s.list_scroll[AppState::tab_index(Tab::Avatars)] = first.list_max;
+					s.set_current_scroll(first.max_scroll);
+					let end = ui::render(&mut buf, pw, ph, scale, &mut fonts, &s);
+					assert!(end.hits.iter().any(|(a, _)| *a == Action::PutBack(13)));
+					let tabs = |frame: &ui::FrameOutput| {
+						frame
+							.hits
+							.iter()
+							.filter_map(|(a, b)| matches!(a, Action::SelectSection(_)).then_some((b.x, b.y, b.w, b.h)))
+							.collect::<Vec<_>>()
+					};
+					let header = tabs(&first);
+					assert_eq!(header.len(), 6);
+					assert_eq!(header, tabs(&end));
+					let body = end.body.unwrap();
+					assert!(body.h > 120.);
+					for (x, y, width, height) in header {
+						assert!(x >= body.x && x + width <= body.right() + 0.01 && y + height < body.y);
+					}
+				}
+			}
+		}
+	}
 }

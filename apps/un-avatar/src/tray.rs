@@ -43,12 +43,12 @@ impl TrayController {
 		}
 	}
 
-	pub fn sync(&mut self, enabled: bool, brand: Option<&BrandArt>, i18n: &I18n) {
+	pub fn sync(&mut self, enabled: bool, brand: Option<&BrandArt>, i18n: &I18n, count: usize) {
 		if !enabled {
 			self.icon = None;
 			return;
 		}
-		let loc = i18n.active_locale().to_string();
+		let loc = format!("{}-{count}", i18n.active_locale());
 		if self.icon.is_some() && self.locale_key == loc {
 			return;
 		}
@@ -60,7 +60,8 @@ impl TrayController {
 		};
 		let quit_label = if i18n.is_japanese() { "終了" } else { "Quit" };
 		let _ = menu.append(&MenuItem::with_id("una.show", show_label, true, None));
-		let _ = menu.append(&MenuItem::with_id("una.stop_all", i18n.tr(Msg::AppStopAll), true, None));
+		let stop = format!("{} ({count})", i18n.tr(Msg::AppStopAll));
+		let _ = menu.append(&MenuItem::with_id("una.stop_all", stop, count > 0, None));
 		let _ = menu.append(&PredefinedMenuItem::separator());
 		let _ = menu.append(&MenuItem::with_id("una.quit", quit_label, true, None));
 

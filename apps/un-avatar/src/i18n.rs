@@ -693,8 +693,8 @@ const KEY_SPECS: &[(Msg, &str, &str, &str)] = &[
 	(
 		Msg::StageSubVideo,
 		"native.stage.sub.video",
-		"Motion is arriving, and the picture is going to OBS.",
-		"動きを受信し、OBS に映像を送っています。",
+		"Motion is arriving. Spout2 is enabled. Check the picture in OBS.",
+		"動きを受信中。Spout2 は有効です。映像は OBS で確認してください。",
 	),
 	(Msg::StageSubWait, "native.stage.sub.wait", "Getting ready.", "準備しています。"),
 	(
@@ -922,7 +922,7 @@ const KEY_SPECS: &[(Msg, &str, &str, &str)] = &[
 	(Msg::RowMotionNone, "native.row.motion.none", "Not arriving", "届いていません"),
 	(Msg::RowMotionOff, "native.row.motion.off", "Not set", "未設定"),
 	(Msg::RowVideo, "native.row.video", "Picture", "映像"),
-	(Msg::RowVideoOn, "native.row.video.on", "To OBS (Spout2)", "OBS へ（Spout2）"),
+	(Msg::RowVideoOn, "native.row.video.on", "Spout2 enabled", "Spout2 有効"),
 	(Msg::RowVideoOff, "native.row.video.off", "Window only", "ウィンドウのみ"),
 	(Msg::RowVideoStop, "native.row.video.stop", "Stop", "停止"),
 	(Msg::RowVideoStart, "native.row.video.start", "Send to OBS", "OBS に送る"),

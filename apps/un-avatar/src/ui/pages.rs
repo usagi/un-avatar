@@ -68,6 +68,7 @@ enum Item<'a> {
 fn list(ui: &mut Painter<'_>, b: Bounds, items: &[Item<'_>]) {
 	let start = b.y - ui.state.list_scroll[crate::state::AppState::tab_index(ui.state.tab)];
 	let mut y = start;
+	ui.in_list = true;
 	ui.with_clip(b, |ui| {
 		for item in items {
 			match item {
@@ -122,6 +123,7 @@ fn list(ui: &mut Painter<'_>, b: Bounds, items: &[Item<'_>]) {
 			}
 		}
 	});
+	ui.in_list = false;
 	ui.list = Some((Region { bounds: b }, (y - start - b.h).max(0.)));
 }
 
@@ -541,12 +543,22 @@ pub(super) fn avatars(ui: &mut Painter<'_>, fw: f32, fh: f32) -> f32 {
 			note: s.tr(Msg::AvatarUnread).into(),
 		});
 	}
-	rows.push(Item::Button(s.tr(Msg::AvatarAdd), Action::AddAvatar));
-	rows.push(Item::Button(s.tr(Msg::AvatarDress), Action::AddPackages));
+	for (i, (msg, action)) in [(Msg::AvatarAdd, Action::AddAvatar), (Msg::AvatarDress, Action::AddPackages)]
+		.into_iter()
+		.enumerate()
+	{
+		ui.key_button(
+			area(page.list.x + 4., page.list.bottom() - 94. + 50. * i as f32, page.list.w - 12., 42.),
+			s.tr(msg),
+			action,
+			false,
+		);
+	}
 	let (away, gone) = (s.can_put_back(), s.can_revive());
+	let archived_title = format!("{} ({})", s.tr(Msg::AvatarsAway), away.len() + gone.len());
 	if !away.is_empty() || !gone.is_empty() {
-		rows.push(Item::Head(s.tr(Msg::AvatarsAway)));
-		for (i, item) in away.iter().enumerate().take(12) {
+		rows.push(Item::Head(&archived_title));
+		for (i, item) in away.iter().enumerate() {
 			rows.push(Item::Row {
 				action: Action::PutBack(i),
 				on: false,
@@ -555,7 +567,7 @@ pub(super) fn avatars(ui: &mut Painter<'_>, fw: f32, fh: f32) -> f32 {
 				note: s.tr(Msg::AvatarPutBack).into(),
 			});
 		}
-		for (i, item) in gone.iter().enumerate().take(12) {
+		for (i, item) in gone.iter().enumerate() {
 			rows.push(Item::Row {
 				action: Action::PutBack(away.len() + i),
 				on: false,
@@ -565,7 +577,7 @@ pub(super) fn avatars(ui: &mut Painter<'_>, fw: f32, fh: f32) -> f32 {
 			});
 		}
 	}
-	list(ui, page.list, &rows);
+	list(ui, area(page.list.x, page.list.y, page.list.w, page.list.h - 104.), &rows);
 	let index = s.selected_profile;
 	let Some(p) = s.current_profile() else {
 		return detail(ui, page.detail, |pen| pen.para(s.tr(Msg::StageDropHint)));
@@ -612,21 +624,37 @@ pub(super) fn avatars(ui: &mut Painter<'_>, fw: f32, fh: f32) -> f32 {
 		mirror(ui, b, r.id);
 		region = area(region.x, region.y, region.w - w - 30., region.h);
 	}
-	detail(ui, region, |pen| {
-		pen.title(&p.name());
-		let tabs: Vec<_> = SECTIONS
-			.iter()
-			.map(|(section, msg)| (s.tr(*msg), Action::SelectSection(*section), *section == s.section))
-			.collect();
-		pen.choices(&tabs);
-		match s.section {
-			Section::Basic => basic(pen, index),
-			Section::Motion => motion(pen),
-			Section::Sway => sway_page(pen, index),
-			Section::Look => look(pen, index),
-			Section::Keys => keys_page(pen, index),
-			Section::Output => output(pen, index),
+	ui.text(region.x, region.y, region.w, 30., 20., true, ui.p.text, &p.name());
+	let mut x = region.x;
+	let mut y = region.y + 32.;
+	for &(section, msg) in SECTIONS.iter() {
+		let label = s.tr(msg);
+		let selected = s.section == section;
+		let action = Action::SelectSection(section);
+		let width = (ui.text_w(label, 14., true).max(ui.text_w(label, 14., false)) + 24.).min(region.w);
+		if x > region.x && x + width > region.right() {
+			x = region.x;
+			y += 42.;
 		}
+		let tab = area(x, y, width, 38.);
+		if ui.is_hot(action) {
+			ui.rect(tab, 6., ui.p.card_hover, 0.7, 0.);
+		}
+		ui.text_center(tab, 14., selected, if selected { ui.p.text } else { ui.p.text_secondary }, label);
+		if selected {
+			ui.rect(area(x + 6., y + 35., width - 12., 3.), 1.5, ui.p.key_primary, 1., 0.);
+		}
+		ui.hit(action, tab);
+		x += width + 4.;
+	}
+	let top = y + 52.;
+	detail(ui, area(region.x, top, region.w, region.bottom() - top), |pen| match s.section {
+		Section::Basic => basic(pen, index),
+		Section::Motion => motion(pen),
+		Section::Sway => sway_page(pen, index),
+		Section::Look => look(pen, index),
+		Section::Keys => keys_page(pen, index),
+		Section::Output => output(pen, index),
 	})
 }
 
@@ -918,16 +946,43 @@ fn outfit_files(pen: &mut Pen<'_, '_>, p: &AvatarProfile) {
 }
 
 /// 本物の入力に合わせて、手元に出す仮の機器。
+pub(super) fn device_status(paused: Option<bool>, ja: bool) -> &'static str {
+	match (paused, ja) {
+		(Some(true), true) => "手元の機器 — 一時停止中",
+		(Some(false), true) => "手元の機器 — 入力反映オン",
+		(None, true) => "手元の機器 — 動作未確認",
+		(Some(true), false) => "Devices paused",
+		(Some(false), false) => "Device input enabled",
+		(None, false) => "Device status unknown",
+	}
+}
 fn devices(pen: &mut Pen<'_, '_>, p: &AvatarProfile) {
 	let s = pen.ui.state;
+	pen.ui.anchor = Some(pen.y);
 	pen.head(s.tr(Msg::DevicesTitle));
 	pen.para(s.tr(Msg::DevicesNote));
 	pen.knobs(Section::Motion, |path| path[0] == "input_devices");
 	if knobs::devices_on(p) {
 		if let Some(r) = s.running(s.selected_profile) {
+			pen.hint(device_status(r.devices_paused, s.i18n.is_japanese()));
 			pen.buttons(&[(s.tr(Msg::DevicesTry), Action::TryDevices(r.id), false)]);
+		} else {
+			pen.hint(if s.i18n.is_japanese() {
+				"舞台に呼ぶと、手元の機器を試せます。"
+			} else {
+				"Bring this avatar on stage to try the devices."
+			});
 		}
 		pen.hint(s.tr(Msg::DevicesPauseNote));
+		pen.buttons(&[(
+			if s.i18n.is_japanese() {
+				"停止・再開キーを設定"
+			} else {
+				"Assign pause key"
+			},
+			Action::JumpPause,
+			false,
+		)]);
 	}
 }
 
@@ -962,6 +1017,7 @@ fn motion_files(pen: &mut Pen<'_, '_>, p: &AvatarProfile) {
 fn motion(pen: &mut Pen<'_, '_>) {
 	let s = pen.ui.state;
 	let Some(p) = s.current_profile() else { return };
+	pen.buttons(&[(s.tr(Msg::DevicesTitle), Action::JumpDevices, false)]);
 	pen.head(s.tr(Msg::MotionFrom));
 	if !p.unmotion() && !p.vmc() {
 		pen.state(Dot::Need, s.tr(Msg::MotionNone));
@@ -1246,6 +1302,10 @@ fn keys_page(pen: &mut Pen<'_, '_>, index: usize) {
 			Target::Face(_) => Msg::SideFace,
 			Target::Pause => Msg::DevicesTitle,
 		};
+		if matches!(target, Target::Pause) {
+			pen.ui.anchor = Some(pen.y);
+			pen.buttons(&[(s.tr(Msg::DevicesTitle), Action::JumpDevices, false)]);
+		}
 		if last != Some(kind) {
 			pen.head(s.tr(kind));
 			last = Some(kind);
@@ -1304,14 +1364,14 @@ fn output(pen: &mut Pen<'_, '_>, index: usize) {
 	pen.head(s.tr(Msg::SizeTitle));
 	let now = knobs::video_size(p);
 	let names = SIZES.map(|(w, h)| format!("{w} × {h}"));
-	let mut items: Vec<_> = names
+	let items: Vec<_> = names
 		.iter()
 		.enumerate()
 		.map(|(i, name)| (name.as_str(), Action::PickSize(i), SIZES[i] == now))
 		.collect();
 	let own = s.i18n.format(Msg::SizeOwn, &[("size", &format!("{} × {}", now.0, now.1))]);
 	if !SIZES.contains(&now) {
-		items.push((own.as_str(), Action::SelectSection(Section::Output), true));
+		pen.hint(&own);
 	}
 	pen.choices(&items);
 	pen.knobs(Section::Output, |path| path[0] != "window");
@@ -1482,6 +1542,16 @@ fn start(pen: &mut Pen<'_, '_>) {
 	}
 }
 
+fn log_kind(level: LogLevel, ja: bool) -> &'static str {
+	match (level, ja) {
+		(LogLevel::Info, true) => "情報",
+		(LogLevel::Warn, true) => "注意",
+		(LogLevel::Error, true) => "失敗",
+		(LogLevel::Info, false) => "Info",
+		(LogLevel::Warn, false) => "Warning",
+		(LogLevel::Error, false) => "Error",
+	}
+}
 fn records(ui: &mut Painter<'_>, b: Bounds) -> f32 {
 	let s = ui.state;
 	let mut pen = Pen {
@@ -1490,6 +1560,37 @@ fn records(ui: &mut Painter<'_>, b: Bounds) -> f32 {
 		y: b.y + 2.,
 		w: b.w,
 	};
+	let ja = s.i18n.is_japanese();
+	if let Some((entry, _)) = &s.log_detail {
+		pen.title(&format!(
+			"{}  {}  {}",
+			s.tr(Msg::PrefRecords),
+			entry.time,
+			log_kind(entry.level, ja)
+		));
+		pen.buttons(&[
+			(if ja { "一覧へ" } else { "Back to logs" }, Action::CloseLog, false),
+			(if ja { "全文をコピー" } else { "Copy message" }, Action::CopyLog, false),
+		]);
+		let top = pen.y + 6.;
+		return detail(ui, area(b.x, top, b.w, b.bottom() - top), |pen| {
+			for line in entry.text.lines() {
+				let mut part = String::new();
+				for c in line.chars() {
+					part.push(c);
+					if pen.ui.text_w(&part, 14., false) > pen.w && part.len() > c.len_utf8() {
+						part.pop();
+						pen.ui.text(pen.x, pen.y, pen.w, 24., 14., false, pen.ui.p.text, &part);
+						pen.y += 24.;
+						part.clear();
+						part.push(c);
+					}
+				}
+				pen.ui.text(pen.x, pen.y, pen.w, 24., 14., false, pen.ui.p.text, &part);
+				pen.y += 24.;
+			}
+		});
+	}
 	pen.title(s.tr(Msg::PrefRecords));
 	let on = |f| s.log_filter == f;
 	pen.choices(&[
@@ -1534,8 +1635,14 @@ fn records(ui: &mut Painter<'_>, b: Bounds) -> f32 {
 	ui.with_clip(room, |ui| {
 		for (i, entry) in shown.iter().enumerate() {
 			let y = room.y + i as f32 * row - scroll;
+			let action = Action::OpenLog(entry.id);
+			let rect = area(room.x, y, room.w, row);
+			ui.hit(action, rect);
 			if y + row < room.y || y > room.bottom() {
 				continue;
+			}
+			if ui.is_hot(action) {
+				ui.rect(rect, 4., p.card_hover, 0.8, 0.);
 			}
 			ui.text(room.x, y, 70., row, 12.5, false, p.text_muted, &entry.time);
 			let color = match entry.level {
@@ -1546,7 +1653,9 @@ fn records(ui: &mut Painter<'_>, b: Bounds) -> f32 {
 			if entry.level != LogLevel::Info {
 				draw_dot(ui, room.x + 80., y + 13., Dot::Need);
 			}
-			ui.text(room.x + 94., y, room.w - 100., row, 12.5, false, color, &entry.text);
+			ui.text(room.x + 94., y, 68., row, 12.5, true, color, log_kind(entry.level, ja));
+			ui.text(room.x + 164., y, room.w - 188., row, 12.5, false, color, &entry.text);
+			ui.text(room.right() - 18., y, 18., row, 14., true, p.text_muted, "›");
 		}
 	});
 	(shown.len() as f32 * row - room.h).max(0.)
@@ -1638,6 +1747,7 @@ pub(super) fn ask(ui: &mut Painter<'_>, fw: f32, fh: f32) {
 	);
 	// 外側を押しても、答えたことにはしない。後ろの画面にも届かせない。
 	ui.hits.clear();
+	ui.focus.clear();
 	let w = 520f32.min(fw - 48.);
 	let lines = ui.wrap(&body, 14., false, w - 56., 4);
 	let h = 142. + lines.len() as f32 * 24.;
@@ -1710,8 +1820,12 @@ impl Painter<'_> {
 			self.hit(Action::FocusField(id), b);
 			return;
 		};
+		self.edit_text(b, inner, clip, Action::FocusField(id), field);
+	}
+	pub(super) fn edit_text(&mut self, b: Bounds, inner: Bounds, clip: Bounds, action: Action, field: &unuit_ui::Field) {
+		let p = self.p;
 		let shown = field.display();
-		let before = self.fonts.edit.take().filter(|e| e.id == id).map_or(0., |e| e.scroll);
+		let before = self.fonts.edit.take().filter(|e| e.action == action).map_or(0., |e| e.scroll);
 		let run = self.canvas(false).prepare(&shown.text, 14., inner.h, Mode::Natural);
 		// 線の太さの分だけ、右端を空けておく。
 		let Some((run, at)) = run
@@ -1742,12 +1856,12 @@ impl Painter<'_> {
 			}
 		});
 		self.fonts.edit = Some(EditView {
-			id,
+			action,
 			run,
 			inner,
 			scroll: at.scroll,
 			anchor: at.anchor,
 		});
-		self.hit(Action::FocusField(id), b);
+		self.hit(action, b);
 	}
 }

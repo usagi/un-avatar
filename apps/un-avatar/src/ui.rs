@@ -1,7 +1,7 @@
 //! 窓の描画。共通の部品と上部をここに置き、画面ごとの中身は `ui/` に分ける。
 
 use crate::i18n::Msg;
-use crate::state::{Action, AppState, FieldId, Tab};
+use crate::state::{Action, AppState, Tab};
 use crate::theme::{ResolvedPalette, Richness};
 use std::sync::Arc;
 use unuit::{Bounds, area};
@@ -27,7 +27,7 @@ pub struct FontSet {
 
 /// 書いている欄が、どう描かれたか。押した場所の文字と、変換候補を出す場所を決めるのに使う。
 pub struct EditView {
-	pub id: FieldId,
+	pub action: Action,
 	pub run: Arc<Run>,
 	/// 文字の見える範囲。
 	pub inner: Bounds,
@@ -49,7 +49,27 @@ struct Region {
 	bounds: Bounds,
 }
 
+#[derive(Clone, Copy)]
+pub struct FocusTarget {
+	pub action: Action,
+	pub bounds: Bounds,
+	pub clip: Option<Bounds>,
+	pub list: bool,
+}
+impl FocusTarget {
+	pub fn reveal(self) -> f32 {
+		let Some(c) = self.clip else { return 0. };
+		if self.bounds.y < c.y {
+			self.bounds.y - c.y
+		} else {
+			(self.bounds.bottom() - c.bottom()).max(0.)
+		}
+	}
+}
 pub struct FrameOutput {
+	pub focus: Vec<FocusTarget>,
+	pub body: Option<Bounds>,
+	pub anchor: Option<f32>,
 	pub hits: Vec<(Action, Bounds)>,
 	pub max_scroll: f32,
 	/// 左の一覧の場所と、送れる量。
@@ -65,6 +85,9 @@ struct Painter<'a> {
 	p: ResolvedPalette,
 	state: &'a AppState,
 	hits: Vec<(Action, Bounds)>,
+	focus: Vec<FocusTarget>,
+	in_list: bool,
+	anchor: Option<f32>,
 	clip: Option<Bounds>,
 	region: Option<Region>,
 	list: Option<(Region, f32)>,
@@ -158,6 +181,15 @@ impl<'a> Painter<'a> {
 	}
 
 	fn hit(&mut self, action: Action, b: Bounds) {
+		// A stage portrait and its badge are two hit areas for one keyboard stop.
+		if matches!(action, Action::OpenLog(_)) || !self.focus.iter().any(|t| t.action == action) {
+			self.focus.push(FocusTarget {
+				action,
+				bounds: b,
+				clip: self.clip,
+				list: self.in_list,
+			});
+		}
 		if let Some(cb) = self.clip {
 			let l = b.x.max(cb.x);
 			let t = b.y.max(cb.y);
@@ -330,6 +362,9 @@ pub fn render(pixels: &mut [u32], width_px: usize, height_px: usize, scale: f32,
 		p,
 		state,
 		hits: Vec::with_capacity(64),
+		focus: Vec::with_capacity(64),
+		in_list: false,
+		anchor: None,
 		clip: None,
 		region: None,
 		list: None,
@@ -355,9 +390,15 @@ pub fn render(pixels: &mut [u32], width_px: usize, height_px: usize, scale: f32,
 		ui.fonts.backdrop.key = key;
 	}
 	if let Some(room) = &state.fitting {
+		if !room.editor.as_ref().is_some_and(|ed| ed.typing) {
+			ui.fonts.edit = None;
+		}
 		fitting::draw(&mut ui, room, w, h);
 		draw_focus(&mut ui);
 		return FrameOutput {
+			focus: ui.focus,
+			body: None,
+			anchor: None,
 			hits: ui.hits,
 			max_scroll: 0.,
 			list_rect: None,
@@ -374,10 +415,30 @@ pub fn render(pixels: &mut [u32], width_px: usize, height_px: usize, scale: f32,
 		Tab::Avatars => pages::avatars(&mut ui, w, h),
 		Tab::Settings => pages::preferences(&mut ui, w, h),
 	};
+	if state.ask.is_none() {
+		let (body, side) = (ui.region, ui.list);
+		let mut indicator = |b: Bounds, offset: f32, max: f32| {
+			if max <= 0. {
+				return;
+			}
+			let height = (b.h * b.h / (max + b.h)).clamp(18., b.h.max(18.));
+			let y = b.y + (b.h - height) * (offset / max).clamp(0., 1.);
+			ui.rect(area(b.right() + 3., y, 3., height), 1.5, ui.p.text_muted, 0.8, 0.);
+		};
+		if let Some(region) = body {
+			indicator(region.bounds, state.current_scroll(), max_scroll);
+		}
+		if let Some((list, max)) = side {
+			indicator(list.bounds, state.list_scroll[AppState::tab_index(state.tab)], max);
+		}
+	}
 	draw_toast(&mut ui, w, h);
 	pages::ask(&mut ui, w, h);
 	draw_focus(&mut ui);
 	FrameOutput {
+		focus: ui.focus,
+		anchor: ui.anchor,
+		body: ui.region.map(|r| r.bounds),
 		hits: ui.hits,
 		max_scroll,
 		list_rect: ui.list.map(|(r, _)| r.bounds),

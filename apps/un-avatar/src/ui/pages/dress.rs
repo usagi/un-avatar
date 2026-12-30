@@ -148,6 +148,18 @@ fn left(ui: &mut Painter<'_>, d: &Dressing, b: Bounds) {
 
 /// アバターと衣装を選ぶ。
 fn choose(pen: &mut Pen<'_, '_>, d: &Dressing) {
+	if let Some((_, m)) = &d.removed_mix {
+		pen.small_head(&m.name);
+		pen.buttons(&[(
+			if pen.ui.state.i18n.is_japanese() {
+				"削除を取り消す"
+			} else {
+				"Undo deletion"
+			},
+			Action::DressMixRestore,
+			false,
+		)]);
+	}
 	let s = pen.ui.state;
 	if d.busy == Some(Busy::Reading) && d.contents.avatars.is_empty() {
 		return;
@@ -270,10 +282,7 @@ fn how(pen: &mut Pen<'_, '_>, d: &Dressing, item: &Prefab) {
 fn mix(pen: &mut Pen<'_, '_>, d: &Dressing, index: usize, mix: &Mix) {
 	let s = pen.ui.state;
 	pen.title(&mix.name);
-	pen.buttons(&[
-		(s.tr(Msg::DressBack), Action::DressView(View::Choose), false),
-		(s.tr(Msg::MixDrop), Action::DressMixDrop, false),
-	]);
+	pen.buttons(&[(s.tr(Msg::DressBack), Action::DressView(View::Choose), false)]);
 	pen.fields(&[(s.tr(Msg::FieldName), FieldId::MixName)]);
 	pen.hint(s.tr(Msg::MixSub));
 	let titles: Vec<_> = d.worn.iter().map(|g| d.outfit(g).map(Prefab::title).unwrap_or_default()).collect();
@@ -316,6 +325,9 @@ fn mix(pen: &mut Pen<'_, '_>, d: &Dressing, index: usize, mix: &Mix) {
 	if let Some(pick) = d.mix_pick(index) {
 		body(pen, d, &pick);
 	}
+	pen.gap(20.);
+	pen.small_head(&mix.name);
+	pen.buttons(&[(s.tr(Msg::MixDrop), Action::DressMixDrop, false)]);
 }
 
 /// 脱がせる物と、体の形。

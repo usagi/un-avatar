@@ -98,6 +98,7 @@ pub enum LogFilter {
 
 #[derive(Clone, Debug)]
 pub struct LogEntry {
+	pub id: u64,
 	pub time: String,
 	pub level: LogLevel,
 	pub text: String,
@@ -135,6 +136,8 @@ pub enum Action {
 	SelectPref(Pref),
 	SelectAvatar(usize),
 	SelectSection(Section),
+	JumpDevices,
+	JumpPause,
 	/// 舞台に呼ぶ。保存していない変更があれば、保存してから。
 	Launch(usize),
 	/// いったん楽屋へ戻し、新しい設定で呼び直す。
@@ -191,6 +194,9 @@ pub enum Action {
 	SetLogFilter(LogFilter),
 	ExportLogs,
 	ClearLogs,
+	OpenLog(u64),
+	CloseLog,
+	CopyLog,
 	/// 開いている通知簿を写し取る。
 	CopyFidelity,
 	OpenProfilesFolder,
@@ -253,6 +259,7 @@ pub enum Action {
 	/// 衣装と、その部品の順番。
 	DressMixPiece(usize, usize),
 	DressMixDrop,
+	DressMixRestore,
 	DressAlways,
 	/// 脱がせる、または残す。値は、画面に並ぶ順番。
 	DressHide(usize),
@@ -486,6 +493,8 @@ pub struct AppState {
 	/// キーボードで選んでいる操作。
 	pub focused: Option<Action>,
 	pub logs: Vec<LogEntry>,
+	pub log_detail: Option<(LogEntry, f32)>,
+	next_log_id: u64,
 	pub log_filter: LogFilter,
 	pub mics: Vec<String>,
 	pub hovered: Option<Action>,
@@ -497,7 +506,10 @@ pub struct AppState {
 	pub dressing: Option<Dressing>,
 	/// 着せて作ったファイルごとの、着せ方の控え。
 	pub recipes: Recipes,
+	pub jump_pending: bool,
 	pub tab_scroll: [f32; 3],
+	profile_scroll: HashMap<String, [f32; 6]>,
+	pref_scroll: [f32; 4],
 	pub list_scroll: [f32; 3],
 	pub status_banner: Option<String>,
 	/// 設定ファイルが読めなかったアバター。
@@ -666,6 +678,8 @@ impl AppState {
 			for_update: false,
 			focused: None,
 			logs: Vec::new(),
+			log_detail: None,
+			next_log_id: 0,
 			log_filter: LogFilter::All,
 			mics: Vec::new(),
 			hovered: None,
@@ -674,7 +688,10 @@ impl AppState {
 			listening: None,
 			dressing: None,
 			recipes: Recipes::new(),
+			jump_pending: false,
 			tab_scroll: [0.; 3],
+			profile_scroll: HashMap::new(),
+			pref_scroll: [0.; 4],
 			list_scroll: [0.; 3],
 			status_banner: None,
 			banner_seen: None,
@@ -720,6 +737,9 @@ impl AppState {
 			scene_state: "avatar_scene".into(),
 			spout_enabled: true,
 			spout_failing: false,
+			devices_paused: None,
+			tray_failures: 0,
+			spout_sent: true,
 			camera_locked: false,
 			surface_size: Some((1280, 720)),
 			uptime_secs: 1842,
@@ -834,7 +854,9 @@ impl AppState {
 		if self.logs.len() >= 2000 {
 			self.logs.drain(..200);
 		}
+		self.next_log_id += 1;
 		self.logs.push(LogEntry {
+			id: self.next_log_id,
 			time: clock(),
 			level,
 			text,
@@ -1691,16 +1713,24 @@ impl AppState {
 			Action::Nav(tab) => self.tab = tab,
 			Action::SelectPref(pref) => {
 				self.pref = pref;
-				self.tab_scroll[Self::tab_index(Tab::Settings)] = 0.;
 			}
 			Action::SeeRecords => {
+				self.log_detail = None;
 				(self.tab, self.pref, self.log_filter) = (Tab::Settings, Pref::Records, LogFilter::Error);
 				self.set_current_scroll(0.);
 			}
 			Action::SelectAvatar(index) => self.select(index),
+			Action::JumpDevices | Action::JumpPause => {
+				self.section = if action == Action::JumpDevices {
+					Section::Motion
+				} else {
+					Section::Keys
+				};
+				self.jump_pending = true;
+				self.focused = None;
+			}
 			Action::SelectSection(section) => {
 				self.section = section;
-				self.set_current_scroll(0.);
 			}
 			Action::Launch(index) => self.launch(index),
 			Action::Recall(index) => {
@@ -1905,7 +1935,26 @@ impl AppState {
 				let lines = self.logs.iter().map(|l| format!("[{}] {:?} {}", l.time, l.level, l.text)).collect();
 				self.pending_cmds.push(BackendCmd::ExportLogs { lines });
 			}
-			Action::ClearLogs => self.logs.clear(),
+			Action::ClearLogs => {
+				self.logs.clear();
+				self.log_detail = None;
+			}
+			Action::OpenLog(id) => {
+				if let Some(row) = self.logs.iter().find(|l| l.id == id) {
+					self.log_detail = Some((row.clone(), self.current_scroll()));
+					self.set_current_scroll(0.);
+				}
+			}
+			Action::CopyLog => {
+				if let Some((row, _)) = &self.log_detail {
+					self.to_copy = Some(row.text.clone());
+				}
+			}
+			Action::CloseLog => {
+				if let Some((_, y)) = self.log_detail.take() {
+					self.set_current_scroll(y);
+				}
+			}
 			Action::CopyFidelity => {
 				let found = self
 					.current_profile()
@@ -1942,7 +1991,12 @@ impl AppState {
 			}
 			Action::CheckUpdates => self.pending_cmds.push(BackendCmd::OpenUnpm { check_only: true }),
 			Action::FocusField(id) => self.focus_field(id),
-			Action::SelectActor(id) => self.stage.selected = Some(id),
+			Action::SelectActor(id) => {
+				if self.stage_selected() != Some(id) {
+					self.set_current_scroll(0.);
+				}
+				self.stage.selected = Some(id);
+			}
 			Action::PickFace(choice) => {
 				let Some((id, faces)) = self.on_stage().map(|r| (r.id, r.live.faces.clone())) else {
 					return;
@@ -2056,6 +2110,7 @@ impl AppState {
 			| Action::DressMixPlace(..)
 			| Action::DressMixPiece(..)
 			| Action::DressMixDrop
+			| Action::DressMixRestore
 			| Action::DressAlways
 			| Action::DressHide(_)
 			| Action::DressReset(_)
@@ -2231,6 +2286,16 @@ impl AppState {
 			return (say(Msg::StageTitleEmpty), say(Msg::StageSubEmpty));
 		};
 		let states: Vec<_> = self.renderers.iter().map(|r| (r, self.condition(r))).collect();
+		let mut failures = self.renderers.iter().filter(|r| r.spout_enabled && r.spout_failing);
+		if let Some(r) = failures.next() {
+			let count = 1 + failures.count();
+			let heading = if t.is_japanese() {
+				format!("Spout2 送信エラー（{count}人）")
+			} else {
+				format!("Spout2 output failed ({count})")
+			};
+			return (heading, format!("{} — {}", r.profile_name, t.tr(Msg::VideoFailing)));
+		}
 		let still = states.iter().filter(|(_, c)| *c == Condition::Still).count();
 		if still > 1 {
 			return (
@@ -2422,6 +2487,11 @@ impl AppState {
 			Action::DressMixWear(i) => d.mix_wear(i),
 			Action::DressMixPlace(place, i) => PLACES.get(place).and_then(|p| d.mix_place(*p, i)),
 			Action::DressMixPiece(outfit, piece) => d.mix_piece(outfit, piece),
+			Action::DressMixRestore => {
+				let job = d.restore_mix();
+				self.set_current_scroll(0.);
+				job
+			}
 			Action::DressMixDrop => {
 				let job = d.drop_mix();
 				self.set_current_scroll(0.);
@@ -2478,7 +2548,6 @@ impl AppState {
 		self.dressing = None;
 		self.pending_cmds
 			.push(BackendCmd::Dress(0, crate::dresser::Job::Forget, std::sync::Arc::default()));
-		self.set_current_scroll(0.);
 	}
 
 	fn dress_heard(&mut self, turn: u64, done: Done) {
@@ -2625,6 +2694,19 @@ impl AppState {
 				actor.observe(&snap.scene_state, &snap.live, Instant::now());
 				if failed {
 					self.say(Msg::NoteOutfitFailed);
+				}
+				if snap.tray_failures > self.renderers.iter().find(|r| r.id == snap.id).map_or(0, |r| r.tray_failures) {
+					let text = format!(
+						"{} — {}",
+						snap.profile_name,
+						if self.i18n.is_japanese() {
+							"トレイから設定を保存・復元できませんでした。設定ファイルを確認してください。"
+						} else {
+							"Tray save or restore failed. Check the profile file."
+						}
+					);
+					self.log(LogLevel::Error, text.clone());
+					self.status_banner = Some(text);
 				}
 				if let Some(existing) = self.renderers.iter_mut().find(|r| r.id == snap.id) {
 					// 名前は、この窓で変えた物を優先する。
@@ -2790,11 +2872,26 @@ impl AppState {
 	}
 
 	pub fn current_scroll(&self) -> f32 {
-		self.tab_scroll[Self::tab_index(self.tab)]
+		match self.tab {
+			Tab::Avatars if self.dressing.is_none() => self
+				.current_profile()
+				.and_then(|p| self.profile_scroll.get(&p.id))
+				.map_or(0., |a| a[self.section as usize]),
+			Tab::Settings => self.pref_scroll[self.pref as usize],
+			_ => self.tab_scroll[Self::tab_index(self.tab)],
+		}
 	}
 
 	pub fn set_current_scroll(&mut self, value: f32) {
-		self.tab_scroll[Self::tab_index(self.tab)] = value;
+		match self.tab {
+			Tab::Avatars if self.dressing.is_none() => {
+				if let Some(p) = self.profiles.get(self.selected_profile) {
+					self.profile_scroll.entry(p.id.clone()).or_default()[self.section as usize] = value;
+				}
+			}
+			Tab::Settings => self.pref_scroll[self.pref as usize] = value,
+			_ => self.tab_scroll[Self::tab_index(self.tab)] = value,
+		}
 	}
 
 	pub fn persist_window_placement(&mut self, pos: Option<(i32, i32)>, size: (u32, u32)) {

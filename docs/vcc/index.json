@@ -234,6 +234,29 @@
           "url": "https://github.com/usagi/un-avatar/releases/download/3.0.2/network.usagi.un-avatar.unity-exporter-3.0.2.zip",
           "version": "3.0.2",
           "zipSHA256": "5a66ade7a5ff1a6e8ca3eb20e57f76e909b0cc2fb868783e20eca7dd8126bc62"
+        },
+        "3.0.3": {
+          "author": {
+            "email": "contact@usagi.network",
+            "name": "USAGI.NETWORK",
+            "url": "https://github.com/usagi/un-avatar"
+          },
+          "description": "Unity Editor exporter for U.N. Avatar .unavatar GLB-compatible packages.",
+          "displayName": "U.N. Avatar Unity Exporter",
+          "keywords": [
+            "avatar",
+            "gltf",
+            "glb",
+            "vrchat",
+            "modular-avatar",
+            "unavatar"
+          ],
+          "license": "MIT",
+          "name": "network.usagi.un-avatar.unity-exporter",
+          "unity": "2022.3",
+          "url": "https://github.com/usagi/un-avatar/releases/download/3.0.3/network.usagi.un-avatar.unity-exporter-3.0.3.zip",
+          "version": "3.0.3",
+          "zipSHA256": "c67076e3c2dc3aa0722cedf0489cc675f4db890959001112fa6f7a40f880785d"
         }
       }
     }

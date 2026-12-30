@@ -104,6 +104,7 @@ impl Drop for Work {
 
 #[derive(Default)]
 pub struct Dressing {
+	pub removed_mix: Option<(usize, Mix)>,
 	pub fbx_materials: bool,
 	pub files: Vec<PathBuf>,
 	/// 最後に読み終えたファイル。読むのをやめた時は、ここへ戻る。
@@ -326,6 +327,7 @@ impl Dressing {
 	}
 
 	pub fn read(&mut self) -> (u64, Job) {
+		self.removed_mix = None;
 		let lost: Vec<_> = self.lost().cloned().collect();
 		let files = self.files.iter().filter(|f| !lost.contains(f)).cloned().collect();
 		self.ask(Busy::Reading, Job::Open(files))
@@ -368,6 +370,7 @@ impl Dressing {
 
 	/// 外した衣装を、混ぜ着からも外す。
 	fn tidy(&mut self) {
+		self.removed_mix = None;
 		let worn = &self.worn;
 		for mix in &mut self.mixes {
 			mix.worn.retain(|g| worn.contains(g));
@@ -415,6 +418,7 @@ impl Dressing {
 		if index == self.avatar || index >= self.contents.avatars.len() {
 			return None;
 		}
+		self.removed_mix = None;
 		self.avatar = index;
 		// 脱がせる物は、アバターごとに違う。
 		self.picks.clear();
@@ -466,6 +470,7 @@ impl Dressing {
 			return None;
 		}
 		let name = (1..).map(name).find(|n| self.mixes.iter().all(|m| m.name != *n))?;
+		self.removed_mix = None;
 		self.mixes.push(Mix {
 			name,
 			worn,
@@ -475,10 +480,20 @@ impl Dressing {
 		self.rethink()
 	}
 
+	pub fn restore_mix(&mut self) -> Option<(u64, Job)> {
+		let (i, mix) = self.removed_mix.take()?;
+		let i = i.min(self.mixes.len());
+		self.mixes.insert(i, mix);
+		self.view = View::Mix(i);
+		self.rethink()
+	}
 	pub fn drop_mix(&mut self) -> Option<(u64, Job)> {
 		let View::Mix(i) = self.view else { return None };
 		self.view = View::Choose;
-		(i < self.mixes.len()).then(|| self.mixes.remove(i))?;
+		if i >= self.mixes.len() {
+			return None;
+		}
+		self.removed_mix = Some((i, self.mixes.remove(i)));
 		if let Some(plan) = &mut self.plan
 			&& 1 + self.worn.len() + i < plan.sets.len()
 		{

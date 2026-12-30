@@ -237,6 +237,9 @@ impl Devices {
 	}
 
 	/// 本物のキーボードとマウスを読む必要があるか。
+	pub fn paused_when_configured(&self) -> Option<bool> {
+		self.config.any().then_some(self.paused)
+	}
 	pub fn listens(&self) -> bool {
 		!self.paused && (self.config.keyboard || self.config.mouse)
 	}
